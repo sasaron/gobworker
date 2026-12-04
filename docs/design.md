@@ -15,7 +15,7 @@ Goals:
 - Keep the stored item and telemetry names stable, so that other programs and dashboards can read them
 - Keep the library free of any one application's message format, tenancy or ID scheme
 
-Out of scope for v0.1.0:
+Out of scope:
 
 - Ordering of messages
 - Stores other than DynamoDB, and queues other than SQS, beyond the in-memory drivers
@@ -110,7 +110,7 @@ A short task (`ScheduledFunc`, registered with `AddScheduledFunc`) runs inside t
 
 ### Telemetry
 
-Names start with `Options.Prefix`. `<prefix>.job.lease_expired` and `<prefix>.job.overdue` are booleans set to `true`, `<prefix>.job.status` is the terminal status, `<prefix>.worker.outcome` is one of the four outcomes, and `<prefix>.worker.receive_count` is an integer. Log filters and alarms read these values, so tests fix them.
+Names start with `Options.Prefix`. `<prefix>.worker.queue` and the `queue` log key carry the configured queue name. `<prefix>.job.lease_expired` and `<prefix>.job.overdue` are booleans set to `true`, `<prefix>.job.status` is the terminal status, `<prefix>.worker.outcome` is one of the four outcomes, and `<prefix>.worker.receive_count` is an integer. Log filters and alarms read these values, so tests fix them.
 
 ## Alternatives considered
 

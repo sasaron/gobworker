@@ -9,7 +9,7 @@ import (
 )
 
 // Codec translates between queue bodies and the user's messages, and adds the user's context and
-// span attributes. One codec serves one service. A service with scheduled tasks or reruns also needs
+// span attributes. One codec serves one service, and the loop's workers call it concurrently. A service with scheduled tasks or reruns also needs
 // a RunCodec.
 type Codec[M Message] interface {
 	// Decode reads one queue body. It returns an error wrapping ErrUnreadable for a body it can't read

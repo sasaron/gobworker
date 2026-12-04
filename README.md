@@ -130,7 +130,7 @@ The job ID is the unit of deduplication: a second request with the same ID finds
 status, err := store.Cancel(ctx, "t-1", "import-42", time.Now())
 ```
 
-`Loop.Once` handles one message, as one turn of `Run` does; tests step a loop with it. `Registry.Spec` returns a kind as registered, for example to read `Rerunnable`.
+`Loop.Once` handles one message, as one turn of a `Run` worker does, on a loop of one queue; tests step a loop with it. `Registry.Spec` returns a kind as registered, for example to read `Rerunnable`.
 
 `Clock` and `Logger` default to the system clock and `slog.Default()`, and `TracerProvider` and `MeterProvider` to the global ones. Tests can run the loop on `memqueue` and `memstore` with a fake clock.
 
@@ -178,7 +178,7 @@ Build one `Options` value and pass the same one to the loop (`Deps.Options`), th
 Metric names and span attributes start with `Options.Prefix`:
 
 - Counters `<prefix>.worker.discarded` and `<prefix>.worker.redelivered`
-- Attributes `<prefix>.worker.service`, `.worker.event_type`, `.worker.receive_count` (an integer) and `.worker.outcome` (`ack`, `requeue`, `keep` or `retry`)
+- Attributes `<prefix>.worker.service`, `.worker.queue` (the configured queue name), `.worker.event_type`, `.worker.receive_count` (an integer) and `.worker.outcome` (`ack`, `requeue`, `keep` or `retry`)
 - Attributes `<prefix>.job.kind`, `.job.id` and `.job.status`, and the flags `.job.lease_expired` and `.job.overdue` (always `true` when present)
 
 Spans are named `worker.handle`, `worker.job.lease_expired` and `worker.job.overdue`. Logs use `log/slog` with snake_case keys.

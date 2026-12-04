@@ -34,13 +34,14 @@ type Deps[M Message] struct {
 	RunCodec RunCodec[M]
 	// IDs is needed when a registry has long scheduled tasks.
 	IDs IDs
-	// Protector may be nil: then nothing is protected.
+	// Protector may be nil: then nothing is protected. With a Protector, the queues together may
+	// handle only one message at a time.
 	Protector Protector
-	// Clock is the system clock when nil. Workers call it at once.
+	// Clock is the system clock when nil. Workers call it concurrently.
 	Clock Clock
 	// Logger is slog.Default() when nil.
 	Logger *slog.Logger
-	// Rand is math/rand/v2's Float64 when nil. Workers call it at once.
+	// Rand is math/rand/v2's Float64 when nil. Workers call it concurrently.
 	Rand func() float64
 	// TracerProvider is the global one when nil.
 	TracerProvider trace.TracerProvider
@@ -72,8 +73,8 @@ const instrumentationName = "github.com/sasaron/gobworker"
 
 // names are the metric and span attribute names under the configured prefix.
 type names struct {
-	discarded, redelivered, service, eventType, receiveCount, outcome string
-	jobKind, jobID, jobStatus, leaseExpired, overdue                  string
+	discarded, redelivered, service, queue, eventType, receiveCount, outcome string
+	jobKind, jobID, jobStatus, leaseExpired, overdue                         string
 }
 
 func newNames(prefix string) names {
@@ -81,6 +82,7 @@ func newNames(prefix string) names {
 		discarded:    prefix + ".worker.discarded",
 		redelivered:  prefix + ".worker.redelivered",
 		service:      prefix + ".worker.service",
+		queue:        prefix + ".worker.queue",
 		eventType:    prefix + ".worker.event_type",
 		receiveCount: prefix + ".worker.receive_count",
 		outcome:      prefix + ".worker.outcome",
@@ -93,7 +95,8 @@ func newNames(prefix string) names {
 }
 
 // New opens every configured queue and checks the job kinds of each, including the trigger kinds
-// of scheduled tasks, against that queue's and the protector's limits.
+// of scheduled tasks, against that queue's and the protector's limits. With a Protector, it rejects
+// queues that together handle more than one message at a time.
 func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
 	if d.Service == "" || d.OpenQueue == nil || d.Store == nil || d.Codec == nil {
 		return nil, errors.New("gobworker: missing dependencies")
@@ -263,13 +266,25 @@ func (l *Loop[M]) Run(ctx context.Context) error {
 func (l *Loop[M]) work(ctx context.Context, ln *lane[M]) {
 	for ctx.Err() == nil {
 		l.unprotect(ctx)
-		err := l.once(ctx, ln)
+		err := l.safeOnce(ctx, ln)
 		if err == nil || ctx.Err() != nil {
 			continue
 		}
-		l.logger.ErrorContext(ctx, "can't receive from the queue", "error", err)
+		l.logger.ErrorContext(ctx, "can't receive from the queue", "queue", ln.name, "error", err)
 		l.wait(ctx, l.opts.ReceiveRetry)
 	}
+}
+
+// safeOnce keeps a panic outside the handler, as in a codec or a driver, from ending the process
+// and with it every other worker's job. The message is left to redelivery.
+func (l *Loop[M]) safeOnce(ctx context.Context, ln *lane[M]) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			l.logger.ErrorContext(ctx, "worker panicked", "queue", ln.name, "cause_type", fmt.Sprintf("%T", p), "stack", string(debug.Stack()))
+			err = nil
+		}
+	}()
+	return l.once(ctx, ln)
 }
 
 func (l *Loop[M]) wait(ctx context.Context, d time.Duration) {
@@ -394,9 +409,9 @@ func (ln *lane[M]) clampDelay(d time.Duration) time.Duration {
 // The decode error is not logged: it quotes the unread values.
 func (l *Loop[M]) handle(ctx context.Context, ln *lane[M], r Received) {
 	ctx, span := l.tracer.Start(ctx, "worker.handle", trace.WithSpanKind(trace.SpanKindConsumer),
-		trace.WithAttributes(attribute.String(l.names.service, l.service), attribute.Int(l.names.receiveCount, r.ReceiveCount)))
+		trace.WithAttributes(attribute.String(l.names.service, l.service), attribute.String(l.names.queue, ln.name), attribute.Int(l.names.receiveCount, r.ReceiveCount)))
 	defer span.End()
-	d := &delivery[M]{l: l, ln: ln, r: r, span: span, logger: l.logger.With("message_id", r.ID, "receive_count", r.ReceiveCount)}
+	d := &delivery[M]{l: l, ln: ln, r: r, span: span, logger: l.logger.With("queue", ln.name, "message_id", r.ID, "receive_count", r.ReceiveCount)}
 	env, err := l.codec.Decode(r.Body)
 	d.describe(env)
 	switch {
@@ -563,7 +578,7 @@ func (l *Loop[M]) retake(ctx context.Context, d *delivery[M], seen Item[M], maxE
 	return it, true
 }
 
-// jobRun is the state while a handler runs. Only the loop goroutine touches it.
+// jobRun is the state while a handler runs. Only its worker's goroutine touches it.
 type jobRun[M Message] struct {
 	l     *Loop[M]
 	d     *delivery[M]

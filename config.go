@@ -19,7 +19,8 @@ type Config[M Message] struct {
 type QueueConfig[M Message] struct {
 	// Name is passed to Deps.OpenQueue.
 	Name string
-	// Concurrency is how many of the queue's messages are handled at once; zero means 1.
+	// Concurrency is how many of the queue's messages are handled at once; zero means 1. With a
+	// Deps.Protector, the queues together may handle only one.
 	Concurrency int
 	// Registries handle the queue's messages. A registry may serve several queues. A job whose kind
 	// none of them has is kept until the dead-letter queue takes it.

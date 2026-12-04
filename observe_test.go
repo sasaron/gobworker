@@ -118,6 +118,9 @@ func TestLoop_ObservedNames_Fixed(t *testing.T) {
 		if got := asStrings(spanAttr(sr, "worker.handle", "acme.worker.service")); len(got) != 4 || got[0] != service {
 			t.Errorf("services = %v", got)
 		}
+		if got := asStrings(spanAttr(sr, "worker.handle", "acme.worker.queue")); !slices.Equal(got, []string{"jobs", "jobs", "jobs", "jobs"}) {
+			t.Errorf("queues = %v, want jobs for each message", got)
+		}
 		if got := asStrings(spanAttr(sr, "worker.handle", "acme.worker.event_type")); !slices.Equal(got, []string{"item.created", "item.created", "item.created"}) {
 			t.Errorf("event types = %v", got)
 		}

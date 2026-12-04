@@ -13,6 +13,7 @@ import (
 // rejects on purpose is logged and returns nil. An error wrapping ErrUnreadable keeps the message
 // as is, any other error extends its visibility. From the loop, ctx is not canceled by the stop
 // signal and has no deadline: bound the subscriber's own calls. HandleEvent passes its caller's ctx.
+// The loop's workers call subscribers concurrently.
 type Subscriber func(ctx context.Context, value any) (Result, error)
 
 // Result's zero value means done. RequeueAfter sends the message again after that wait and deletes
