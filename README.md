@@ -1,0 +1,278 @@
+# gobworker
+
+[![release](https://img.shields.io/github/v/release/sasaron/gobworker)](https://github.com/sasaron/gobworker/releases)
+[![go.dev docs](https://img.shields.io/badge/go.dev-docs-007d9c?logo=go&logoColor=white)](https://pkg.go.dev/github.com/sasaron/gobworker)
+[![ci](https://img.shields.io/github/actions/workflow/status/sasaron/gobworker/ci.yml?branch=main&label=ci&logo=github)](https://github.com/sasaron/gobworker/actions/workflows/ci.yml)
+[![openssf scorecard](https://api.scorecard.dev/projects/github.com/sasaron/gobworker/badge)](https://scorecard.dev/viewer/?uri=github.com/sasaron/gobworker)
+
+Run long jobs, event handlers and scheduled tasks from one message queue, with each job's state kept in a key-value store.
+
+A job message creates a job item, which the worker holds with a lease while the handler runs and renews from the handler's checkpoints. A crashed worker's lease runs out and another worker takes the job over; a failed job is retried with backoff up to a limit. Event messages go to subscribers, and scheduled tasks run once per period under a job ID derived from the period, so a second trigger for the same period is dropped. Drivers are provided for Amazon SQS, Amazon DynamoDB, Amazon ECS task scale-in protection, and in-memory ones for tests.
+
+## Requirements
+
+- Go 1.26 or later
+- For the AWS drivers: an SQS standard queue, a DynamoDB table with the keys below, and for `ecsprotect`, an ECS task with the agent endpoint (`ECS_AGENT_URI`)
+
+## Install
+
+```sh
+go get github.com/sasaron/gobworker
+```
+
+## Usage
+
+The library is generic over your job message type. The type tells the library its partition (for example a tenant), job ID and kind; a `Codec` turns queue bodies into messages and back, and an `ItemCodec` turns messages into stored fields.
+
+```go
+type Job struct {
+	Tenant, ID, Kind string
+	Payload          []byte
+}
+
+func (j Job) JobRef() gobworker.Ref {
+	return gobworker.Ref{Partition: j.Tenant, ID: j.ID, Kind: j.Kind}
+}
+```
+
+Register job kinds, event subscriptions and scheduled tasks, then run the loop:
+
+```go
+opts := gobworker.Options{Prefix: "myapp"}
+reg := gobworker.NewRegistry[Job](gobworker.ScheduleDef{Name: "cleanup", Every: 24 * time.Hour})
+
+_ = reg.AddJob("import", gobworker.Spec[Job]{
+	Handler: func(ctx context.Context, t *gobworker.Task[Job]) error {
+		for i := range batches {
+			canceled, err := t.Step(ctx, func(ctx context.Context) (gobworker.Progress, error) {
+				return importBatch(ctx, t.Message, i)
+			})
+			if err != nil || canceled {
+				return err
+			}
+		}
+		if err := t.Finalize(ctx); err != nil {
+			return err
+		}
+		return t.Finish(ctx, "")
+	},
+	Protect: time.Hour,
+	Timeout: time.Hour,
+})
+_ = reg.Subscribe("item.changed", onItemChanged)
+_ = reg.AddSchedule("cleanup", gobworker.ScheduleSpec{Handler: cleanup})
+
+queue, err := sqsqueue.Resolve(ctx, sqs.NewFromConfig(cfg), "jobs")
+if err != nil {
+	return err
+}
+store, err := dynamostore.New[Job](dynamodb.NewFromConfig(cfg), "jobs", itemCodec{}, opts)
+if err != nil {
+	return err
+}
+d := gobworker.Deps[Job]{
+	Service: "reports", Options: opts, Queue: queue, Store: store, Registry: reg,
+	Codec: codec{}, IDs: ids{},
+}
+if p, ok := ecsprotect.FromEnv(); ok {
+	d.Protector = p
+}
+loop, err := gobworker.New(d)
+if err != nil {
+	return err
+}
+return loop.Run(ctx)
+```
+
+A scheduler (for example a cron task) starts the same binary with `schedule <name> [<scheduled time> [--attempt <n>]]`, and `gobworker.Trigger` sends the job that runs the task once. `gobworker.Rerun` sends a failed job of a kind marked `Rerunnable` again under a new job ID. Both check their arguments before they read the store, and open the queue through a function only after every check passes, so a wrong command touches no queue:
+
+```go
+err := gobworker.Trigger(ctx, os.Args[1:], gobworker.TriggerEnv[Job]{
+	Service: "reports", Schedules: defs, Options: opts, Codec: codec{}, IDs: ids{}, Store: store,
+	Queue: func(ctx context.Context) (gobworker.Sender, error) {
+		return sqsqueue.Resolve(ctx, sqs.NewFromConfig(cfg), "jobs")
+	},
+})
+```
+
+### Sending jobs
+
+There is no enqueue call. Build the message, write the body with your `Codec.Encode`, and send it on the queue the worker reads:
+
+```go
+body, err := codec{}.Encode("reports", Job{Tenant: "t-1", ID: "import-42", Kind: "import", Payload: p})
+if err != nil {
+    return err
+}
+return queue.Send(ctx, body, 0)
+```
+
+The job ID is the unit of deduplication: a second request with the same ID finds the item and is dropped. This holds while the item exists, until the job ends and for `Retention` after.
+
+### Canceling jobs
+
+`dynamostore.Table.Cancel` cancels by key. A job not taken yet gets a `canceled` item, so its message is dropped when it arrives. A running job becomes `canceling`: `Task.Step` then ends it as `canceled` and reports it to the handler, which returns; a handler that uses `Task.Checkpoint` sees `canceling` and calls `Task.MarkCanceled`. A canceling job whose lease runs out ends as `canceled` on the next receive. Other statuses are returned unchanged.
+
+```go
+status, err := store.Cancel(ctx, "t-1", "import-42", time.Now())
+```
+
+`Loop.Once` handles one message, as one turn of `Run` does; tests step a loop with it. `Registry.Spec` returns a kind as registered, for example to read `Rerunnable`.
+
+`Clock` and `Logger` default to the system clock and `slog.Default()`, and `TracerProvider` and `MeterProvider` to the global ones. Tests can run the loop on `memqueue` and `memstore` with a fake clock.
+
+### Options
+
+Build one `Options` value and pass the same one to the loop (`Deps.Options`), the store driver (`dynamostore.New`) and `Trigger` (`TriggerEnv.Options`). Zero fields take these defaults, and negative durations and counts are rejected. `New` fills the `Spec` fields left zero from `Deps.Options`.
+
+| Field | Default |
+| --- | --- |
+| `Lease` | 5m |
+| `Timeout` | 6h |
+| `MaxErrors` | 5 |
+| `Backoff` | 1m, 2m, 4m, 8m |
+| `Retention` | 90 days |
+| `RetryWindow` | 24h |
+| `Heartbeat` | 1m |
+| `RedeliveryBase` | 30s |
+| `RedeliveryMax` | 15m |
+| `ReceiveWait` | 20s |
+| `ReceiveRetry` | 5s |
+| `CallTimeout` | 10s |
+| `Location` | UTC |
+| `TimeLayout` | RFC 3339 |
+| `Prefix` | `gobworker` |
+| `TriggerPrefix` | `schedule:` |
+
+`ReceiveWait` is the long-polling wait of one receive; zero takes the default, so short polling cannot be chosen, and `sqsqueue` rounds a wait under a second up to one. `ReceiveRetry` is the wait after a failed receive. `RedeliveryBase` doubles per receive up to `RedeliveryMax` for a message kept after a transient failure. `CallTimeout` bounds each store and queue call the loop makes itself, the `Finalize`, `Finish` and unit sends of the scheduled-task handlers, and the calls of `Trigger`; calls a handler makes through `Task` use the handler's context.
+
+### Telemetry
+
+Metric names and span attributes start with `Options.Prefix`:
+
+- Counters `<prefix>.worker.discarded` and `<prefix>.worker.redelivered`
+- Attributes `<prefix>.worker.service`, `.worker.event_type`, `.worker.receive_count` (an integer) and `.worker.outcome` (`ack`, `requeue`, `keep` or `retry`)
+- Attributes `<prefix>.job.kind`, `.job.id` and `.job.status`, and the flags `.job.lease_expired` and `.job.overdue` (always `true` when present)
+
+Spans are named `worker.handle`, `worker.job.lease_expired` and `worker.job.overdue`. Logs use `log/slog` with snake_case keys.
+
+## Drivers
+
+### dynamostore
+
+The table needs these keys. The item key is `pk = <partition>#JOB#<job ID>` and `sk = JOB`.
+
+| Attribute | Type | Role |
+| --- | --- | --- |
+| `pk` | S | partition key |
+| `sk` | S | sort key |
+| `expires_at` | N | TTL attribute, set on terminal items to the end time plus `Retention` |
+
+Other attributes are written by the driver: `service`, `kind`, `status`, `payload`, `created_at`, `finished_at`, `lease_until`, `attempt`, `failures`, `released_attempt`, `failure_attempt`, `failure_reason`, `result`, `total`, `succeeded` and `failed`. `ItemCodec` may add string attributes through `Fields.Meta`; a key that collides with these is rejected. Times are written as `2006-01-02T15:04:05.000000Z07:00` in `Options.Location`.
+
+Enable TTL on `expires_at` to delete finished items. IAM actions on the table: `dynamodb:PutItem`, `dynamodb:GetItem` and `dynamodb:UpdateItem`.
+
+### sqsqueue
+
+IAM actions on the queue: `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility`, plus `sqs:GetQueueUrl` for `Resolve`.
+
+The queue needs:
+
+- A redrive policy to a dead-letter queue. Messages the loop keeps, such as an unreadable body or a kind without a handler, leave the queue only through it, or when the queue's retention period ends and the message is deleted. A job that fails is not one of them: it ends as a `failed` item and its message is deleted
+- A visibility timeout longer than the longest subscriber. Nothing extends the visibility while a subscriber runs; for jobs the loop sets it from the lease
+- A receive wait (`Options.ReceiveWait`) of at most 20 seconds, which `New` checks
+
+### ecsprotect
+
+Sets ECS task scale-in protection while a job runs. Protection does not stop Fargate task retirement or Spot interruption; see [ecsprotect/README.md](ecsprotect/README.md).
+
+## Stopping
+
+The library installs no signal handler. Cancel the context given to `Run` on SIGTERM and SIGINT, for example with `signal.NotifyContext`.
+
+- A waiting receive returns at once
+- A running job gets the stop signal through `Task.Stopping`, `Step` and `Parallel`. Its context is not canceled. It finishes the current step, and the loop releases the job and sends it again without counting a failure
+- A handler that does not watch the stop signal, such as a short scheduled task, runs to its end
+- A subscriber's context is not canceled either, and has no deadline. It finishes the message it has, which is then deleted or kept by its result. A subscriber stopped before it returns leaves its message undeleted: it becomes visible again after the queue's visibility timeout, is handled from the start, and uses one of the receives before the dead-letter queue
+- `Run` returns after the handler returns. There is no time limit
+
+Give the process manager a stop timeout longer than this estimate: the longest of a job's steps, a subscriber and a short scheduled task, plus two `Options.CallTimeout` (10 seconds each by default) for releasing the job and requeueing its message, plus the protector's own call timeout for removing protection (10 seconds in `ecsprotect`). A heartbeat running when the handler returns adds up to two more `CallTimeout`. On ECS on Fargate, `stopTimeout` defaults to 30 seconds and is at most 120 seconds; the fixed part of the estimate uses up the default 30 seconds, so set it higher. A process killed before that, by SIGKILL or out of memory, leaves the job to its lease: after the lease runs out, the next worker that receives the message takes the job over and counts one failure.
+
+## Running outside ECS
+
+The loop needs no ECS. Without `ECS_AGENT_URI`, `ecsprotect.FromEnv` returns false; with a nil `Deps.Protector` nothing is protected and `Spec.Protect` is not checked against limits.
+
+- systemd sends SIGKILL after `TimeoutStopSec` (90 seconds unless the manager's `DefaultTimeoutStopSec` says otherwise), and supervisord after `stopwaitsecs` (10 seconds by default). Raise both to the stop timeout above
+- A worker stopped by a signal exits with status 0. systemd's `Restart=` defaults to `no`, and supervisord's `autorestart` to `unexpected` with exit code 0 expected; use `Restart=always` and `autorestart=true` to keep workers running
+- Stop with SIGTERM or SIGINT, or whatever signal your program turns into the cancellation. A signal it does not handle, such as SIGHUP or SIGQUIT by default, ends the process at once, and the job is not released
+- Credentials and region come from the AWS SDK's default chain: environment variables, the shared config files, or an instance role. An EC2 instance profile gives credentials but not the region; set `AWS_REGION`
+- Start a scheduled task with `<binary> schedule <name>` from a systemd timer or cron at each period boundary in `Options.Location`. The job ID comes from the period, so a second trigger for the same period is dropped. Without a time the trigger runs the period that contains now; pass the scheduled time to run a missed period
+- A systemd timer fires anywhere within `AccuracySec` (1 minute by default) after its calendar time, so a task with a one-minute period can fire in the next period and skip one. Set it to a second:
+
+  ```ini
+  [Timer]
+  OnCalendar=*:0/1
+  AccuracySec=1s
+  ```
+
+## Support scope
+
+What the library promises and requires, whatever the drivers:
+
+- Delivery is at least once. A message can be handled twice, so handlers must be idempotent
+- `Options.Location` must have a fixed offset. A location whose offset changes between 1970 and 2100 is rejected, including one that has since dropped daylight saving time. Stores compare lease times as strings
+- One loop reads one queue and handles one message at a time
+- A job handler must checkpoint more often than its lease. Past the lease another worker takes the job over, and both run at the same time. A short scheduled task writes no checkpoint, so it must end within `ScheduleSpec.Lease` (`Options.Lease` when zero)
+- The queue needs a redrive policy and a visibility timeout longer than the longest subscriber, as under [sqsqueue](#sqsqueue)
+- A handler that runs past `Timeout` is not stopped; the job is marked overdue in telemetry
+- A store that fails uses up the message's receives, and the message can move to the dead-letter queue
+- The API may change before v1
+
+Limits of the current drivers. Each of these widens with another driver:
+
+- The only queue driver is for SQS standard queues, which give no ordering. Jobs and events may arrive in any order
+- The only persistent store is DynamoDB
+- Waits and leases stay within SQS limits. A lease and `RedeliveryMax` are at most 12 hours, a backoff step at most 15 minutes, and `ReceiveWait` at most 20 seconds. A subscriber's `RequeueAfter` and the wait for another worker's lease are cut to 15 minutes
+- SQS keeps a message hidden for at most 12 hours from its first receive, and extending does not reset that. For a job that runs longer, extending fails with a warning on every heartbeat, and each time another worker receives the message it sends it again for later. The item's lease still keeps the job with its worker, so it runs to the end
+- `ecsprotect` protects only tasks started by an ECS service
+- The DynamoDB and SQS drivers have been run against LocalStack 4.4.0 only, not against AWS
+
+Rejected on registration (`AddJob`, `Subscribe`, `SubscribePrefix`, `AddSchedule`), by rules that need neither options nor drivers:
+
+- A `Spec` without a handler, with a negative lease, timeout, protection, max errors or backoff step, or with `Protect` shorter than its own `Timeout`
+- A `ScheduleSpec` without a handler or with a negative lease
+- An empty or repeated job kind, overlapping event prefixes, and a key subscribed twice
+- A schedule not in the list given to `NewRegistry`, and periods that are not whole minutes dividing a day
+
+Rejected by `New`, which knows the options and the drivers:
+
+- `Options` with a negative duration or count, or with a `Location` whose offset changes between 1970 and 2100
+- `Spec.Protect` shorter than the timeout taken from `Options`
+- A job kind or short scheduled task whose lease, or a backoff step, is longer than the queue driver allows
+- `ReceiveWait` or `RedeliveryMax` beyond the queue driver's limits
+- `Spec.Protect` outside the protector's limits (ECS: 1 minute to 48 hours), trigger kinds included. Without a protector the limits are not checked
+- A listed schedule without a handler, and a job kind equal to the trigger kind of a scheduled task
+- Missing dependencies
+
+`Trigger` and `Rerun` reject missing dependencies and wrong arguments before they touch the store or the queue. `Trigger` and `dynamostore.New` also reject `Options` that `New` would reject.
+
+Rejected at run time, on each message:
+
+- A decoded job whose ID is empty or contains `#`, or whose kind is empty. The loop counts it in `<prefix>.worker.discarded` and deletes it
+- A job without a partition, or with `Fields.Meta` keys that collide with the store's own attributes. The take fails, the message is retried, and it ends in the dead-letter queue
+
+## Development
+
+```sh
+go vet ./...
+go test ./...
+go test -race -short ./...
+GOBWORKER_AWS_ENDPOINT=http://localhost:4566 go test ./dynamostore ./sqsqueue
+golangci-lint run
+```
+
+Integration tests create and delete their own table and queue at the endpoint. The design and its reasons are in [docs/design.md](docs/design.md).
+
+## License
+
+Apache-2.0

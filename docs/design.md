@@ -1,0 +1,132 @@
+# Design
+
+## Background and problem
+
+A service that runs work in the background needs three things that a plain queue consumer does not give. A job can run for hours, longer than a message's visibility, and the process can be stopped by a deploy or by scale-in in the middle of it. A message is delivered at least once, so the same job request can arrive twice, and two workers must not run it at the same time. Someone also has to see whether a job is running, finished or failed, and how far it got, after the message is gone.
+
+gobworker puts the state of each job in an item of a key-value store and uses the queue only to deliver requests. The item decides who runs the job; the message only wakes a worker up.
+
+## Goals and scope
+
+Goals:
+
+- Run long jobs with a lease, progress checkpoints, cancellation, takeover after a crash, retries with backoff and a failure limit
+- Run event subscribers and scheduled tasks from the same queue and process
+- Keep the stored item and telemetry names stable, so that other programs and dashboards can read them
+- Keep the library free of any one application's message format, tenancy or ID scheme
+
+Out of scope for v0.1.0:
+
+- More than one queue per loop, and handling more than one message at a time in one loop
+- Ordering of messages
+- Stores other than DynamoDB, and queues other than SQS, beyond the in-memory drivers
+- Stopping a handler that runs past its timeout
+- A forced stop: releasing a running job and returning once a stop deadline passes
+- Listing items stuck without a message, and listing failed jobs
+- Metrics for handling time and failure counts, and continuing the sender's trace
+- Uniqueness by arguments and period at send time
+- Priorities, rate limits, batch completion and workflows
+- Delays over the queue's maximum, and cron expressions for schedules
+- `Options` in `RerunEnv`; `Rerun` uses `DefaultCallTimeout`
+- A lease per long scheduled task (`Schedule`); its trigger job takes `Options.Lease`
+
+## Assumptions and constraints
+
+- Go 1.26 or later (CI runs 1.26 and the latest stable), aws-sdk-go-v2 v1.48.0 (DynamoDB v1.73.2, SQS v1.52.11) and OpenTelemetry v1.47.0
+- The queue delivers at least once and may reorder. Handlers must be idempotent
+- The store has conditional writes on one item and strongly consistent reads
+- Lease times are compared as strings in the store, so `Options.Location` must have a fixed offset (no change between 1970 and 2100) and every writer must use the same one
+- Other programs read the DynamoDB attributes, metric and attribute names and their values. These are fixed by tests with literal values and change only as a breaking change
+
+## Overview
+
+```mermaid
+flowchart LR
+  P[Producer] -->|job or event body| Q[(Queue)]
+  S[Scheduler: Trigger] -->|job body| Q
+  Q --> L[Loop]
+  L -->|Decode| C[Codec]
+  L -->|Take, Retake, Checkpoint, Finish| ST[(Store)]
+  L -->|job| H[Handler]
+  L -->|event| SUB[Subscriber]
+  L -->|Protect, Unprotect| PR[Protector]
+```
+
+The root package holds the loop, the registry and the interfaces. It imports no AWS module. Drivers live in subpackages that import only the root package, the standard library and external modules: `dynamostore`, `sqsqueue`, `ecsprotect`, `memqueue` and `memstore`. Queue limits reach the root package through `Queue.Limits`, and protection limits through `Protector.Limits`, not through constants.
+
+The loop's own timings are `Options` fields too: `ReceiveWait`, `ReceiveRetry`, `RedeliveryMax` and `CallTimeout`. Those the queue bounds (`ReceiveWait`, `RedeliveryMax`) are checked by `New` against `QueueLimits`, which the driver returns alongside its delay and visibility bounds.
+
+The registry keeps what the user registered as given. `New` takes the options from `Deps.Options`, fills the zero fields of every kind, and checks every kind against the options and the drivers. Registration returns only the errors that need neither, so one registry can be checked early and run under different options, and `Registry.Spec` reads back what was registered. The same `Options` value also goes to `dynamostore.New` and `TriggerEnv.Options`. Only zero takes a default; a negative value is rejected rather than treated as unset.
+
+The user's message type `M` is a type parameter everywhere a message appears. The library reads only `M.JobRef()`: the partition, the job ID and the kind. Everything else about a message goes through two codecs. `Codec` reads queue bodies and builds the messages the library sends itself (scheduled units, triggers, reruns). `ItemCodec` turns a message into string metadata and a byte payload for the store and back.
+
+## Detailed design
+
+### Receiving
+
+The loop receives one message at a time, decodes it, and ends it in one of four ways:
+
+| Outcome | Queue call | When |
+| --- | --- | --- |
+| `ack` | Delete | done, a terminal item, or an invalid body |
+| `requeue` | Send, then Delete | a subscriber asks to be called again later, or another worker holds the job's lease (for the rest of it, at least a second); the delay is capped at the queue's maximum delay |
+| `retry` | ChangeVisibility, doubling from `RedeliveryBase` per receive up to `RedeliveryMax` | a failure that waiting can fix |
+| `keep` | none | an unreadable body, a job kind or event key without a handler; only a code fix helps, and the dead-letter queue takes it at the maximum receive count |
+
+`Decode` returns a job, an event or a drop. An error wrapping `ErrUnreadable` keeps the message; `ErrInvalid` counts it in `<prefix>.worker.discarded` and deletes it. A drop lets the codec delete messages it recognizes but has no use for. A decoded job must have an ID without `#` and a kind; the loop treats one without as `ErrInvalid`, since the ID is a part of the item key and the kind picks the handler. Stores apply the same key rule on `Take` and `Cancel`, and also require a partition. `Requeue` sends before it deletes, so a crash in between duplicates the message instead of losing it.
+
+### Jobs
+
+`Store.Take` creates the item as `running` with attempt 1 and a lease. If the item exists, the loop reads it: a terminal item deletes the message, a live lease means another worker runs it and the message is sent again after the rest of the lease, and an expired lease is taken over with `Retake`. `Retake` is conditional on the attempt and failure count the loop read, so two workers that see the same expired lease cannot both take it. A takeover of an attempt that neither released nor failed counts as a failure, because the worker was killed or the handler stopped between steps; at `MaxErrors` the job fails.
+
+While the handler runs, the loop reads the item every `Heartbeat`, keeps the message invisible for the rest of the lease, and reports the job as overdue past `Timeout`. The handler extends the lease through `Task.Checkpoint` or `Task.Step`, which also return `canceling` when someone asked to cancel. Writes are conditional on the attempt in `Claim`, which the task does not re-read: after a takeover, the old handler's writes fail with `ErrConflict` instead of overwriting the new attempt.
+
+A handler ends the job with `Finalize` and then `Finish`. `Finalize` moves the item to `finalizing`, after which a cancel request no longer applies, and `Finish` accepts only a finalizing item. A finalizing item whose lease runs out goes back to `running` on takeover. A handler that returns nil without a terminal item leaves the message to redelivery. Returning an error counts a failure and requeues the message after the kind's backoff; `Permanent` fails the job at once. On the stop signal, `Step` and `Parallel` return `ErrReleased`, the loop writes `Release`, and the next worker takes the job without counting a failure.
+
+`Spec.Protect` asks the `Protector` to keep the process from scale-in for that long while the job runs. It must be at least the kind's timeout, so that protection does not end while the job is expected to run. `New` checks every kind, trigger kinds included, against `Protector.Limits`; the bounds belong to the driver (ECS allows 1 minute to 48 hours). Without a protector nothing is checked.
+
+### Events
+
+The registry routes an event by its key: exact subscriptions first, then prefix subscriptions. Overlapping prefixes are rejected at registration, so a key matches at most one prefix and routing does not depend on registration order. A subscriber returns a `Result` whose `RequeueAfter` sends the message again after a wait, which keeps the worker free instead of sleeping. Like a job handler, a subscriber gets a context the stop signal does not cancel, so it finishes the message it has before `Run` returns. The loop does not extend a subscriber's visibility; the queue's visibility timeout must be longer than the longest subscriber.
+
+### Scheduled tasks
+
+A `ScheduleDef` gives a name and a period that divides a day into whole minutes. The scheduler process calls `Trigger` with the schedule name and, optionally, a scheduled time and an attempt. `Trigger` sends a job whose ID comes from `IDs.Trigger(service, schedule, at, attempt)`, so a second trigger for the same period finds the item and is dropped. It refuses a time in the future, a time older than `Retention`, and a terminal run unless `--attempt` asks for a retry within `RetryWindow`. The arguments are checked before the store is read, and the queue is opened through `TriggerEnv.Queue` only after every check passes, so a wrong command touches no queue. `Rerun` does the same: it checks the key, reads the store for the status and the kind, and opens the queue last.
+
+A short task (`ScheduleSpec`) runs inside the trigger job. It writes no checkpoint, so its lease is not extended: the trigger job takes `ScheduleSpec.Lease`, or `Options.Lease` when zero, and the run must end within it. Past it, another worker that receives the message takes the same period over and runs it alongside. The heartbeat keeps the message hidden for the rest of the lease, as for any job. A long task (`Schedule`) lists units for the period and sends one job per unit, with IDs from `IDs.Scheduled`, so that each unit is retried and reported on its own.
+
+### Stored item
+
+`dynamostore` keeps one item per job at `pk = <partition>#JOB#<job ID>` and `sk = JOB`. Library attributes are fixed names; `Fields.Meta` adds string attributes and is rejected if a key collides with them. Times use `2006-01-02T15:04:05.000000Z07:00` in `Options.Location`, which sorts as a string when the offset is fixed. Terminal writes set `expires_at` to the end time plus `Retention` for DynamoDB TTL.
+
+### Telemetry
+
+Names start with `Options.Prefix`. `<prefix>.job.lease_expired` and `<prefix>.job.overdue` are booleans set to `true`, `<prefix>.job.status` is the terminal status, `<prefix>.worker.outcome` is one of the four outcomes, and `<prefix>.worker.receive_count` is an integer. Log filters and alarms read these values, so tests fix them.
+
+## Alternatives considered
+
+- A message type defined by the library, with the application's fields in a map. Rejected because handlers would parse their own payload out of an untyped value on every call, and the application's existing message format would have to change. A type parameter keeps the application's type and its fields.
+- Using the queue's visibility alone as the lease, without a store. Rejected because visibility cannot be read by others, ends with the message, and has an upper bound (12 hours on SQS), so a long job could not be observed, cancelled or taken over safely.
+- One driver interface covering both the queue and the store. Rejected because they fail independently and are replaced independently; the in-memory drivers also test them separately.
+- Hard-coding SQS limits in the loop. Rejected so that the root package has no AWS knowledge; `Queue.Limits` and `Protector.Limits` let each driver state its bounds and `New` checks every job kind against them.
+- Options given to `NewRegistry`. Rejected because the loop's settings, such as `Heartbeat`, are known only when the loop is built, and two sources of options could disagree.
+- Publishing the backoff and redelivery calculations and the trigger handler. Rejected because `Loop.Once` shows their effects on the queue, which is what callers rely on; the formulas stay free to change.
+- Fixed loop timings (receive wait, retry wait, redelivery cap, call timeout). Rejected because queues other than SQS, and tests, need other values; the values that the queue bounds are checked against its `QueueLimits`.
+- Extending a short scheduled task's lease on each heartbeat while it runs. Rejected because a hung task would then hold its period forever; a lease set per task keeps the bound explicit, as checkpoints do for jobs.
+- Canceling a subscriber's context on the stop signal. Rejected because the message then used up a receive and ran again, while a job handler on the same signal finishes its step.
+- A `Sender` in `TriggerEnv` and `RerunEnv`. Rejected because building one may already call the queue service, before a wrong argument is refused.
+
+## Risks and open questions
+
+- The API may change before v1, in particular the split between `Codec` and `ItemCodec` and the fields of `Options`.
+- The DynamoDB and SQS drivers have been run only against an emulator (LocalStack 4.4.0), not against AWS. The wire tests fix the requests the drivers send.
+- SQS hides a message for at most 12 hours from its first receive. A job longer than that keeps its item lease, but its message is received and sent again by other workers every few minutes, with a warning on every heartbeat.
+- The scheduled-task parts of `Codec`, and the names `ScheduleDef`, `ScheduleSpec` and `Schedule`, are to be reorganized in v0.2.0.
+- A failed `Protect` is logged and tried again at the next heartbeat; the job runs unprotected in between. A failed `Unprotect` is tried again before the next receive.
+
+## Verification
+
+- Unit tests on the root package run the loop on `memqueue` and `memstore` with a fake clock, and use `testing/synctest` for the heartbeat. They follow the common uses: a job run to the end, retries and the failure limit, a duplicate delivery, heartbeat, stop and protection, events, scheduled tasks and reruns.
+- `internal/storetest` is one conformance suite run against `memstore` and, when `GOBWORKER_AWS_ENDPOINT` is set, against `dynamostore` on a fresh table. The `dynamostore` and `sqsqueue` integration tests run only on a local emulator, not in CI.
+- Wire tests fix, with literal values, the DynamoDB keys, attribute names, time strings and expressions that `Take` and `Get` send. Observe tests fix the span names, metric names, attribute names and their values.
+- `go vet`, `go test`, `go test -race -short` and `golangci-lint` run in CI.
