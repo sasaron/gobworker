@@ -195,24 +195,26 @@ func newFixtureWith(t *testing.T, opts gobworker.Options, periods []gobworker.Pe
 		}
 	}
 	f.deps = gobworker.Deps[msg]{
-		Service:  service,
-		Options:  opts,
-		Queue:    f.queue,
-		Store:    f.store,
-		Registry: f.reg,
-		Codec:    codec{service: service},
-		RunCodec: runCodec{},
-		IDs:      ids{},
-		Clock:    clk,
-		Logger:   slog.New(slog.NewTextHandler(io.MultiWriter(f.log, io.Discard), nil)),
-		Rand:     func() float64 { return 0.5 },
+		Service: service,
+		Options: opts,
+		Config: gobworker.Config[msg]{Queues: []gobworker.QueueConfig[msg]{
+			{Name: "jobs", Registries: []*gobworker.Registry[msg]{f.reg}},
+		}},
+		OpenQueue: func(context.Context, string) (gobworker.Queue, error) { return f.queue, nil },
+		Store:     f.store,
+		Codec:     codec{service: service},
+		RunCodec:  runCodec{},
+		IDs:       ids{},
+		Clock:     clk,
+		Logger:    slog.New(slog.NewTextHandler(io.MultiWriter(f.log, io.Discard), nil)),
+		Rand:      func() float64 { return 0.5 },
 	}
 	return f
 }
 
 func (f *fixture) loop() *gobworker.Loop[msg] {
 	f.t.Helper()
-	l, err := gobworker.New(f.deps)
+	l, err := gobworker.New(f.t.Context(), f.deps)
 	if err != nil {
 		f.t.Fatalf("New() error = %v", err)
 	}

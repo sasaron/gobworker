@@ -62,6 +62,14 @@ The user's message type `M` is a type parameter everywhere a message appears. Th
 
 ## Detailed design
 
+### Configuration
+
+`Deps.Config` lists the queues a loop reads. Each `QueueConfig` names a queue, gives its concurrency and lists the registries that handle its messages. The configuration is a Go value with no file format, and it names queues rather than holding drivers: `New` opens each through `Deps.OpenQueue`, so that a missing queue is found when the loop is built. Concurrency is per queue; nothing is shared across queues and no queue is read before another. Zero concurrency means 1, as zero `Options` fields take a default, and a negative one is rejected.
+
+The registries are listed per queue, so the configuration itself says which queue handles a kind. A registry may serve several queues. The registries of one queue must not share a job kind, a schedule, an event key or overlapping event key prefixes, since either could take the message; an event key is looked up as an exact subscription in every registry before any prefix. `New` merges the job kinds of a queue's registries, checks them against that queue's limits, and sends the units of a long scheduled task to the queue its trigger job came from. Spans and metrics keep one `Options.Prefix` for every queue.
+
+`Run` and `Once` still read one queue with one message at a time. They return an error for a configuration with more than one queue or a concurrency above 1, rather than read part of it.
+
 ### Receiving
 
 The loop receives one message at a time, decodes it, and ends it in one of four ways:
@@ -115,17 +123,21 @@ Names start with `Options.Prefix`. `<prefix>.job.lease_expired` and `<prefix>.jo
 - Extending a short scheduled task's lease on each heartbeat while it runs. Rejected because a hung task would then hold its period forever; a lease set per task keeps the bound explicit, as checkpoints do for jobs.
 - Canceling a subscriber's context on the stop signal. Rejected because the message then used up a receive and ran again, while a job handler on the same signal finishes its step.
 - A `Sender` in `TriggerEnv` and `RerunEnv`. Rejected because building one may already call the queue service, before a wrong argument is refused.
+- One list of registries shared by every queue in `Config`. Rejected because sending a kind to its queue would then need a separate map from kinds to queues; listing registries per queue says it in one place.
+- Queue drivers in `Config` instead of names. Rejected because the loop could then not report every missing queue by name, and the configuration would not be plain values.
+- Registrations checked across registries as they are made. Rejected because a registry does not know which queues it will serve; `Config.Validate` checks the registries of each queue together.
 
 ## Risks and open questions
 
 - The API may change before v1, in particular the split between `Codec`, `RunCodec` and `ItemCodec` and the fields of `Options`.
 - The DynamoDB and SQS drivers have been run only against an emulator (LocalStack 4.4.0), not against AWS. The wire tests fix the requests the drivers send.
 - SQS hides a message for at most 12 hours from its first receive. A job longer than that keeps its item lease, but its message is received and sent again by other workers every few minutes, with a warning on every heartbeat.
+- `Run` and `Once` refuse a configuration with more than one queue or a concurrency above 1 until the loop reads several queues at once. Event subscriptions added after `New` are not checked across the registries of a queue.
 - A failed `Protect` is logged and tried again at the next heartbeat; the job runs unprotected in between. A failed `Unprotect` is tried again before the next receive.
 
 ## Verification
 
-- Unit tests on the root package run the loop on `memqueue` and `memstore` with a fake clock, and use `testing/synctest` for the heartbeat. They follow the common uses: a job run to the end, retries and the failure limit, a duplicate delivery, heartbeat, stop and protection, events, scheduled tasks and reruns.
+- Unit tests on the root package run the loop on `memqueue` and `memstore` with a fake clock, and use `testing/synctest` for the heartbeat. They follow the common uses: a job run to the end, retries and the failure limit, a duplicate delivery, heartbeat, stop and protection, events, scheduled tasks and reruns. Configuration tests build a loop from three queues with their own concurrency through a recording `OpenQueue`, and check every rejection of `Config.Validate` by its literal error.
 - `internal/storetest` is one conformance suite run against `memstore` and, when `GOBWORKER_AWS_ENDPOINT` is set, against `dynamostore` on a fresh table. The `dynamostore` and `sqsqueue` integration tests run only on a local emulator, not in CI.
 - Wire tests fix, with literal values, the DynamoDB keys, attribute names, time strings and expressions that `Take` and `Get` send. Observe tests fix the span names, metric names, attribute names and their values.
 - `go vet`, `go test`, `go test -race -short` and `golangci-lint` run in CI.

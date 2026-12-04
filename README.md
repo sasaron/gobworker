@@ -68,22 +68,25 @@ _ = reg.Subscribe("item.changed", onItemChanged)
 _ = reg.AddScheduledFunc("cleanup", gobworker.ScheduledFunc{Handler: cleanup})
 _ = reg.AddScheduledJobs("nightly-import", gobworker.ScheduledJobs[Job]{Kind: "import", Units: importUnits})
 
-queue, err := sqsqueue.Resolve(ctx, sqs.NewFromConfig(cfg), "jobs")
-if err != nil {
-	return err
-}
 store, err := dynamostore.New[Job](dynamodb.NewFromConfig(cfg), "jobs", itemCodec{}, opts)
 if err != nil {
 	return err
 }
+sqsClient := sqs.NewFromConfig(cfg)
 d := gobworker.Deps[Job]{
-	Service: "reports", Options: opts, Queue: queue, Store: store, Registry: reg,
+	Service: "reports", Options: opts, Store: store,
+	Config: gobworker.Config[Job]{Queues: []gobworker.QueueConfig[Job]{
+		{Name: "jobs", Registries: []*gobworker.Registry[Job]{reg}},
+	}},
+	OpenQueue: func(ctx context.Context, name string) (gobworker.Queue, error) {
+		return sqsqueue.Resolve(ctx, sqsClient, name)
+	},
 	Codec: codec{}, RunCodec: runCodec{}, IDs: ids{},
 }
 if p, ok := ecsprotect.FromEnv(); ok {
 	d.Protector = p
 }
-loop, err := gobworker.New(d)
+loop, err := gobworker.New(ctx, d)
 if err != nil {
 	return err
 }
@@ -126,6 +129,20 @@ status, err := store.Cancel(ctx, "t-1", "import-42", time.Now())
 `Loop.Once` handles one message, as one turn of `Run` does; tests step a loop with it. `Registry.Spec` returns a kind as registered, for example to read `Rerunnable`.
 
 `Clock` and `Logger` default to the system clock and `slog.Default()`, and `TracerProvider` and `MeterProvider` to the global ones. Tests can run the loop on `memqueue` and `memstore` with a fake clock.
+
+### Configuration
+
+`Deps.Config` says which queues a loop reads. Each `QueueConfig` has a name, a concurrency (zero means 1) and the registries that handle the queue's messages. `New` opens every queue through `Deps.OpenQueue` and checks each queue's job kinds against that queue's limits. A registry may serve several queues. A job sent to a queue whose registries lack its kind is kept until the dead-letter queue takes it. Units of a long scheduled task go to the queue its trigger job came from. Spans and metrics keep the one `Options.Prefix`.
+
+```go
+config := gobworker.Config[Job]{Queues: []gobworker.QueueConfig[Job]{
+	{Name: "imports", Concurrency: 4, Registries: []*gobworker.Registry[Job]{imports}},
+	{Name: "reports", Concurrency: 1, Registries: []*gobworker.Registry[Job]{reports}},
+	{Name: "events", Concurrency: 8, Registries: []*gobworker.Registry[Job]{imports, reports}},
+}}
+```
+
+`New` builds a loop from this configuration, but `Run` does not read several queues yet (see [Support scope](#support-scope)).
 
 ### Options
 
@@ -227,7 +244,7 @@ What the library promises and requires, whatever the drivers:
 
 - Delivery is at least once. A message can be handled twice, so handlers must be idempotent
 - `Options.Location` must have a fixed offset. A location whose offset changes between 1970 and 2100 is rejected, including one that has since dropped daylight saving time. Stores compare lease times as strings
-- One loop reads one queue and handles one message at a time
+- `Config` can name several queues, each with its own concurrency and registries, but `Run` and `Once` still read one queue and handle one message at a time. They return an error for a configuration with more than one queue or a concurrency above 1
 - A job handler must checkpoint more often than its lease. Past the lease another worker takes the job over, and both run at the same time. A short scheduled task writes no checkpoint, so it must end within `ScheduledFunc.Lease` (`Options.Lease` when zero)
 - The queue needs a redrive policy and a visibility timeout longer than the longest subscriber, as under [sqsqueue](#sqsqueue)
 - A handler that runs past `Timeout` is not stopped; the job is marked overdue in telemetry
@@ -260,6 +277,8 @@ Rejected by `New`, which knows the options and the drivers:
 - `Spec.Protect` outside the protector's limits (ECS: 1 minute to 48 hours), trigger kinds included. Without a protector the limits are not checked
 - A listed schedule without a handler, and a job kind equal to the trigger kind of a scheduled task
 - Periods without a `RunCodec`, and long scheduled tasks without `IDs`
+- A `Config` with no queue, a queue without a name or a registry, a repeated queue name, a negative concurrency, or registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes. `Config.Validate` checks these alone
+- A queue that `Deps.OpenQueue` can't open
 - Missing dependencies
 
 `Trigger` and `Rerun` reject missing dependencies and wrong arguments before they touch the store or the queue. `Trigger` and `dynamostore.New` also reject `Options` that `New` would reject.
