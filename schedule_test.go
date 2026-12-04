@@ -127,6 +127,19 @@ func TestTrigger_NoTime_SendsCurrentPeriod(t *testing.T) {
 	}
 }
 
+// Trigger needs a RunCodec to build the trigger job, and sends nothing without one.
+func TestTrigger_NoRunCodec_Rejected(t *testing.T) {
+	tf := newTrigger(t0.Add(42*time.Minute), hourly)
+	tf.env.RunCodec = nil
+	err := tf.run(t, "hourly")
+	if err == nil || err.Error() != "gobworker: missing trigger dependencies" {
+		t.Errorf("Trigger() error = %v, want gobworker: missing trigger dependencies", err)
+	}
+	if n := len(tf.queue.Messages()); n != 0 {
+		t.Errorf("sent %d, want 0", n)
+	}
+}
+
 // A numbered attempt sends a daily run whose previous attempt failed, within the retry window, with
 // a job ID by attempt. The same attempt again is sent with the same job ID for the loop to drop.
 func TestTrigger_Attempt_RetriesFailedDailyRun(t *testing.T) {
@@ -339,5 +352,21 @@ func TestRerun_FailedJob_SentAsNewJob(t *testing.T) {
 	s.Put(gobworker.Item[msg]{Message: env.Job, Service: service, Status: gobworker.StatusRunning, Attempt: 1})
 	if err := gobworker.Rerun(t.Context(), rerunEnv(t, s, q), "TENANT#t-1", "job-1"); err == nil || len(q.Messages()) != 1 {
 		t.Errorf("second Rerun() error = %v, sent %d", err, len(q.Messages()))
+	}
+}
+
+// Rerun needs a RunCodec to build the new job, and sends nothing without one.
+func TestRerun_NoRunCodec_Rejected(t *testing.T) {
+	s := memstore.New[msg](itemCodec{})
+	s.Put(gobworker.Item[msg]{Message: message(), Service: service, Status: gobworker.StatusFailed, Attempt: 3})
+	q := memqueue.New(memqueue.Options{})
+	e := rerunEnv(t, s, q)
+	e.RunCodec = nil
+	err := gobworker.Rerun(t.Context(), e, "TENANT#t-1", "job-1")
+	if err == nil || err.Error() != "gobworker: missing rerun dependencies" {
+		t.Errorf("Rerun() error = %v, want gobworker: missing rerun dependencies", err)
+	}
+	if n := len(q.Messages()); n != 0 {
+		t.Errorf("sent %d, want 0", n)
 	}
 }

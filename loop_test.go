@@ -557,6 +557,19 @@ func TestNew_PeriodWithoutRunCodec_Rejected(t *testing.T) {
 	}
 }
 
+// A long scheduled task needs a RunCodec too: its trigger job carries the scheduled time.
+func TestNew_ScheduledJobsWithoutRunCodec_Rejected(t *testing.T) {
+	f := newFixtureWith(t, gobworker.Options{}, []gobworker.Period{{Name: "hourly", Every: time.Hour}})
+	f.deps.RunCodec = nil
+	if err := f.reg.AddScheduledJobs("hourly", gobworker.ScheduledJobs[msg]{Kind: "import", Units: func(context.Context, time.Time) ([]gobworker.Unit[msg], error) { return nil, nil }}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := gobworker.New(f.deps)
+	if err == nil || err.Error() != "gobworker: scheduled tasks need a RunCodec" {
+		t.Errorf("New() error = %v, want gobworker: scheduled tasks need a RunCodec", err)
+	}
+}
+
 // Run handles messages until its context is canceled, then returns nil.
 func TestLoop_Run_HandlesUntilCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())

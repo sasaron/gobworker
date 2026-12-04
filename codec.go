@@ -31,7 +31,7 @@ type Codec[M Message] interface {
 type RunCodec[M Message] interface {
 	// Scheduled returns the job of one unit of a long scheduled task, from the unit's message.
 	Scheduled(unit M, jobID, kind, schedule string) M
-	// Trigger returns the job that runs a scheduled task once, carrying the scheduled time as formatted by the loop.
+	// Trigger returns the job that runs a scheduled task once, carrying the scheduled time as Trigger formats it with Options.
 	Trigger(jobID, kind, schedule, scheduledAt string) (M, error)
 	// ScheduledAt reads back the scheduled time that Trigger put in the message.
 	ScheduledAt(m M) (string, error)
