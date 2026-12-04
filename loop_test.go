@@ -577,6 +577,9 @@ func TestNew_ScheduledJobsWithoutRunCodec_Rejected(t *testing.T) {
 	if err := f.reg.AddScheduledJobs("hourly", gobworker.ScheduledJobs[msg]{Kind: "import", Units: func(context.Context, time.Time) ([]gobworker.Unit[msg], error) { return nil, nil }}); err != nil {
 		t.Fatal(err)
 	}
+	if err := f.reg.AddJob("import", gobworker.Spec[msg]{Handler: complete}); err != nil {
+		t.Fatal(err)
+	}
 	_, err := gobworker.New(t.Context(), f.deps)
 	if err == nil || err.Error() != "gobworker: scheduled tasks need a RunCodec" {
 		t.Errorf("New() error = %v, want gobworker: scheduled tasks need a RunCodec", err)

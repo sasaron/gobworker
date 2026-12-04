@@ -154,9 +154,14 @@ func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
 	if d.Protector != nil {
 		protect = d.Protector.Limits()
 	}
-	routes, err := d.Config.routes(opts)
+	routes, jobKinds, err := d.Config.routes(opts)
 	if err != nil {
 		return nil, err
+	}
+	if d.Dispatcher == nil {
+		if err := checkUnitKinds(d.Config, jobKinds); err != nil {
+			return nil, err
+		}
 	}
 	queues, err := openQueues(ctx, d, opts.CallTimeout)
 	if err != nil {
@@ -170,11 +175,6 @@ func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
 			return nil, err
 		}
 		lanes = append(lanes, ln)
-	}
-	if d.Dispatcher == nil {
-		if err := checkUnitKinds(d.Config, routes); err != nil {
-			return nil, err
-		}
 	}
 	return &Loop[M]{
 		service:     d.Service,
@@ -241,11 +241,11 @@ func loopDispatcher[M Message](d Deps[M], routes map[string]string, queues []Que
 }
 
 // checkUnitKinds is for the default dispatcher only: a caller's dispatcher may route a kind elsewhere.
-func checkUnitKinds[M Message](c Config[M], routes map[string]string) error {
+func checkUnitKinds[M Message](c Config[M], jobKinds map[string]string) error {
 	for _, qc := range c.Queues {
 		for _, r := range qc.Registries {
 			for _, name := range slices.Sorted(maps.Keys(r.scheduledJobs)) {
-				if kind := r.scheduledJobs[name].Kind; routes[kind] == "" {
+				if kind := r.scheduledJobs[name].Kind; jobKinds[kind] == "" {
 					return fmt.Errorf("gobworker: schedule %s sends units of job kind %s, which no queue handles", name, kind)
 				}
 			}

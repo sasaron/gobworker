@@ -143,15 +143,17 @@ status, err := store.Cancel(ctx, "t-1", "import-42", time.Now())
 config := gobworker.Config[Job]{Queues: []gobworker.QueueConfig[Job]{
 	{Name: "imports", Concurrency: 4, Registries: []*gobworker.Registry[Job]{imports}},
 	{Name: "reports", Concurrency: 1, Registries: []*gobworker.Registry[Job]{reports}},
-	{Name: "events", Concurrency: 8, Registries: []*gobworker.Registry[Job]{imports, reports}},
+	{Name: "events", Concurrency: 8, Registries: []*gobworker.Registry[Job]{events}},
 }}
 ```
+
+Here `events` holds only event subscriptions; `imports` and `reports` hold the job kinds and schedules of their queue.
 
 `Run` starts as many workers on a queue as its concurrency. Each worker receives one message and handles it to the end, so a queue never handles more than its concurrency, and a queue whose workers are busy with long jobs does not hold up the others. Handlers, subscribers, the codecs, `Clock` and `Rand` are then called from several goroutines at once. `Once` handles one message and refuses a loop of several queues.
 
 ### Options
 
-Build one `Options` value and pass the same one to the loop (`Deps.Options`), the store driver (`dynamostore.New`) and `Trigger` (`TriggerEnv.Options`). Zero fields take these defaults, and negative durations and counts are rejected. `New` fills the `Spec` fields left zero from `Deps.Options`.
+Build one `Options` value and pass the same one to the loop (`Deps.Options`), the store driver (`dynamostore.New`), `Trigger` (`TriggerEnv.Options`) and `NewDispatcher`. Zero fields take these defaults, and negative durations and counts are rejected. `New` fills the `Spec` fields left zero from `Deps.Options`.
 
 | Field | Default |
 | --- | --- |

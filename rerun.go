@@ -9,7 +9,7 @@ import (
 
 // RerunEnv is what Rerun needs.
 type RerunEnv[M Message] struct {
-	// Service is passed to IDs and Codec.Encode.
+	// Service is passed to IDs. Dispatcher encodes the job under its own service.
 	Service string
 	// Config is the loop's: its registries tell which kinds are rerunnable.
 	Config Config[M]

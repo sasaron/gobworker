@@ -7,7 +7,8 @@ import (
 	"time"
 )
 
-// Options are taken by Deps, TriggerEnv and dynamostore.New; build one value and pass it to all three.
+// Options are taken by Deps, TriggerEnv, NewDispatcher and dynamostore.New; build one value and pass
+// it to all four.
 // Zero fields take the library defaults; negative durations and counts are rejected.
 type Options struct {
 	// Lease, Timeout, MaxErrors and Backoff apply to job kinds whose Spec leaves them zero.

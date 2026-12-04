@@ -12,7 +12,7 @@ import (
 // TriggerEnv is what Trigger needs. Trigger runs in the scheduler process, which opens only the
 // store and the queue.
 type TriggerEnv[M Message] struct {
-	// Service is passed to IDs and Codec.Encode.
+	// Service is passed to IDs. Dispatcher encodes the job under its own service.
 	Service string
 	// Periods is the same list the service's registry takes.
 	Periods []Period

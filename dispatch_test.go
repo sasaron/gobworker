@@ -183,19 +183,25 @@ func TestNew_JobKindIsTriggerKindOfAnotherQueue_Rejected(t *testing.T) {
 	}
 	rt.f.deps.Config.Queues[1].Registries = append(rt.f.deps.Config.Queues[1].Registries, clash)
 	_, err := gobworker.New(t.Context(), rt.f.deps)
-	want := "gobworker: job kind schedule:hourly is on queues imports and reports"
+	want := "gobworker: job kind schedule:hourly on queue reports is the trigger kind of schedule hourly on queue imports"
 	if err == nil || err.Error() != want {
 		t.Errorf("New() error = %v, want %s", err, want)
 	}
 }
 
-// The dispatcher opens a queue on its first job, once, and no other queue.
-func TestQueueDispatcher_Dispatch_OpensItsQueueOnce(t *testing.T) {
+// The dispatcher opens no queue before its first job.
+func TestNewDispatcher_NoJob_OpensNothing(t *testing.T) {
+	rt := newRouted(t)
+	rt.dispatcher(t)
+	if len(rt.opens) != 0 {
+		t.Errorf("opened %v, want nothing", rt.opens)
+	}
+}
+
+// The dispatcher opens the queue of a kind once, however many jobs it sends there.
+func TestQueueDispatcher_TwoJobs_OpensTheirQueueOnce(t *testing.T) {
 	rt := newRouted(t)
 	d := rt.dispatcher(t)
-	if len(rt.opens) != 0 {
-		t.Fatalf("opened %v before any job, want nothing", rt.opens)
-	}
 	for _, id := range []string{"job-1", "job-2"} {
 		if err := d.Dispatch(t.Context(), msg{ID: id, Kind: "report", Tenant: "TENANT#t-1", Actor: "user-1"}); err != nil {
 			t.Fatal(err)
@@ -233,9 +239,223 @@ func TestQueueDispatcher_OpenFails_NamesTheQueue(t *testing.T) {
 }
 
 // NewDispatcher needs a service, a codec and an opener.
-func TestNewDispatcher_MissingOpener_Rejected(t *testing.T) {
-	_, err := gobworker.NewDispatcher(service, newRouted(t).f.deps.Config, schedOpts, codec{service: service}, nil)
-	if want := "gobworker: missing dispatcher dependencies"; err == nil || err.Error() != want {
-		t.Errorf("NewDispatcher() error = %v, want %s", err, want)
+func TestNewDispatcher_MissingDependency_Rejected(t *testing.T) {
+	open := func(context.Context, string) (gobworker.Sender, error) { return nil, nil }
+	for _, tc := range []struct {
+		name    string
+		service string
+		codec   gobworker.Codec[msg]
+		open    func(context.Context, string) (gobworker.Sender, error)
+	}{
+		{"no service", "", codec{service: service}, open},
+		{"no codec", service, nil, open},
+		{"no opener", service, codec{service: service}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := gobworker.NewDispatcher(tc.service, newRouted(t).f.deps.Config, schedOpts, tc.codec, tc.open)
+			if want := "gobworker: missing dispatcher dependencies"; err == nil || err.Error() != want {
+				t.Errorf("NewDispatcher() error = %v, want %s", err, want)
+			}
+		})
+	}
+}
+
+// failingSender fails every send.
+type failingSender struct{}
+
+func (failingSender) Send(context.Context, []byte, time.Duration) error { return errBoom }
+
+// A send that fails names the queue apart from a failed open.
+func TestQueueDispatcher_SendFails_NamesTheQueue(t *testing.T) {
+	d, err := gobworker.NewDispatcher(service, newRouted(t).f.deps.Config, schedOpts, codec{service: service}, func(context.Context, string) (gobworker.Sender, error) {
+		return failingSender{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = d.Dispatch(t.Context(), msg{ID: "job-1", Kind: "report", Tenant: "TENANT#t-1", Actor: "user-1"})
+	if want := "gobworker: can't send to queue reports: boom"; err == nil || err.Error() != want {
+		t.Errorf("Dispatch() error = %v, want %s", err, want)
+	}
+}
+
+// An opener that returns no queue and no error fails the job instead of panicking.
+func TestQueueDispatcher_OpenReturnsNoQueue_Fails(t *testing.T) {
+	d, err := gobworker.NewDispatcher(service, newRouted(t).f.deps.Config, schedOpts, codec{service: service}, func(context.Context, string) (gobworker.Sender, error) {
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = d.Dispatch(t.Context(), msg{ID: "job-1", Kind: "report", Tenant: "TENANT#t-1", Actor: "user-1"})
+	if want := "gobworker: can't open queue reports: open returned no queue"; err == nil || err.Error() != want {
+		t.Errorf("Dispatch() error = %v, want %s", err, want)
+	}
+}
+
+// A queue that failed to open is opened again on the next job.
+func TestQueueDispatcher_OpenFailedOnce_RetriedOnNextJob(t *testing.T) {
+	rt := newRouted(t)
+	fail := true
+	d, err := gobworker.NewDispatcher(service, rt.f.deps.Config, schedOpts, codec{service: service}, func(_ context.Context, name string) (gobworker.Sender, error) {
+		if fail {
+			fail = false
+			return nil, errBoom
+		}
+		return rt.queues[name], nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := msg{ID: "job-1", Kind: "report", Tenant: "TENANT#t-1", Actor: "user-1"}
+	_ = d.Dispatch(t.Context(), job)
+	if err := d.Dispatch(t.Context(), job); err != nil {
+		t.Errorf("second Dispatch() error = %v, want nil", err)
+	}
+}
+
+// A slow open of one queue does not hold up jobs for a queue already open.
+func TestQueueDispatcher_SlowOpen_OtherQueueSends(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt := newRouted(t)
+		hold := make(chan struct{})
+		d, err := gobworker.NewDispatcher(service, rt.f.deps.Config, schedOpts, codec{service: service}, func(_ context.Context, name string) (gobworker.Sender, error) {
+			if name == "imports" {
+				<-hold
+			}
+			return rt.queues[name], nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := msg{ID: "job-1", Kind: "report", Tenant: "TENANT#t-1", Actor: "user-1"}
+		if err := d.Dispatch(t.Context(), report); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			_ = d.Dispatch(t.Context(), msg{ID: "trigger-1", Kind: "schedule:hourly", Tenant: "GLOBAL", Actor: "hourly"})
+		}()
+		synctest.Wait()
+		report.ID = "job-2"
+		if err := d.Dispatch(t.Context(), report); err != nil {
+			t.Errorf("Dispatch() while imports opens: error = %v, want nil", err)
+		}
+		close(hold)
+	})
+}
+
+// A job waiting for its queue to open gives up when its own context ends.
+func TestQueueDispatcher_WaitingForOpen_StopsAtItsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt := newRouted(t)
+		hold := make(chan struct{})
+		d, err := gobworker.NewDispatcher(service, rt.f.deps.Config, schedOpts, codec{service: service}, func(_ context.Context, name string) (gobworker.Sender, error) {
+			<-hold
+			return rt.queues[name], nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		job := msg{ID: "job-1", Kind: "report", Tenant: "TENANT#t-1", Actor: "user-1"}
+		go func() { _ = d.Dispatch(t.Context(), job) }()
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		job.ID = "job-2"
+		err = d.Dispatch(ctx, job)
+		if want := "gobworker: can't open queue reports: context deadline exceeded"; err == nil || err.Error() != want {
+			t.Errorf("Dispatch() error = %v, want %s", err, want)
+		}
+		close(hold)
+	})
+}
+
+// With a TriggerPrefix of its own, the trigger job still goes to the queue of its schedule.
+func TestTrigger_OwnTriggerPrefix_SendsToScheduleQueue(t *testing.T) {
+	rt := newRouted(t)
+	opts := schedOpts
+	opts.TriggerPrefix = "cron:"
+	d, err := gobworker.NewDispatcher(service, rt.f.deps.Config, opts, codec{service: service}, func(_ context.Context, name string) (gobworker.Sender, error) {
+		return rt.queues[name], nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := gobworker.TriggerEnv[msg]{
+		Service: service, Periods: []gobworker.Period{hourly}, Options: opts, RunCodec: runCodec{}, IDs: ids{},
+		Store: rt.f.store.Store, Dispatcher: d, Clock: &clock{now: t0.Add(time.Minute)}, Logger: slog.New(slog.DiscardHandler),
+	}
+	if err := gobworker.Trigger(t.Context(), []string{"schedule", "hourly"}, e); err != nil {
+		t.Fatal(err)
+	}
+	if got := rt.kinds(t, "imports"); !slices.Equal(got, []string{"cron:hourly"}) {
+		t.Errorf("imports holds %v, want [cron:hourly]", got)
+	}
+}
+
+// The loop sends units on the queues New opened, without opening them again.
+func TestRun_DefaultDispatcher_OpensNoQueueAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt := newRouted(t)
+		var opened []string
+		rt.f.deps.OpenQueue = func(_ context.Context, name string) (gobworker.Queue, error) {
+			opened = append(opened, name)
+			return rt.queues[name], nil
+		}
+		rt.trigger(t, rt.dispatcher(t))
+		runUntilIdle(t, rt.f.loop())
+		if want := []string{"imports", "reports"}; !slices.Equal(opened, want) {
+			t.Errorf("OpenQueue called for %v, want %v", opened, want)
+		}
+	})
+}
+
+// A unit kind that is only a trigger kind has no job handler, so New refuses it.
+func TestNew_UnitKindIsTriggerKind_Rejected(t *testing.T) {
+	rt := newRouted(t)
+	units := gobworker.NewRegistry[msg](daily)
+	if err := units.AddScheduledJobs("daily", gobworker.ScheduledJobs[msg]{Kind: "schedule:hourly", Units: func(context.Context, time.Time) ([]gobworker.Unit[msg], error) { return nil, nil }}); err != nil {
+		t.Fatal(err)
+	}
+	rt.f.deps.Config.Queues[1].Registries = append(rt.f.deps.Config.Queues[1].Registries, units)
+	_, err := gobworker.New(t.Context(), rt.f.deps)
+	want := "gobworker: schedule daily sends units of job kind schedule:hourly, which no queue handles"
+	if err == nil || err.Error() != want {
+		t.Errorf("New() error = %v, want %s", err, want)
+	}
+}
+
+// A unit kind no queue handles is reported before any queue is opened.
+func TestNew_UnitKindOnNoQueueAndOpenFails_UnitKindReported(t *testing.T) {
+	rt := newRouted(t)
+	rt.f.deps.Config.Queues = rt.f.deps.Config.Queues[:1]
+	rt.f.deps.OpenQueue = func(context.Context, string) (gobworker.Queue, error) { return nil, errBoom }
+	_, err := gobworker.New(t.Context(), rt.f.deps)
+	want := "gobworker: schedule hourly sends units of job kind report, which no queue handles"
+	if err == nil || err.Error() != want {
+		t.Errorf("New() error = %v, want %s", err, want)
+	}
+}
+
+// Rerun checks the configuration it is given before it reads the store.
+func TestRerun_InvalidConfig_Rejected(t *testing.T) {
+	rt := newRouted(t)
+	cfg := rt.f.deps.Config
+	cfg.Queues = append(cfg.Queues, gobworker.QueueConfig[msg]{Name: "reports", Registries: cfg.Queues[1].Registries})
+	s := memstore.New[msg](itemCodec{})
+	e := gobworker.RerunEnv[msg]{Service: service, Config: cfg, RunCodec: runCodec{}, IDs: ids{}, Store: s, Dispatcher: rt.dispatcher(t), Logger: slog.New(slog.DiscardHandler)}
+	err := gobworker.Rerun(t.Context(), e, "TENANT#t-1", "job-1")
+	if want := "gobworker: queue reports configured twice"; err == nil || err.Error() != want {
+		t.Errorf("Rerun() error = %v, want %s", err, want)
+	}
+}
+
+// Rerun without a configuration is missing a dependency.
+func TestRerun_NoConfig_Rejected(t *testing.T) {
+	rt := newRouted(t)
+	e := gobworker.RerunEnv[msg]{Service: service, RunCodec: runCodec{}, IDs: ids{}, Store: memstore.New[msg](itemCodec{}), Dispatcher: rt.dispatcher(t)}
+	err := gobworker.Rerun(t.Context(), e, "TENANT#t-1", "job-1")
+	if want := "gobworker: missing rerun dependencies"; err == nil || err.Error() != want {
+		t.Errorf("Rerun() error = %v, want %s", err, want)
 	}
 }

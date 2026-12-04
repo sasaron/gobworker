@@ -25,12 +25,20 @@ type QueueDispatcher[M Message] struct {
 	routes  map[string]string
 
 	mu     sync.Mutex
-	opened map[string]Sender
+	opened map[string]*opening
+}
+
+// opening is a queue being opened or opened; ready is closed once q or err is set.
+type opening struct {
+	ready chan struct{}
+	q     Sender
+	err   error
 }
 
 // NewDispatcher routes the job kinds of c, and the trigger kinds of its schedules, to their queues.
 // opts must be the value passed to the loop's Deps.Options, since trigger kinds take its
-// TriggerPrefix. open opens a queue by name.
+// TriggerPrefix. open is called with the context of the first job for a queue, which ends when that
+// Dispatch returns; after a failure it is called again on the next job.
 func NewDispatcher[M Message](service string, c Config[M], opts Options, codec Codec[M], open func(ctx context.Context, queue string) (Sender, error)) (*QueueDispatcher[M], error) {
 	if service == "" || codec == nil || open == nil {
 		return nil, errors.New("gobworker: missing dispatcher dependencies")
@@ -39,7 +47,7 @@ func NewDispatcher[M Message](service string, c Config[M], opts Options, codec C
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
-	routes, err := c.routes(opts)
+	routes, _, err := c.routes(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +55,7 @@ func NewDispatcher[M Message](service string, c Config[M], opts Options, codec C
 }
 
 func newQueueDispatcher[M Message](service string, codec Codec[M], open func(context.Context, string) (Sender, error), routes map[string]string) *QueueDispatcher[M] {
-	return &QueueDispatcher[M]{service: service, codec: codec, open: open, routes: routes, opened: map[string]Sender{}}
+	return &QueueDispatcher[M]{service: service, codec: codec, open: open, routes: routes, opened: map[string]*opening{}}
 }
 
 // Dispatch encodes m and sends it to the queue of its kind.
@@ -71,50 +79,63 @@ func (d *QueueDispatcher[M]) Dispatch(ctx context.Context, m M) error {
 	return nil
 }
 
+// sender opens outside the lock, so a slow open holds up only the jobs for that queue, and each of
+// those waits no longer than its own context.
 func (d *QueueDispatcher[M]) sender(ctx context.Context, queue string) (Sender, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if q, ok := d.opened[queue]; ok {
-		return q, nil
+	o, ok := d.opened[queue]
+	if !ok {
+		o = &opening{ready: make(chan struct{})}
+		d.opened[queue] = o
 	}
-	q, err := d.open(ctx, queue)
-	if err == nil && q == nil {
-		err = errors.New("open returned no queue")
+	d.mu.Unlock()
+	if ok {
+		select {
+		case <-o.ready:
+			return o.q, o.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	if err != nil {
-		return nil, err
+	o.q, o.err = d.open(ctx, queue)
+	if o.err == nil && o.q == nil {
+		o.err = errors.New("open returned no queue")
 	}
-	d.opened[queue] = q
-	return q, nil
+	if o.err != nil {
+		d.mu.Lock()
+		delete(d.opened, queue)
+		d.mu.Unlock()
+	}
+	close(o.ready)
+	return o.q, o.err
 }
 
-// routes maps every job kind and trigger kind to its queue. Validate keeps a job kind or a schedule
-// on one queue; a job kind that is another queue's trigger kind needs opts to be seen.
-func (c Config[M]) routes(opts Options) (map[string]string, error) {
+// routes maps every job kind and trigger kind to its queue, and returns the job kinds apart.
+// Validate keeps a job kind or a schedule on one queue; a job kind that is another queue's trigger
+// kind needs opts to be seen.
+func (c Config[M]) routes(opts Options) (all, jobs map[string]string, err error) {
 	if err := c.Validate(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	routes := map[string]string{}
-	add := func(kind, queue string) error {
-		if other, ok := routes[kind]; ok && other != queue {
-			return fmt.Errorf("gobworker: job kind %s is on queues %s and %s", kind, other, queue)
-		}
-		routes[kind] = queue
-		return nil
-	}
+	jobs = map[string]string{}
 	for _, q := range c.Queues {
 		for _, r := range q.Registries {
-			for _, kind := range slices.Sorted(maps.Keys(r.jobs)) {
-				if err := add(kind, q.Name); err != nil {
-					return nil, err
-				}
-			}
-			for _, name := range slices.Sorted(maps.Keys(r.periods)) {
-				if err := add(opts.TriggerPrefix+name, q.Name); err != nil {
-					return nil, err
-				}
+			for kind := range r.jobs {
+				jobs[kind] = q.Name
 			}
 		}
 	}
-	return routes, nil
+	all = maps.Clone(jobs)
+	for _, q := range c.Queues {
+		for _, r := range q.Registries {
+			for _, name := range slices.Sorted(maps.Keys(r.periods)) {
+				kind := opts.TriggerPrefix + name
+				if other, ok := jobs[kind]; ok && other != q.Name {
+					return nil, nil, fmt.Errorf("gobworker: job kind %s on queue %s is the trigger kind of schedule %s on queue %s", kind, other, name, q.Name)
+				}
+				all[kind] = q.Name
+			}
+		}
+	}
+	return all, jobs, nil
 }
