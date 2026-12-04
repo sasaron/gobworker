@@ -50,16 +50,38 @@ func TestNew_ZeroConcurrency_IsOne(t *testing.T) {
 	}
 }
 
-// Until the loop reads several queues, Run refuses a configuration it would read only part of. The
-// context is canceled so that a Run that doesn't refuse returns at once instead of hanging.
-func TestRun_SeveralQueues_Refused(t *testing.T) {
+// Once handles one message, so it refuses a loop of several queues rather than pick one.
+func TestOnce_SeveralQueues_Refused(t *testing.T) {
 	f := newFixture(t)
 	f.deps.Config = threeQueues(f)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	err := f.loop().Run(ctx)
-	if err == nil || err.Error() != "gobworker: reading several queues or several messages at once is not supported yet" {
-		t.Errorf("Run() error = %v, want the not-supported error", err)
+	err := f.loop().Once(t.Context())
+	if err == nil || err.Error() != "gobworker: Once reads one queue, and the loop has several" {
+		t.Errorf("Once() error = %v, want gobworker: Once reads one queue, and the loop has several", err)
+	}
+}
+
+// Until running jobs are counted for task protection, a protector allows one message at a time in all.
+func TestNew_ProtectorWithSeveralSlots_Rejected(t *testing.T) {
+	f := newFixture(t)
+	f.deps.Config.Queues[0].Concurrency = 2
+	f.deps.Protector = &protector{}
+	_, err := gobworker.New(t.Context(), f.deps)
+	want := "gobworker: a Protector allows one message at a time in all, and the queues allow 2"
+	if err == nil || err.Error() != want {
+		t.Errorf("New() error = %v, want %s", err, want)
+	}
+}
+
+// The limit counts every queue: two queues of concurrency 1 are two messages at a time.
+func TestNew_ProtectorWithTwoQueues_Rejected(t *testing.T) {
+	f := newFixture(t)
+	regs := []*gobworker.Registry[msg]{f.reg}
+	f.deps.Config = gobworker.Config[msg]{Queues: []gobworker.QueueConfig[msg]{{Name: "a", Registries: regs}, {Name: "b", Registries: regs}}}
+	f.deps.Protector = &protector{}
+	_, err := gobworker.New(t.Context(), f.deps)
+	want := "gobworker: a Protector allows one message at a time in all, and the queues allow 2"
+	if err == nil || err.Error() != want {
+		t.Errorf("New() error = %v, want %s", err, want)
 	}
 }
 

@@ -17,7 +17,6 @@ Goals:
 
 Out of scope for v0.1.0:
 
-- More than one queue per loop, and handling more than one message at a time in one loop
 - Ordering of messages
 - Stores other than DynamoDB, and queues other than SQS, beyond the in-memory drivers
 - Stopping a handler that runs past its timeout
@@ -68,11 +67,13 @@ The user's message type `M` is a type parameter everywhere a message appears. Th
 
 The registries are listed per queue, so the configuration says which queues handle a kind. A registry may serve several queues, so a kind may be handled by more than one. The registries of one queue must not share a job kind, a schedule, an event key or overlapping event key prefixes, since either could take the message; an event key is looked up as an exact subscription in every registry before any prefix. `New` merges the job kinds of a queue's registries, checks them against that queue's limits, and sends the units of a long scheduled task to the queue its trigger job came from. Spans and metrics keep one `Options.Prefix` for every queue.
 
-`Run` and `Once` still read one queue with one message at a time. They return an error for a configuration with more than one queue or a concurrency above 1, rather than read part of it.
+`Run` starts one worker per slot: as many on a queue as its concurrency. Each worker receives one message and handles it to the end before it receives again. A queue therefore never has more messages in handling than its concurrency, a queue whose workers hold long jobs does not keep the others from receiving, and no received message waits behind another while its visibility runs out. The stop signal reaches every running job, and `Run` returns after the last handler returns. `Once` handles one message, so it refuses a loop of several queues rather than pick one.
+
+Until running jobs are counted for task protection (#6), `New` rejects a `Protector` when the queues together allow more than one message at a time: one protected flag would be removed when the first of two jobs ends.
 
 ### Receiving
 
-The loop receives one message at a time, decodes it, and ends it in one of four ways:
+Each worker receives one message, decodes it, and ends it in one of four ways:
 
 | Outcome | Queue call | When |
 | --- | --- | --- |
@@ -132,13 +133,13 @@ Names start with `Options.Prefix`. `<prefix>.job.lease_expired` and `<prefix>.jo
 - The API may change before v1, in particular the split between `Codec`, `RunCodec` and `ItemCodec` and the fields of `Options`.
 - The DynamoDB and SQS drivers have been run only against an emulator (LocalStack 4.4.0), not against AWS. The wire tests fix the requests the drivers send.
 - SQS hides a message for at most 12 hours from its first receive. A job longer than that keeps its item lease, but its message is received and sent again by other workers every few minutes, with a warning on every heartbeat.
-- `Run` and `Once` refuse a configuration with more than one queue or a concurrency above 1 until the loop reads several queues at once. Event subscriptions added after `New` are not checked across the registries of a queue.
+- A `Protector` is limited to one message at a time in all until #6 counts running jobs. Event subscriptions added after `New` are not checked across the registries of a queue, and they must not be added while `Run` reads them.
 - A kind handled by several queues has no single destination yet for the jobs the library sends itself (scheduled units, triggers, reruns). Undecided until the dispatcher (#8) picks a rule: the first queue in `Config` order, a refusal when such a kind is on two queues, or an explicit field. Units of a long scheduled task go to the queue of their trigger job, and `ScheduledJobs.Kind` is not checked against that queue's kinds, so units of a kind the queue lacks are kept until the dead-letter queue takes them.
 - A failed `Protect` is logged and tried again at the next heartbeat; the job runs unprotected in between. A failed `Unprotect` is tried again before the next receive.
 
 ## Verification
 
-- Unit tests on the root package run the loop on `memqueue` and `memstore` with a fake clock, and use `testing/synctest` for the heartbeat. They follow the common uses: a job run to the end, retries and the failure limit, a duplicate delivery, heartbeat, stop and protection, events, scheduled tasks and reruns. Configuration tests build a loop from three queues with their own concurrency through a recording `OpenQueue`, and check every rejection of `Config.Validate` by its literal error.
+- Unit tests on the root package run the loop on `memqueue` and `memstore` with a fake clock, and use `testing/synctest` for the heartbeat. They follow the common uses: a job run to the end, retries and the failure limit, a duplicate delivery, heartbeat, stop and protection, events, scheduled tasks and reruns. Configuration tests build a loop from three queues with their own concurrency through a recording `OpenQueue`, and check every rejection of `Config.Validate` by its literal error. With three in-memory queues under `testing/synctest`, `Run` tests show that a queue holds at most its concurrency in handling, that a full queue does not keep the others from receiving, and that stopping releases every running job.
 - `internal/storetest` is one conformance suite run against `memstore` and, when `GOBWORKER_AWS_ENDPOINT` is set, against `dynamostore` on a fresh table. The `dynamostore` and `sqsqueue` integration tests run only on a local emulator, not in CI.
 - Wire tests fix, with literal values, the DynamoDB keys, attribute names, time strings and expressions that `Take` and `Get` send. Observe tests fix the span names, metric names, attribute names and their values.
 - `go vet`, `go test`, `go test -race -short` and `golangci-lint` run in CI.

@@ -96,6 +96,15 @@ func (q QueueConfig[M]) validate() error {
 	return nil
 }
 
+// slots is how many messages the queues allow in handling at once.
+func (c Config[M]) slots() int {
+	n := 0
+	for _, q := range c.Queues {
+		n += max(q.Concurrency, 1)
+	}
+	return n
+}
+
 // lane is one configured queue as the loop reads it.
 type lane[M Message] struct {
 	name        string

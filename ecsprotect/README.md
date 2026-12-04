@@ -5,6 +5,7 @@ A `gobworker.Protector` that sets Amazon ECS task scale-in protection through th
 - `FromEnv` reads `ECS_AGENT_URI` and reports false outside ECS
 - Protection works only for tasks started by an ECS service
 - The task role needs `ecs:GetTaskProtection` and `ecs:UpdateTaskProtection`
+- For now the loop's queues together may handle only one message at a time with a protector; `gobworker.New` rejects a configuration that allows more
 
 ## What protection does not stop
 

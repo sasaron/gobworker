@@ -32,8 +32,9 @@ type Sender interface {
 	Send(ctx context.Context, body []byte, delay time.Duration) error
 }
 
-// Queue is the queue the loop reads. Receive returns at most one message: the loop handles one at a
-// time, and nothing extends the visibility of a message waiting behind another.
+// Queue is a queue the loop reads. Receive returns at most one message: each worker handles one at
+// a time, and nothing extends the visibility of a message waiting behind another. Several workers
+// call one Queue at once.
 type Queue interface {
 	Sender
 	// Receive waits up to wait for one message; false means none came.
@@ -56,7 +57,7 @@ type Getter[M Message] interface {
 }
 
 // Store keeps job items. Writes are conditional on the claim and the status; a failed condition
-// returns ErrConflict, and a missing item ErrNotFound.
+// returns ErrConflict, and a missing item ErrNotFound. Several workers call one Store at once.
 type Store[M Message] interface {
 	Recorder
 	Getter[M]
