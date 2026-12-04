@@ -35,8 +35,8 @@ type Registry[M Message] struct {
 	scheduledJobs  map[string]ScheduledJobs[M]
 }
 
-// NewRegistry takes the service's scheduled tasks; the scheduler process computes scheduled times
-// from the same list.
+// NewRegistry takes the periods of the service's scheduled tasks; the scheduler process computes
+// scheduled times from the same list.
 func NewRegistry[M Message](periods ...Period) *Registry[M] {
 	r := &Registry[M]{
 		jobs:           map[string]Spec[M]{},
@@ -46,8 +46,8 @@ func NewRegistry[M Message](periods ...Period) *Registry[M] {
 		scheduledFuncs: map[string]ScheduledFunc{},
 		scheduledJobs:  map[string]ScheduledJobs[M]{},
 	}
-	for _, d := range periods {
-		r.periods[d.Name] = d
+	for _, p := range periods {
+		r.periods[p.Name] = p
 	}
 	return r
 }
@@ -144,11 +144,11 @@ func (r *Registry[M]) AddScheduledJobs(name string, s ScheduledJobs[M]) error {
 }
 
 func (r *Registry[M]) checkSchedule(name string) error {
-	d, ok := r.periods[name]
+	p, ok := r.periods[name]
 	if !ok {
 		return fmt.Errorf("gobworker: schedule %s is not in the list", name)
 	}
-	if err := d.Validate(); err != nil {
+	if err := p.Validate(); err != nil {
 		return fmt.Errorf("gobworker: schedule %s: %w", name, err)
 	}
 	_, short := r.scheduledFuncs[name]
@@ -219,7 +219,7 @@ func (r *Registry[M]) loopJobs(opts Options, service string, q Sender, c Codec[M
 		}
 		jobs[kind] = s
 	}
-	for name, d := range r.periods {
+	for name, p := range r.periods {
 		kind := opts.TriggerPrefix + name
 		if _, ok := jobs[kind]; ok {
 			return nil, fmt.Errorf("gobworker: job kind %s is also the trigger kind of schedule %s", kind, name)
@@ -228,7 +228,7 @@ func (r *Registry[M]) loopJobs(opts Options, service string, q Sender, c Codec[M
 		if !ok {
 			s = r.scheduledJobs[name].spec(service, name, q, c, ids, opts.CallTimeout)
 		}
-		jobs[kind] = triggerSpec(d, s, opts, c, logger)
+		jobs[kind] = triggerSpec(p, s, opts, c, logger)
 	}
 	return jobs, nil
 }
@@ -248,8 +248,8 @@ const retryEvery = 24 * time.Hour
 // Short tasks don't watch the stop signal, so they are protected for the longer of the period and
 // the timeout; a run must still end within its lease. Failures of shorter periods fail at once and
 // leave the work to the next run.
-func triggerSpec[M Message](d Period, s ScheduledFunc, o Options, c Codec[M], logger *slog.Logger) Spec[M] {
-	protect := max(d.Every, o.Timeout)
+func triggerSpec[M Message](p Period, s ScheduledFunc, o Options, c Codec[M], logger *slog.Logger) Spec[M] {
+	protect := max(p.Every, o.Timeout)
 	lease := s.Lease
 	if lease == 0 {
 		lease = o.Lease
@@ -258,15 +258,15 @@ func triggerSpec[M Message](d Period, s ScheduledFunc, o Options, c Codec[M], lo
 		Handler: func(ctx context.Context, t *Task[M]) error {
 			v, err := c.ScheduledAt(t.Message)
 			if err != nil {
-				return Permanent(fmt.Errorf("%w: schedule %s: %w", ErrInvalid, d.Name, err))
+				return Permanent(fmt.Errorf("%w: schedule %s: %w", ErrInvalid, p.Name, err))
 			}
-			at, err := o.parse(d, v)
+			at, err := o.parse(p, v)
 			if err != nil {
 				return Permanent(err)
 			}
 			if herr := s.Handler(ctx, at); herr != nil {
-				err := fmt.Errorf("gobworker: schedule %s (%s): %w", d.Name, o.format(at), herr)
-				if d.Every >= retryEvery {
+				err := fmt.Errorf("gobworker: schedule %s (%s): %w", p.Name, o.format(at), herr)
+				if p.Every >= retryEvery {
 					return err
 				}
 				return Permanent(err)
@@ -277,7 +277,7 @@ func triggerSpec[M Message](d Period, s ScheduledFunc, o Options, c Codec[M], lo
 			if err := call(ctx, o.CallTimeout, func(ctx context.Context) error { return t.Finish(ctx, "") }); err != nil {
 				return err
 			}
-			logger.InfoContext(ctx, "finished scheduled task", "schedule", d.Name, "scheduled_at", o.format(at))
+			logger.InfoContext(ctx, "finished scheduled task", "schedule", p.Name, "scheduled_at", o.format(at))
 			return nil
 		}}
 }

@@ -8,7 +8,7 @@ import (
 )
 
 // ScheduledFunc is a short scheduled task. Handler gets the scheduled time and finishes the work
-// itself. Its period is the Period of the same name.
+// itself. How often it runs is in the Period of the same name.
 type ScheduledFunc struct {
 	// Handler gets the scheduled time in Options.Location. ctx is the trigger job's Codec.Context.
 	Handler func(ctx context.Context, at time.Time) error
@@ -39,7 +39,8 @@ type Unit[M Message] struct {
 }
 
 // ScheduledJobs is a long scheduled task: per run, it sends one job of Kind per unit to its own queue.
-// Units that come back with an error are still sent, and then the error is returned.
+// Units that come back with an error are still sent, and then the error is returned. How often it
+// runs is in the Period of the same name.
 type ScheduledJobs[M Message] struct {
 	// Kind is the job kind each unit is sent as.
 	Kind string
@@ -51,9 +52,9 @@ type ScheduledJobs[M Message] struct {
 func (s ScheduledJobs[M]) Validate() error {
 	switch {
 	case s.Kind == "":
-		return errors.New("gobworker: long schedule has no kind")
+		return errors.New("gobworker: long scheduled task has no kind")
 	case s.Units == nil:
-		return errors.New("gobworker: long schedule lists no units")
+		return errors.New("gobworker: long scheduled task lists no units")
 	}
 	return nil
 }

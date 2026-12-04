@@ -4,8 +4,8 @@ import (
 	"time"
 )
 
-func Floor(o Options, d Period, t time.Time) time.Time { return o.WithDefaults().floor(d, t) }
+func Floor(o Options, p Period, t time.Time) time.Time { return o.WithDefaults().floor(p, t) }
 
-func Parse(o Options, d Period, v string) (time.Time, error) {
-	return o.WithDefaults().parse(d, v)
+func Parse(o Options, p Period, v string) (time.Time, error) {
+	return o.WithDefaults().parse(p, v)
 }

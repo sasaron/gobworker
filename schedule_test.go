@@ -171,8 +171,8 @@ func TestTrigger_Attempt_RetriesFailedDailyRun(t *testing.T) {
 	}
 }
 
-// scheduleFixture is a loop whose registry lists hourly.
-func scheduleFixture(t *testing.T, s gobworker.ScheduledFunc) *fixture {
+// scheduledFuncFixture is a loop whose registry lists hourly.
+func scheduledFuncFixture(t *testing.T, s gobworker.ScheduledFunc) *fixture {
 	t.Helper()
 	f := newFixtureWith(t, schedOpts, []gobworker.Period{hourly})
 	if err := f.reg.AddScheduledFunc("hourly", s); err != nil {
@@ -196,11 +196,11 @@ func (f *fixture) trigger(t *testing.T, now time.Time) {
 
 // The loop runs the task at the scheduled time of the trigger job and finishes the item. A second
 // copy for the same time finds the item terminal and is dropped.
-func TestLoop_TriggerJob_RunsScheduleOnce(t *testing.T) {
+func TestLoop_ScheduledFunc_RunsOnce(t *testing.T) {
 	var got []time.Time
 	var visibility time.Duration
 	var f *fixture
-	f = scheduleFixture(t, gobworker.ScheduledFunc{Lease: 10 * time.Minute, Handler: func(_ context.Context, at time.Time) error {
+	f = scheduledFuncFixture(t, gobworker.ScheduledFunc{Lease: 10 * time.Minute, Handler: func(_ context.Context, at time.Time) error {
 		got = append(got, at)
 		visibility = f.visibility("m-0")
 		return nil
@@ -213,7 +213,7 @@ func TestLoop_TriggerJob_RunsScheduleOnce(t *testing.T) {
 		t.Errorf("handler called at %v", got)
 	}
 	if visibility != 10*time.Minute {
-		t.Errorf("visibility while running = %v, want the schedule's lease 10m", visibility)
+		t.Errorf("visibility while running = %v, want the task's lease 10m", visibility)
 	}
 	it, err := f.store.Store.Get(t.Context(), "GLOBAL", ids{}.Trigger(service, "hourly", t0, 0))
 	if err != nil || it.Status != gobworker.StatusSucceeded {

@@ -54,14 +54,14 @@ func Trigger[M Message](ctx context.Context, args []string, e TriggerEnv[M]) err
 	if err != nil {
 		return err
 	}
-	d, err := lookupDef(e.Periods, req.name)
+	p, err := lookupPeriod(e.Periods, req.name)
 	if err != nil {
 		return err
 	}
 	now := e.Clock.Now()
-	at := opts.floor(d, now)
+	at := opts.floor(p, now)
 	if req.at != "" {
-		given, err := opts.parse(d, req.at)
+		given, err := opts.parse(p, req.at)
 		if err != nil {
 			return err
 		}
@@ -73,16 +73,16 @@ func Trigger[M Message](ctx context.Context, args []string, e TriggerEnv[M]) err
 			return fmt.Errorf("gobworker: scheduled time %s is older than the item retention %v", req.at, opts.Retention)
 		}
 		if req.attempt > 0 {
-			if err := checkRetryable(ctx, e, opts, d, given, req.attempt, now); err != nil {
+			if err := checkRetryable(ctx, e, opts, p, given, req.attempt, now); err != nil {
 				return err
 			}
 		}
-		if err := checkNotFinished(ctx, e, opts, d, given, req.attempt); err != nil {
+		if err := checkNotFinished(ctx, e, opts, p, given, req.attempt); err != nil {
 			return err
 		}
 		at = given
 	}
-	m, err := triggerMessage(e, opts, d.Name, at, req.attempt)
+	m, err := triggerMessage(e, opts, p.Name, at, req.attempt)
 	if err != nil {
 		return err
 	}
@@ -95,12 +95,12 @@ func Trigger[M Message](ctx context.Context, args []string, e TriggerEnv[M]) err
 	defer cancel()
 	q, err := e.Queue(sctx)
 	if err != nil {
-		return fmt.Errorf("gobworker: can't open the queue for schedule %s: %w", d.Name, err)
+		return fmt.Errorf("gobworker: can't open the queue for schedule %s: %w", p.Name, err)
 	}
 	if err := q.Send(sctx, body, 0); err != nil {
-		return fmt.Errorf("gobworker: can't send schedule %s: %w", d.Name, err)
+		return fmt.Errorf("gobworker: can't send schedule %s: %w", p.Name, err)
 	}
-	e.Logger.InfoContext(ctx, "sent scheduled task", "schedule", d.Name, "scheduled_at", opts.format(at),
+	e.Logger.InfoContext(ctx, "sent scheduled task", "schedule", p.Name, "scheduled_at", opts.format(at),
 		"attempt", req.attempt, "job_id", ref.ID)
 	return nil
 }
@@ -136,10 +136,10 @@ func parseTrigger(args []string) (triggerRequest, error) {
 	}
 }
 
-func lookupDef(periods []Period, name string) (Period, error) {
-	for _, d := range periods {
-		if d.Name == name {
-			return d, d.Validate()
+func lookupPeriod(periods []Period, name string) (Period, error) {
+	for _, p := range periods {
+		if p.Name == name {
+			return p, p.Validate()
 		}
 	}
 	return Period{}, fmt.Errorf("gobworker: schedule %s is not in the list", name)
@@ -148,29 +148,29 @@ func lookupDef(periods []Period, name string) (Period, error) {
 // checkRetryable allows --attempt only for daily runs whose previous attempt failed, within the
 // retry window. Shorter periods leave the work to the next run. Past the window, writes the earlier
 // attempt finished would be repeated without the protection the window stands for.
-func checkRetryable[M Message](ctx context.Context, e TriggerEnv[M], opts Options, d Period, at time.Time, attempt int, now time.Time) error {
-	if d.Every < retryEvery {
-		return fmt.Errorf("gobworker: schedule %s runs every %v and is not retried by attempt", d.Name, d.Every)
+func checkRetryable[M Message](ctx context.Context, e TriggerEnv[M], opts Options, p Period, at time.Time, attempt int, now time.Time) error {
+	if p.Every < retryEvery {
+		return fmt.Errorf("gobworker: schedule %s runs every %v and is not retried by attempt", p.Name, p.Every)
 	}
 	if at.Before(now.Add(-opts.RetryWindow)) {
 		return fmt.Errorf("gobworker: scheduled time %s is older than the retry window %v", opts.format(at), opts.RetryWindow)
 	}
-	it, err := runItem(ctx, e, opts, d, at, attempt-1)
+	it, err := runItem(ctx, e, opts, p, at, attempt-1)
 	if errors.Is(err, ErrNotFound) {
-		return fmt.Errorf("gobworker: %s at %s has no attempt %d", d.Name, opts.format(at), attempt-1)
+		return fmt.Errorf("gobworker: %s at %s has no attempt %d", p.Name, opts.format(at), attempt-1)
 	}
 	if err != nil {
 		return err
 	}
 	if it.Status != StatusFailed {
-		return fmt.Errorf("gobworker: %s at %s attempt %d is %s, not failed", d.Name, opts.format(at), attempt-1, it.Status)
+		return fmt.Errorf("gobworker: %s at %s attempt %d is %s, not failed", p.Name, opts.format(at), attempt-1, it.Status)
 	}
 	return nil
 }
 
 // checkNotFinished rejects a terminal run; the loop would drop a request with the same job ID.
-func checkNotFinished[M Message](ctx context.Context, e TriggerEnv[M], opts Options, d Period, at time.Time, attempt int) error {
-	it, err := runItem(ctx, e, opts, d, at, attempt)
+func checkNotFinished[M Message](ctx context.Context, e TriggerEnv[M], opts Options, p Period, at time.Time, attempt int) error {
+	it, err := runItem(ctx, e, opts, p, at, attempt)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -178,13 +178,13 @@ func checkNotFinished[M Message](ctx context.Context, e TriggerEnv[M], opts Opti
 		return err
 	}
 	if it.Status.Terminal() {
-		return fmt.Errorf("%w: %s at %s attempt %d is %s", ErrFinished, d.Name, opts.format(at), attempt, it.Status)
+		return fmt.Errorf("%w: %s at %s attempt %d is %s", ErrFinished, p.Name, opts.format(at), attempt, it.Status)
 	}
 	return nil
 }
 
-func runItem[M Message](ctx context.Context, e TriggerEnv[M], opts Options, d Period, at time.Time, attempt int) (Item[M], error) {
-	m, err := triggerMessage(e, opts, d.Name, at, attempt)
+func runItem[M Message](ctx context.Context, e TriggerEnv[M], opts Options, p Period, at time.Time, attempt int) (Item[M], error) {
+	m, err := triggerMessage(e, opts, p.Name, at, attempt)
 	if err != nil {
 		return Item[M]{}, err
 	}

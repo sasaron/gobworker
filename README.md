@@ -39,7 +39,11 @@ Register job kinds, event subscriptions and scheduled tasks, then run the loop:
 
 ```go
 opts := gobworker.Options{Prefix: "myapp"}
-reg := gobworker.NewRegistry[Job](gobworker.Period{Name: "cleanup", Every: 24 * time.Hour})
+periods := []gobworker.Period{
+	{Name: "cleanup", Every: 24 * time.Hour},
+	{Name: "nightly-import", Every: 24 * time.Hour},
+}
+reg := gobworker.NewRegistry[Job](periods...)
 
 _ = reg.AddJob("import", gobworker.Spec[Job]{
 	Handler: func(ctx context.Context, t *gobworker.Task[Job]) error {
@@ -60,7 +64,9 @@ _ = reg.AddJob("import", gobworker.Spec[Job]{
 	Timeout: time.Hour,
 })
 _ = reg.Subscribe("item.changed", onItemChanged)
+// A short task runs inside its trigger job; a long one sends one job per unit, here one per tenant.
 _ = reg.AddScheduledFunc("cleanup", gobworker.ScheduledFunc{Handler: cleanup})
+_ = reg.AddScheduledJobs("nightly-import", gobworker.ScheduledJobs[Job]{Kind: "import", Units: importUnits})
 
 queue, err := sqsqueue.Resolve(ctx, sqs.NewFromConfig(cfg), "jobs")
 if err != nil {
@@ -237,10 +243,11 @@ Limits of the current drivers. Each of these widens with another driver:
 - `ecsprotect` protects only tasks started by an ECS service
 - The DynamoDB and SQS drivers have been run against LocalStack 4.4.0 only, not against AWS
 
-Rejected on registration (`AddJob`, `Subscribe`, `SubscribePrefix`, `AddScheduledFunc`), by rules that need neither options nor drivers:
+Rejected on registration (`AddJob`, `Subscribe`, `SubscribePrefix`, `AddScheduledFunc`, `AddScheduledJobs`), by rules that need neither options nor drivers:
 
 - A `Spec` without a handler, with a negative lease, timeout, protection, max errors or backoff step, or with `Protect` shorter than its own `Timeout`
 - A `ScheduledFunc` without a handler or with a negative lease
+- A `ScheduledJobs` without a kind or a unit lister
 - An empty or repeated job kind, overlapping event prefixes, and a key subscribed twice
 - A schedule not in the list given to `NewRegistry`, and periods that are not whole minutes dividing a day
 

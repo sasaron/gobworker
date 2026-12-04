@@ -160,8 +160,8 @@ type Clock interface {
 
 const day = 24 * time.Hour
 
-// Period is the name and period of a scheduled task. The scheduler process computes scheduled
-// times from this list alone, without opening the store or calling other services.
+// Period names a scheduled task and says how often it runs. The scheduler process computes
+// scheduled times from the list of periods alone, without opening the store or calling other services.
 type Period struct {
 	// Name is lowercase letters, digits and '-'.
 	Name string
@@ -170,31 +170,31 @@ type Period struct {
 }
 
 // Validate requires a name of lowercase letters, digits and '-', and a period of whole minutes that divides a day.
-func (d Period) Validate() error {
-	if !validName(d.Name) {
-		return fmt.Errorf("gobworker: schedule name %q is not lowercase letters, digits and '-'", d.Name)
+func (p Period) Validate() error {
+	if !validName(p.Name) {
+		return fmt.Errorf("gobworker: schedule name %q is not lowercase letters, digits and '-'", p.Name)
 	}
-	if d.Every < time.Minute || d.Every > day || day%d.Every != 0 || d.Every%time.Minute != 0 {
-		return fmt.Errorf("gobworker: schedule period %v is not whole minutes dividing a day", d.Every)
+	if p.Every < time.Minute || p.Every > day || day%p.Every != 0 || p.Every%time.Minute != 0 {
+		return fmt.Errorf("gobworker: schedule period %v is not whole minutes dividing a day", p.Every)
 	}
 	return nil
 }
 
 // floor truncates t to a period boundary counted from midnight in o.Location.
-func (o Options) floor(d Period, t time.Time) time.Time {
+func (o Options) floor(p Period, t time.Time) time.Time {
 	t = t.In(o.Location)
 	midnight := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, o.Location)
-	return midnight.Add(t.Sub(midnight) / d.Every * d.Every)
+	return midnight.Add(t.Sub(midnight) / p.Every * p.Every)
 }
 
 // parse reads a scheduled time in o.TimeLayout and rejects one off the period boundaries.
-func (o Options) parse(d Period, v string) (time.Time, error) {
+func (o Options) parse(p Period, v string) (time.Time, error) {
 	t, err := time.ParseInLocation(o.TimeLayout, v, o.Location)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("gobworker: scheduled time %q is not in the form %s: %w", v, o.TimeLayout, err)
 	}
-	if !o.floor(d, t).Equal(t) {
-		return time.Time{}, fmt.Errorf("gobworker: scheduled time %q is not on a boundary of period %v", v, d.Every)
+	if !o.floor(p, t).Equal(t) {
+		return time.Time{}, fmt.Errorf("gobworker: scheduled time %q is not on a boundary of period %v", v, p.Every)
 	}
 	return t.In(o.Location), nil
 }
