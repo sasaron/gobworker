@@ -257,6 +257,13 @@ func TestConfig_ValidateParts_Rejects(t *testing.T) {
 			{Name: "a", Parts: []worker.Part[msg]{all}},
 			{Name: "b", Parts: []worker.Part[msg]{{Registry: reg, Jobs: []string{"plan"}}}},
 		}, "gobworker: job kind plan is on queues a and b"},
+		{"schedule on two queues", []worker.QueueConfig[msg]{
+			{Name: "a", Parts: []worker.Part[msg]{all}},
+			{Name: "b", Parts: []worker.Part[msg]{{Registry: reg, Schedules: []string{"hourly"}}}},
+		}, "gobworker: schedule hourly is on queues a and b"},
+		{"job kind of an events-only part on no queue", []worker.QueueConfig[msg]{
+			{Name: "jobs", Parts: []worker.Part[msg]{{Registry: reg, Events: true}}},
+		}, "gobworker: job kind import is on no queue, though its registry is"},
 		{"job kind on no queue", []worker.QueueConfig[msg]{
 			{Name: "jobs", Parts: []worker.Part[msg]{{Registry: reg, Jobs: []string{"plan"}, Schedules: []string{"hourly"}}}},
 		}, "gobworker: job kind import is on no queue, though its registry is"},
@@ -388,4 +395,76 @@ func TestRun_JobKindAddedToPartedRegistryAfterNew_Rejected(t *testing.T) {
 	if err == nil || err.Error() != want {
 		t.Errorf("Run() error = %v, want %s", err, want)
 	}
+}
+
+// New copies the schedules of every part, so a caller's later change to them does not reach Run.
+func TestRun_PartSchedulesChangedAfterNew_UsesThoseGivenToNew(t *testing.T) {
+	sp := newSplit(t)
+	l := sp.f.loop()
+	sp.f.deps.Queues[0].Parts[0].Schedules[0] = "daily"
+	if err := worker.Start(t.Context(), l); err != nil {
+		t.Errorf("Run() error = %v, want nil", err)
+	}
+}
+
+// A part without events does not take the registry's subscriptions, so another registry of the same
+// queue may subscribe to the same key.
+func TestConfig_SameKeyInPartWithoutEvents_Accepted(t *testing.T) {
+	regs := clashing(t, func(r *worker.Registry[msg]) error { return r.Subscribe("item.created", handled) })
+	if err := regs[0].AddJob("import", worker.Spec[msg]{Handler: complete}); err != nil {
+		t.Fatal(err)
+	}
+	queues := []worker.QueueConfig[msg]{{Name: "jobs", Registries: regs[1:], Parts: []worker.Part[msg]{{Registry: regs[0], Jobs: []string{"import"}}}}}
+	if err := worker.ValidateQueues(queues); err != nil {
+		t.Errorf("Validate() error = %v, want nil", err)
+	}
+}
+
+// A long scheduled task taken through a part is still checked for a queue of its unit kind.
+func TestNew_UnitKindOfPartOnNoQueue_Rejected(t *testing.T) {
+	sp := newSplit(t)
+	reg := worker.NewRegistry[msg](hourly)
+	if err := reg.AddScheduledJobs("hourly", "report", func(context.Context, time.Time) ([]worker.Unit[msg], error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	sp.f.deps.Queues = []worker.QueueConfig[msg]{{Name: "event", Parts: []worker.Part[msg]{{Registry: reg, Schedules: []string{"hourly"}}}}}
+	_, err := worker.New(sp.f.deps)
+	want := "gobworker: schedule hourly sends units of job kind report, which no queue handles"
+	if err == nil || err.Error() != want {
+		t.Errorf("New() error = %v, want %s", err, want)
+	}
+}
+
+// wholeAndEvents has the split registry whole on job-long and its events alone on event.
+func wholeAndEvents(sp *split) []worker.QueueConfig[msg] {
+	return []worker.QueueConfig[msg]{
+		{Name: "event", Parts: []worker.Part[msg]{{Registry: sp.reg, Events: true}}},
+		{Name: "job-long", Registries: []*worker.Registry[msg]{sp.reg}},
+	}
+}
+
+// A registry whole on one queue may have its events taken by a part on another queue too.
+func TestRun_EventOnEventsPartOfWholeRegistry_Handled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sp := newSplit(t)
+		sp.f.deps.Queues = wholeAndEvents(sp)
+		sp.send(t, "event", eventBody(t, "item.created", "a"))
+		runUntilIdle(t, sp.f.loop())
+		if !slices.Equal(sp.events, []string{"a"}) {
+			t.Errorf("subscriber got %v, want [a]", sp.events)
+		}
+	})
+}
+
+// A job on the queue that takes only the events of a whole registry elsewhere is kept.
+func TestRun_JobOnEventsPartOfWholeRegistry_Kept(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sp := newSplit(t)
+		sp.f.deps.Queues = wholeAndEvents(sp)
+		sp.send(t, "event", jobBody(t, message()))
+		runUntilIdle(t, sp.f.loop())
+		if got := sp.deleted("event"); len(got) != 0 {
+			t.Errorf("deleted = %v, want nothing", got)
+		}
+	})
 }

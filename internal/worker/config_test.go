@@ -191,6 +191,20 @@ func TestConfig_Validate_Rejects(t *testing.T) {
 	}
 }
 
+// Registries are checked in order, so a clash between earlier registries is reported before a
+// later nil one.
+func TestConfig_ClashBeforeNilRegistry_ClashReported(t *testing.T) {
+	regs := clashing(t, func(r *worker.Registry[msg]) error {
+		return r.AddJob("import", worker.Spec[msg]{Handler: complete})
+	})
+	queues := []worker.QueueConfig[msg]{{Name: "jobs", Registries: append(regs, nil)}}
+	err := worker.ValidateQueues(queues)
+	want := "gobworker: queue jobs: job kind import is in two registries"
+	if err == nil || err.Error() != want {
+		t.Errorf("Validate() error = %v, want %s", err, want)
+	}
+}
+
 // A registry with only event subscriptions may serve several queues.
 func TestConfig_EventRegistryOnSeveralQueues_Accepted(t *testing.T) {
 	one := []*worker.Registry[msg]{worker.NewRegistry[msg]()}

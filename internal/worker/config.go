@@ -55,23 +55,31 @@ type selection[M Message] struct {
 func (q QueueConfig[M]) selections() []selection[M] {
 	out := make([]selection[M], 0, len(q.Registries)+len(q.Parts))
 	for _, r := range q.Registries {
-		out = append(out, selection[M]{registry: r, jobs: r.jobs, periods: r.periods, events: true})
+		out = append(out, whole(r))
 	}
 	for _, p := range q.Parts {
-		s := selection[M]{registry: p.Registry, jobs: map[string]Spec[M]{}, periods: map[string]Period{}, events: p.Events}
-		for _, kind := range p.Jobs {
-			if spec, ok := p.Registry.jobs[kind]; ok {
-				s.jobs[kind] = spec
-			}
-		}
-		for _, name := range p.Schedules {
-			if period, ok := p.Registry.periods[name]; ok {
-				s.periods[name] = period
-			}
-		}
-		out = append(out, s)
+		out = append(out, p.selection())
 	}
 	return out
+}
+
+func whole[M Message](r *Registry[M]) selection[M] {
+	return selection[M]{registry: r, jobs: r.jobs, periods: r.periods, events: true}
+}
+
+func (p Part[M]) selection() selection[M] {
+	s := selection[M]{registry: p.Registry, jobs: map[string]Spec[M]{}, periods: map[string]Period{}, events: p.Events}
+	for _, kind := range p.Jobs {
+		if spec, ok := p.Registry.jobs[kind]; ok {
+			s.jobs[kind] = spec
+		}
+	}
+	for _, name := range p.Schedules {
+		if period, ok := p.Registry.periods[name]; ok {
+			s.periods[name] = period
+		}
+	}
+	return s
 }
 
 func (s selection[M]) exact() map[string]subscriber {
@@ -177,6 +185,7 @@ func (c config[M]) validateCovered() error {
 	return nil
 }
 
+// validate checks each entry before what it adds, so that of two faults the earlier entry's is reported.
 func (q QueueConfig[M]) validate() error {
 	if q.Concurrency < 0 {
 		return fmt.Errorf("concurrency %d is negative", q.Concurrency)
@@ -184,12 +193,16 @@ func (q QueueConfig[M]) validate() error {
 	if len(q.Registries) == 0 && len(q.Parts) == 0 {
 		return errors.New("no registry")
 	}
+	var c contents
 	for i, r := range q.Registries {
 		if r == nil {
 			return fmt.Errorf("registry %d is nil", i)
 		}
 		if slices.Contains(q.Registries[:i], r) {
 			return fmt.Errorf("registry %d is listed twice", i)
+		}
+		if err := add(&c, whole(r)); err != nil {
+			return err
 		}
 	}
 	for i, p := range q.Parts {
@@ -199,37 +212,50 @@ func (q QueueConfig[M]) validate() error {
 		if slices.Contains(q.Registries, p.Registry) || slices.ContainsFunc(q.Parts[:i], func(o Part[M]) bool { return o.Registry == p.Registry }) {
 			return fmt.Errorf("part %d: registry is listed twice", i)
 		}
+		if err := add(&c, p.selection()); err != nil {
+			return err
+		}
 	}
-	kinds, periods, keys, prefixes := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
-	for _, s := range q.selections() {
-		for kind := range s.jobs {
-			if kinds[kind] {
-				return fmt.Errorf("job kind %s is in two registries", kind)
+	return nil
+}
+
+// contents are what the registries of one queue have added so far.
+type contents struct {
+	kinds, periods, keys, prefixes map[string]bool
+}
+
+// add rejects what s shares with the registries added before, since either could take the message.
+func add[M Message](c *contents, s selection[M]) error {
+	if c.kinds == nil {
+		c.kinds, c.periods, c.keys, c.prefixes = map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+	}
+	for kind := range s.jobs {
+		if c.kinds[kind] {
+			return fmt.Errorf("job kind %s is in two registries", kind)
+		}
+		c.kinds[kind] = true
+	}
+	for name := range s.periods {
+		if c.periods[name] {
+			return fmt.Errorf("schedule %s is in two registries", name)
+		}
+		c.periods[name] = true
+	}
+	for key := range s.exact() {
+		if c.keys[key] {
+			return fmt.Errorf("event key %s is in two registries", key)
+		}
+		c.keys[key] = true
+	}
+	for p := range s.prefixes() {
+		for other := range c.prefixes {
+			if strings.HasPrefix(p, other) || strings.HasPrefix(other, p) {
+				return fmt.Errorf("event key prefix %s overlaps %s in another registry", p, other)
 			}
-			kinds[kind] = true
 		}
-		for name := range s.periods {
-			if periods[name] {
-				return fmt.Errorf("schedule %s is in two registries", name)
-			}
-			periods[name] = true
-		}
-		for key := range s.exact() {
-			if keys[key] {
-				return fmt.Errorf("event key %s is in two registries", key)
-			}
-			keys[key] = true
-		}
-		for p := range s.prefixes() {
-			for other := range prefixes {
-				if strings.HasPrefix(p, other) || strings.HasPrefix(other, p) {
-					return fmt.Errorf("event key prefix %s overlaps %s in another registry", p, other)
-				}
-			}
-		}
-		for p := range s.prefixes() {
-			prefixes[p] = true
-		}
+	}
+	for p := range s.prefixes() {
+		c.prefixes[p] = true
 	}
 	return nil
 }
