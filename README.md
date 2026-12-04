@@ -106,7 +106,7 @@ if len(os.Args) > 1 && os.Args[1] == "schedule" {
 return loop.Run(ctx)
 ```
 
-A scheduler (for example a cron task) starts the same binary with `schedule <name> [<scheduled time> [--attempt <n>]]`, and `Loop.Trigger` sends the job that runs the task once. `Loop.Rerun(ctx, partition, jobID)` sends a failed job of a kind marked `Rerunnable` again under a new job ID. `New` opens nothing: `Run` and `Once` open the queues, and `Trigger` and `Rerun` open a queue only for the job they send, after every check has passed, so a command refused by its checks touches no queue. A scheduler process may build its registries with the periods alone, without handlers, so that it opens nothing the handlers need.
+A scheduler (for example a cron task) starts the same binary with `schedule <name> [<scheduled time> [--attempt <n>]]`, and `Loop.Trigger` sends the job that runs the task once. `Loop.Rerun(ctx, partition, jobID)` sends a failed job of a kind marked `Rerunnable` again under a new job ID. `New` opens nothing: `Run` and `Once` open the queues, and `Trigger` and `Rerun` open a queue only for the job they send, after every check has passed, so a command refused by its checks touches no queue. A scheduler process may build its registries with the periods alone, without handlers, so that it opens nothing the handlers need. Its `Parts` may then name schedules only: a part that names a job kind is rejected unless that process registers the kind too.
 
 By default `Trigger`, `Rerun` and the units of long scheduled tasks go to the queue that takes the job's kind, through a whole registry or a part. Set `Deps.Dispatch` to route them yourself, for example through your own outbox.
 
@@ -290,7 +290,7 @@ Rejected on registration (`AddJob`, `Subscribe`, `SubscribePrefix`, `AddSchedule
 Rejected by `New`, which knows the options but opens nothing:
 
 - `Options` with a negative duration or count, or with a `Location` whose offset changes between 1970 and 2100
-- A `Deps.Queues` with no queue, a queue without a name or a registry, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes, or a job kind or a schedule on two queues
+- A `Deps.Queues` with no queue, a queue without a name or with neither a registry nor a part, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes, or a job kind or a schedule on two queues
 - A part with no registry, one that takes nothing, or one that names a job kind or schedule its registry lacks or names one twice; a registry listed twice for a queue, whole or as a part; a job kind or schedule of a registry listed in `Parts` that no queue takes
 - A job kind that is the trigger kind of a schedule, on its own queue or on another
 - Without `Deps.Dispatch`, a long scheduled task whose unit kind no queue handles
