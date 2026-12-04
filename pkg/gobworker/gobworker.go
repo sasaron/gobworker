@@ -126,6 +126,9 @@ type Unit[M Message] = worker.Unit[M]
 // QueueConfig is one queue a loop reads.
 type QueueConfig[M Message] = worker.QueueConfig[M]
 
+// Part is the part of a registry that one queue handles.
+type Part[M Message] = worker.Part[M]
+
 // Deps are what a Loop runs on.
 type Deps[M Message] = worker.Deps[M]
 

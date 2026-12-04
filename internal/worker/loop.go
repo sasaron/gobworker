@@ -26,8 +26,8 @@ type Deps[M Message] struct {
 	// Options fill the zero fields of the registries' job kinds; zero fields take the library defaults.
 	Options Options
 	// Queues name the queues the loop reads, how many messages it handles at once on each, and the
-	// registries that handle them. They are read independently: no limit is shared across them and
-	// none is read first.
+	// registries, or parts of registries, that handle them. They are read independently: no limit is
+	// shared across them and none is read first.
 	Queues []QueueConfig[M]
 	// OpenQueue opens a queue Queues names. The loop calls it once per queue, on the first of Run,
 	// Once and a job the default dispatcher sends there, and again only after a failed call; the
@@ -137,6 +137,11 @@ func New[M Message](d Deps[M]) (*Loop[M], error) {
 	d.Queues = slices.Clone(d.Queues)
 	for i := range d.Queues {
 		d.Queues[i].Registries = slices.Clone(d.Queues[i].Registries)
+		d.Queues[i].Parts = slices.Clone(d.Queues[i].Parts)
+		for j := range d.Queues[i].Parts {
+			p := &d.Queues[i].Parts[j]
+			p.Jobs, p.Schedules = slices.Clone(p.Jobs), slices.Clone(p.Schedules)
+		}
 	}
 	cfg := config[M]{Queues: d.Queues}
 	if err := cfg.validate(); err != nil {
@@ -292,9 +297,13 @@ func openQueue[M Message](ctx context.Context, d Deps[M], name string, timeout t
 // checkUnitKinds is for the default dispatcher only: a caller's dispatcher may route a kind elsewhere.
 func checkUnitKinds[M Message](queues []QueueConfig[M], jobKinds map[string]string) error {
 	for _, qc := range queues {
-		for _, r := range qc.Registries {
-			for _, name := range slices.Sorted(maps.Keys(r.scheduledJobs)) {
-				if kind := r.scheduledJobs[name].Kind; jobKinds[kind] == "" {
+		for _, s := range qc.selections() {
+			for _, name := range slices.Sorted(maps.Keys(s.periods)) {
+				sj, ok := s.registry.scheduledJobs[name]
+				if !ok {
+					continue
+				}
+				if kind := sj.Kind; jobKinds[kind] == "" {
 					return fmt.Errorf("gobworker: schedule %s sends units of job kind %s, which no queue handles", name, kind)
 				}
 			}
@@ -320,7 +329,7 @@ func newLane[M Message](d Deps[M], qc QueueConfig[M], q Queue, dispatch func(ctx
 			return nil, fmt.Errorf("gobworker: queue %s: job kind %s: %w", qc.Name, kind, err)
 		}
 	}
-	return &lane[M]{name: qc.Name, queue: q, limits: limits, registries: qc.Registries, jobs: jobs, concurrency: max(qc.Concurrency, 1)}, nil
+	return &lane[M]{name: qc.Name, queue: q, limits: limits, selections: qc.selections(), jobs: jobs, concurrency: max(qc.Concurrency, 1)}, nil
 }
 
 func checkLimits[M Message](s Spec[M], l QueueLimits) error {

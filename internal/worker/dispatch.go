@@ -112,19 +112,19 @@ func (c config[M]) routes(opts Options) (all, jobs map[string]string, err error)
 	}
 	jobs = map[string]string{}
 	for _, q := range c.Queues {
-		for _, r := range q.Registries {
-			for kind := range r.jobs {
+		for _, s := range q.selections() {
+			for kind := range s.jobs {
 				jobs[kind] = q.Name
 			}
 		}
 	}
 	all = maps.Clone(jobs)
 	for _, q := range c.Queues {
-		for _, r := range q.Registries {
-			for _, name := range slices.Sorted(maps.Keys(r.periods)) {
+		for _, s := range q.selections() {
+			for _, name := range slices.Sorted(maps.Keys(s.periods)) {
 				kind := opts.TriggerPrefix + name
 				other, ok := jobs[kind]
-				_, own := r.jobs[kind]
+				_, own := s.registry.jobs[kind]
 				switch {
 				case !ok:
 				case other != q.Name:

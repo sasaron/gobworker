@@ -106,9 +106,9 @@ if len(os.Args) > 1 && os.Args[1] == "schedule" {
 return loop.Run(ctx)
 ```
 
-A scheduler (for example a cron task) starts the same binary with `schedule <name> [<scheduled time> [--attempt <n>]]`, and `Loop.Trigger` sends the job that runs the task once. `Loop.Rerun(ctx, partition, jobID)` sends a failed job of a kind marked `Rerunnable` again under a new job ID. `New` opens nothing: `Run` and `Once` open the queues, and `Trigger` and `Rerun` open a queue only for the job they send, after every check has passed, so a command refused by its checks touches no queue. A scheduler process may build its registries with the periods alone, without handlers, so that it opens nothing the handlers need.
+A scheduler (for example a cron task) starts the same binary with `schedule <name> [<scheduled time> [--attempt <n>]]`, and `Loop.Trigger` sends the job that runs the task once. `Loop.Rerun(ctx, partition, jobID)` sends a failed job of a kind marked `Rerunnable` again under a new job ID. `New` opens nothing: `Run` and `Once` open the queues, and `Trigger` and `Rerun` open a queue only for the job they send, after every check has passed, so a command refused by its checks touches no queue. A scheduler process may build its registries with the periods alone, without handlers, so that it opens nothing the handlers need. Its `Parts` may then name schedules only: a part that names a job kind is rejected unless that process registers the kind too.
 
-By default `Trigger`, `Rerun` and the units of long scheduled tasks go to the queue whose registries handle the job's kind. Set `Deps.Dispatch` to route them yourself, for example through your own outbox.
+By default `Trigger`, `Rerun` and the units of long scheduled tasks go to the queue that takes the job's kind, through a whole registry or a part. Set `Deps.Dispatch` to route them yourself, for example through your own outbox.
 
 ### Sending jobs
 
@@ -138,7 +138,7 @@ status, err := store.Cancel(ctx, "t-1", "import-42", time.Now())
 
 ### Configuration
 
-`Deps.Queues` says which queues a loop reads. Each `QueueConfig` has a name, a concurrency (zero means 1) and the registries that handle the queue's messages. `Run` and `Once` open every queue through `Deps.OpenQueue`, refuse to start if any can't be opened, and check each queue's job kinds against that queue's limits. A missing queue is found only when the opener checks that it exists: `sqsqueue.Resolve` does, `sqsqueue.New` with a URL does not. A job kind or a schedule is on one queue only, so the jobs the library sends have one destination; a registry with only event subscriptions may serve several queues. A job sent to a queue whose registries lack its kind is kept until the dead-letter queue takes it. Units of a long scheduled task go to the queue that handles their kind. Spans and metrics keep the one `Options.Prefix`.
+`Deps.Queues` says which queues a loop reads. Each `QueueConfig` has a name, a concurrency (zero means 1) and the registries, or parts of registries, that handle the queue's messages. `Run` and `Once` open every queue through `Deps.OpenQueue`, refuse to start if any can't be opened, and check each queue's job kinds against that queue's limits. A missing queue is found only when the opener checks that it exists: `sqsqueue.Resolve` does, `sqsqueue.New` with a URL does not. A job kind or a schedule is on one queue only, so the jobs the library sends have one destination; a registry with only event subscriptions may serve several queues. A job sent to a queue that does not take its kind is kept until the dead-letter queue takes it. Units of a long scheduled task go to the queue that handles their kind. Spans and metrics keep the one `Options.Prefix`.
 
 ```go
 queues := []gobworker.QueueConfig[Job]{
@@ -150,11 +150,22 @@ queues := []gobworker.QueueConfig[Job]{
 
 Here `events` holds only event subscriptions; `imports` and `reports` hold the job kinds and schedules of their queue.
 
+A queue may take part of a registry through `Parts`, so one registry can be split over several queues:
+
+```go
+queues := []gobworker.QueueConfig[Job]{
+	{Name: "job-long", Concurrency: 4, Parts: []gobworker.Part[Job]{{Registry: reg, Jobs: []string{"import"}}}},
+	{Name: "event", Concurrency: 16, Parts: []gobworker.Part[Job]{{Registry: reg, Jobs: []string{"plan"}, Schedules: []string{"daily"}, Events: true}}},
+}
+```
+
+Every job kind and schedule of a registry listed in `Parts` must be on some queue. Its event subscriptions may be on several queues or on none.
+
 `Run` starts as many workers on a queue as its concurrency. Each worker receives one message and handles it to the end, so a queue never handles more than its concurrency, and a queue whose workers are busy with long jobs does not hold up the others. Handlers, subscribers, the codecs, `Now` and `Rand` are then called from several goroutines at once. `Once` handles one message and refuses a loop of several queues.
 
 ### Options
 
-Build one `Options` value and pass the same one to the loop (`Deps.Options`) and the store driver (`dynamostore.New`). Zero fields take these defaults, and negative durations and counts are rejected. `New` fills the `Spec` fields left zero from `Deps.Options`.
+Build one `Options` value and pass the same one to the loop (`Deps.Options`) and the store driver (`dynamostore.New`). Zero fields take these defaults, and negative durations and counts are rejected. `Run` and `Once` fill the `Spec` fields left zero from `Deps.Options`; `Registry.Spec` still returns them as registered.
 
 | Field | Default |
 | --- | --- |
@@ -175,7 +186,7 @@ Build one `Options` value and pass the same one to the loop (`Deps.Options`) and
 | `Prefix` | `gobworker` |
 | `TriggerPrefix` | `schedule:` |
 
-`ReceiveWait` is the long-polling wait of one receive; zero takes the default, so short polling cannot be chosen, and `sqsqueue` rounds a wait under a second up to one. `ReceiveRetry` is the wait after a failed receive. `RedeliveryBase` doubles per receive up to `RedeliveryMax` for a message kept after a transient failure. `CallTimeout` bounds each store and queue call the loop makes itself, the `Finalize` and `Finish` of the scheduled-task handlers, each `Dispatch` of a unit, each `OpenQueue` call, and the calls of `Trigger` and `Rerun`; calls a handler makes through `Task` use the handler's context.
+`ReceiveWait` is the long-polling wait of one receive; zero takes the default, so short polling cannot be chosen, and `sqsqueue` rounds a wait up to whole seconds, so a wait under a second becomes one. `ReceiveRetry` is the wait after a failed receive. `RedeliveryBase` doubles per receive up to `RedeliveryMax` for a message kept after a transient failure. `CallTimeout` bounds each store and queue call the loop makes itself, the `Finalize` and `Finish` of the scheduled-task handlers, each `Dispatch` of a unit, each `OpenQueue` call, and the calls of `Trigger` and `Rerun`; calls a handler makes through `Task` use the handler's context.
 
 ### Telemetry
 
@@ -279,7 +290,8 @@ Rejected on registration (`AddJob`, `Subscribe`, `SubscribePrefix`, `AddSchedule
 Rejected by `New`, which knows the options but opens nothing:
 
 - `Options` with a negative duration or count, or with a `Location` whose offset changes between 1970 and 2100
-- A `Deps.Queues` with no queue, a queue without a name or a registry, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes, or a job kind or a schedule on two queues
+- A `Deps.Queues` with no queue, a queue without a name or with neither a registry nor a part, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes, or a job kind or a schedule on two queues
+- A part with no registry, one that takes nothing, or one that names a job kind or schedule its registry lacks or names one twice; a registry listed twice for a queue, whole or as a part; a job kind or schedule of a registry listed in `Parts` that no queue takes
 - A job kind that is the trigger kind of a schedule, on its own queue or on another
 - Without `Deps.Dispatch`, a long scheduled task whose unit kind no queue handles
 - Missing dependencies

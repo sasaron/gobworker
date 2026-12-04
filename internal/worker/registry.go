@@ -210,23 +210,24 @@ func (r *Registry[M]) HandleEvent(ctx context.Context, c Codec[M], body []byte) 
 	return nil
 }
 
-// loopJobs returns the job kinds filled from opts, plus one trigger kind per scheduled task.
-func (r *Registry[M]) loopJobs(opts Options, service string, dispatch func(ctx context.Context, m M) error, rc RunCodec[M], logger *slog.Logger) (map[string]Spec[M], error) {
+// loopJobs returns the given job kinds of r filled from opts, plus one trigger kind per given
+// scheduled task.
+func (r *Registry[M]) loopJobs(kinds map[string]Spec[M], periods map[string]Period, opts Options, service string, dispatch func(ctx context.Context, m M) error, rc RunCodec[M], logger *slog.Logger) (map[string]Spec[M], error) {
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
-	if len(r.periods) > 0 && rc == nil {
+	if len(periods) > 0 && rc == nil {
 		return nil, errors.New("gobworker: scheduled tasks need a RunCodec")
 	}
-	jobs := make(map[string]Spec[M], len(r.jobs)+len(r.periods))
-	for kind, s := range r.jobs {
+	jobs := make(map[string]Spec[M], len(kinds)+len(periods))
+	for kind, s := range kinds {
 		s = s.withDefaults(opts)
 		if err := s.validate(); err != nil {
 			return nil, fmt.Errorf("gobworker: job kind %s: %w", kind, err)
 		}
 		jobs[kind] = s
 	}
-	for name, p := range r.periods {
+	for name, p := range periods {
 		kind := opts.TriggerPrefix + name
 		if _, ok := jobs[kind]; ok {
 			return nil, fmt.Errorf("gobworker: job kind %s is also the trigger kind of schedule %s", kind, name)
