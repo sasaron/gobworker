@@ -58,7 +58,7 @@ The loop's own timings are `Options` fields too: `ReceiveWait`, `ReceiveRetry`, 
 
 The registry keeps what the user registered as given. `New` takes the options from `Deps.Options`, fills the zero fields of every kind, and checks every kind against the options and the drivers. Registration returns only the errors that need neither, so one registry can be checked early and run under different options, and `Registry.Spec` reads back what was registered. The same `Options` value also goes to `dynamostore.New` and `TriggerEnv.Options`. Only zero takes a default; a negative value is rejected rather than treated as unset.
 
-The user's message type `M` is a type parameter everywhere a message appears. The library reads only `M.JobRef()`: the partition, the job ID and the kind. Everything else about a message goes through two codecs. `Codec` reads queue bodies and builds the messages the library sends itself (scheduled units, triggers, reruns). `ItemCodec` turns a message into string metadata and a byte payload for the store and back.
+The user's message type `M` is a type parameter everywhere a message appears. The library reads only `M.JobRef()`: the partition, the job ID and the kind. Everything else about a message goes through codecs. `Codec` reads and writes queue bodies and gives a job its context and span attributes. `RunCodec` builds the messages the library starts itself (scheduled units, triggers, reruns); it is a separate interface so that a service with jobs and events alone does not implement it, and `New` refuses a registry with periods but no `RunCodec`. `ItemCodec` turns a message into string metadata and a byte payload for the store and back.
 
 ## Detailed design
 
@@ -118,10 +118,9 @@ Names start with `Options.Prefix`. `<prefix>.job.lease_expired` and `<prefix>.jo
 
 ## Risks and open questions
 
-- The API may change before v1, in particular the split between `Codec` and `ItemCodec` and the fields of `Options`.
+- The API may change before v1, in particular the split between `Codec`, `RunCodec` and `ItemCodec` and the fields of `Options`.
 - The DynamoDB and SQS drivers have been run only against an emulator (LocalStack 4.4.0), not against AWS. The wire tests fix the requests the drivers send.
 - SQS hides a message for at most 12 hours from its first receive. A job longer than that keeps its item lease, but its message is received and sent again by other workers every few minutes, with a warning on every heartbeat.
-- The scheduled-task parts of `Codec` are to be reorganized in v0.2.0.
 - A failed `Protect` is logged and tried again at the next heartbeat; the job runs unprotected in between. A failed `Unprotect` is tried again before the next receive.
 
 ## Verification

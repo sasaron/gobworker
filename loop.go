@@ -29,6 +29,8 @@ type Deps[M Message] struct {
 	Registry *Registry[M]
 	// Codec reads queue bodies and writes the messages the loop sends.
 	Codec Codec[M]
+	// RunCodec is needed when the registry lists periods.
+	RunCodec RunCodec[M]
 	// IDs is needed when the registry has long scheduled tasks.
 	IDs IDs
 	// Protector may be nil: then nothing is protected.
@@ -129,7 +131,7 @@ func New[M Message](d Deps[M]) (*Loop[M], error) {
 	if r == nil {
 		r = rand.Float64
 	}
-	jobs, err := d.Registry.loopJobs(opts, d.Service, d.Queue, d.Codec, d.IDs, logger)
+	jobs, err := d.Registry.loopJobs(opts, d.Service, d.Queue, d.Codec, d.RunCodec, d.IDs, logger)
 	if err != nil {
 		return nil, err
 	}

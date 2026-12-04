@@ -13,8 +13,10 @@ type RerunEnv[M Message] struct {
 	Service string
 	// Registry tells which kinds are rerunnable.
 	Registry *Registry[M]
-	// Codec builds and writes the new job.
+	// Codec writes the new job.
 	Codec Codec[M]
+	// RunCodec builds the new job.
+	RunCodec RunCodec[M]
 	// IDs derives the new job's ID.
 	IDs IDs
 	// Store is read for the failed job and the rerun.
@@ -31,7 +33,7 @@ type RerunEnv[M Message] struct {
 // run alongside, and a succeeded or canceled one would have its result written again. A job ID
 // without an item has no payload to rerun.
 func Rerun[M Message](ctx context.Context, e RerunEnv[M], partition, jobID string) error {
-	if e.Service == "" || e.Registry == nil || e.Codec == nil || e.IDs == nil || e.Store == nil || e.Queue == nil {
+	if e.Service == "" || e.Registry == nil || e.Codec == nil || e.RunCodec == nil || e.IDs == nil || e.Store == nil || e.Queue == nil {
 		return errors.New("gobworker: missing rerun dependencies")
 	}
 	if err := ValidateKey(partition, jobID); err != nil {
@@ -58,7 +60,7 @@ func Rerun[M Message](ctx context.Context, e RerunEnv[M], partition, jobID strin
 	if !ok || !spec.Rerunnable {
 		return fmt.Errorf("gobworker: kind %s is not rerunnable", kind)
 	}
-	m := e.Codec.Rerun(it.Message, e.IDs.Rerun(e.Service, jobID))
+	m := e.RunCodec.Rerun(it.Message, e.IDs.Rerun(e.Service, jobID))
 	ref := m.JobRef()
 	switch _, err := get(ref.Partition, ref.ID); {
 	case err == nil:

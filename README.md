@@ -22,7 +22,7 @@ go get github.com/sasaron/gobworker
 
 ## Usage
 
-The library is generic over your job message type. The type tells the library its partition (for example a tenant), job ID and kind; a `Codec` turns queue bodies into messages and back, and an `ItemCodec` turns messages into stored fields.
+The library is generic over your job message type. The type tells the library its partition (for example a tenant), job ID and kind; a `Codec` turns queue bodies into messages and back, and an `ItemCodec` turns messages into stored fields. A service with scheduled tasks or reruns also gives a `RunCodec`, which builds the jobs the library starts itself: triggers, units of long scheduled tasks and reruns.
 
 ```go
 type Job struct {
@@ -78,7 +78,7 @@ if err != nil {
 }
 d := gobworker.Deps[Job]{
 	Service: "reports", Options: opts, Queue: queue, Store: store, Registry: reg,
-	Codec: codec{}, IDs: ids{},
+	Codec: codec{}, RunCodec: runCodec{}, IDs: ids{},
 }
 if p, ok := ecsprotect.FromEnv(); ok {
 	d.Protector = p
@@ -94,7 +94,7 @@ A scheduler (for example a cron task) starts the same binary with `schedule <nam
 
 ```go
 err := gobworker.Trigger(ctx, os.Args[1:], gobworker.TriggerEnv[Job]{
-	Service: "reports", Periods: periods, Options: opts, Codec: codec{}, IDs: ids{}, Store: store,
+	Service: "reports", Periods: periods, Options: opts, Codec: codec{}, RunCodec: runCodec{}, IDs: ids{}, Store: store,
 	Queue: func(ctx context.Context) (gobworker.Sender, error) {
 		return sqsqueue.Resolve(ctx, sqs.NewFromConfig(cfg), "jobs")
 	},
@@ -259,6 +259,7 @@ Rejected by `New`, which knows the options and the drivers:
 - `ReceiveWait` or `RedeliveryMax` beyond the queue driver's limits
 - `Spec.Protect` outside the protector's limits (ECS: 1 minute to 48 hours), trigger kinds included. Without a protector the limits are not checked
 - A listed schedule without a handler, and a job kind equal to the trigger kind of a scheduled task
+- Periods without a `RunCodec`, and long scheduled tasks without `IDs`
 - Missing dependencies
 
 `Trigger` and `Rerun` reject missing dependencies and wrong arguments before they touch the store or the queue. `Trigger` and `dynamostore.New` also reject `Options` that `New` would reject.

@@ -132,23 +132,27 @@ func (codec) Attributes(m msg) []attribute.KeyValue {
 	return []attribute.KeyValue{attribute.String("tenant", m.Tenant)}
 }
 
-func (codec) Scheduled(u msg, jobID, kind, schedule string) msg {
+// runCodec builds trigger, unit and rerun jobs. It is apart from codec so that codec shows a Codec
+// needs none of these methods.
+type runCodec struct{}
+
+func (runCodec) Scheduled(u msg, jobID, kind, schedule string) msg {
 	u.ID, u.Kind, u.Actor = jobID, kind, schedule
 	return u
 }
 
-func (codec) Trigger(jobID, kind, schedule, at string) (msg, error) {
+func (runCodec) Trigger(jobID, kind, schedule, at string) (msg, error) {
 	return msg{ID: jobID, Kind: kind, Tenant: "GLOBAL", Actor: schedule, Payload: at}, nil
 }
 
-func (codec) ScheduledAt(m msg) (string, error) {
+func (runCodec) ScheduledAt(m msg) (string, error) {
 	if m.Payload == "" {
 		return "", errors.New("no scheduled time")
 	}
 	return m.Payload, nil
 }
 
-func (codec) Rerun(m msg, jobID string) msg {
+func (runCodec) Rerun(m msg, jobID string) msg {
 	m.ID = jobID
 	return m
 }

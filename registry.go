@@ -204,9 +204,12 @@ func (r *Registry[M]) HandleEvent(ctx context.Context, c Codec[M], body []byte) 
 }
 
 // loopJobs returns the job kinds filled from opts, plus one trigger kind per scheduled task.
-func (r *Registry[M]) loopJobs(opts Options, service string, q Sender, c Codec[M], ids IDs, logger *slog.Logger) (map[string]Spec[M], error) {
+func (r *Registry[M]) loopJobs(opts Options, service string, q Sender, c Codec[M], rc RunCodec[M], ids IDs, logger *slog.Logger) (map[string]Spec[M], error) {
 	if err := r.Validate(); err != nil {
 		return nil, err
+	}
+	if len(r.periods) > 0 && rc == nil {
+		return nil, errors.New("gobworker: scheduled tasks need a RunCodec")
 	}
 	if len(r.scheduledJobs) > 0 && ids == nil {
 		return nil, errors.New("gobworker: long scheduled tasks need IDs")
@@ -226,9 +229,9 @@ func (r *Registry[M]) loopJobs(opts Options, service string, q Sender, c Codec[M
 		}
 		s, ok := r.scheduledFuncs[name]
 		if !ok {
-			s = r.scheduledJobs[name].spec(service, name, q, c, ids, opts.CallTimeout)
+			s = r.scheduledJobs[name].spec(service, name, q, c, rc, ids, opts.CallTimeout)
 		}
-		jobs[kind] = triggerSpec(p, s, opts, c, logger)
+		jobs[kind] = triggerSpec(p, s, opts, rc, logger)
 	}
 	return jobs, nil
 }
@@ -248,7 +251,7 @@ const retryEvery = 24 * time.Hour
 // Short tasks don't watch the stop signal, so they are protected for the longer of the period and
 // the timeout; a run must still end within its lease. Failures of shorter periods fail at once and
 // leave the work to the next run.
-func triggerSpec[M Message](p Period, s ScheduledFunc, o Options, c Codec[M], logger *slog.Logger) Spec[M] {
+func triggerSpec[M Message](p Period, s ScheduledFunc, o Options, rc RunCodec[M], logger *slog.Logger) Spec[M] {
 	protect := max(p.Every, o.Timeout)
 	lease := s.Lease
 	if lease == 0 {
@@ -256,7 +259,7 @@ func triggerSpec[M Message](p Period, s ScheduledFunc, o Options, c Codec[M], lo
 	}
 	return Spec[M]{Protect: protect, Timeout: protect, Lease: lease, MaxErrors: o.MaxErrors, Backoff: o.Backoff,
 		Handler: func(ctx context.Context, t *Task[M]) error {
-			v, err := c.ScheduledAt(t.Message)
+			v, err := rc.ScheduledAt(t.Message)
 			if err != nil {
 				return Permanent(fmt.Errorf("%w: schedule %s: %w", ErrInvalid, p.Name, err))
 			}

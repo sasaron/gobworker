@@ -201,6 +201,7 @@ func newFixtureWith(t *testing.T, opts gobworker.Options, periods []gobworker.Pe
 		Store:    f.store,
 		Registry: f.reg,
 		Codec:    codec{service: service},
+		RunCodec: runCodec{},
 		IDs:      ids{},
 		Clock:    clk,
 		Logger:   slog.New(slog.NewTextHandler(io.MultiWriter(f.log, io.Discard), nil)),

@@ -532,6 +532,31 @@ func TestNew_SpecBeyondQueueLimits_Rejected(t *testing.T) {
 	}
 }
 
+// A loop without periods needs no RunCodec, so a codec for jobs and events alone is enough.
+func TestNew_NoPeriodsNoRunCodec_Builds(t *testing.T) {
+	f := newFixture(t)
+	f.deps.RunCodec = nil
+	if err := f.reg.AddJob("import", gobworker.Spec[msg]{Handler: complete}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gobworker.New(f.deps); err != nil {
+		t.Errorf("New() error = %v, want nil", err)
+	}
+}
+
+// A listed period needs a RunCodec to read the scheduled time back from its trigger job.
+func TestNew_PeriodWithoutRunCodec_Rejected(t *testing.T) {
+	f := newFixtureWith(t, gobworker.Options{}, []gobworker.Period{{Name: "hourly", Every: time.Hour}})
+	f.deps.RunCodec = nil
+	if err := f.reg.AddScheduledFunc("hourly", gobworker.ScheduledFunc{Handler: func(context.Context, time.Time) error { return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := gobworker.New(f.deps)
+	if err == nil || err.Error() != "gobworker: scheduled tasks need a RunCodec" {
+		t.Errorf("New() error = %v, want gobworker: scheduled tasks need a RunCodec", err)
+	}
+}
+
 // Run handles messages until its context is canceled, then returns nil.
 func TestLoop_Run_HandlesUntilCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())

@@ -30,11 +30,11 @@ func (s ScheduledFunc) Validate() error {
 }
 
 // Unit is one job a long scheduled task sends per run. Key tells units of one run apart and may be
-// empty when there is one unit. Message carries what the codec's Scheduled needs, such as tenant and payload.
+// empty when there is one unit. Message carries what RunCodec.Scheduled needs, such as tenant and payload.
 type Unit[M Message] struct {
 	// Key tells units of one run apart.
 	Key string
-	// Message is passed to Codec.Scheduled.
+	// Message is passed to RunCodec.Scheduled.
 	Message M
 }
 
@@ -62,7 +62,7 @@ func (s ScheduledJobs[M]) Validate() error {
 // spec sends every unit. Sent units are not recorded: a rerun of the run sends them again with the
 // same job IDs, and the loop drops those on their terminal items. When one unit can't be sent the
 // rest are still sent, and the error makes the run retry.
-func (s ScheduledJobs[M]) spec(service, name string, q Sender, c Codec[M], ids IDs, timeout time.Duration) ScheduledFunc {
+func (s ScheduledJobs[M]) spec(service, name string, q Sender, c Codec[M], rc RunCodec[M], ids IDs, timeout time.Duration) ScheduledFunc {
 	return ScheduledFunc{
 		Handler: func(ctx context.Context, at time.Time) error {
 			units, err := s.Units(ctx, at)
@@ -72,7 +72,7 @@ func (s ScheduledJobs[M]) spec(service, name string, q Sender, c Codec[M], ids I
 			}
 			for _, u := range units {
 				jobID := ids.Scheduled(service, s.Kind, name, at, u.Key)
-				body, err := c.Encode(service, c.Scheduled(u.Message, jobID, s.Kind, name))
+				body, err := c.Encode(service, rc.Scheduled(u.Message, jobID, s.Kind, name))
 				if err != nil {
 					errs = append(errs, fmt.Errorf("gobworker: can't encode unit %q: %w", u.Key, err))
 					continue

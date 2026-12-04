@@ -18,8 +18,10 @@ type TriggerEnv[M Message] struct {
 	Periods []Period
 	// Options must be the value passed to the loop's Deps.Options.
 	Options Options
-	// Codec builds and writes the trigger job.
+	// Codec writes the trigger job.
 	Codec Codec[M]
+	// RunCodec builds the trigger job.
+	RunCodec RunCodec[M]
 	// IDs derives the trigger job's ID.
 	IDs IDs
 	// Store is read to refuse finished runs, after the arguments are checked.
@@ -42,7 +44,7 @@ func IsTrigger(args []string) bool {
 // come and must not be terminal (a failed run may be retried with --attempt); otherwise a manual run
 // would be silently dropped, or a future run would drop the regular one under the same job ID.
 func Trigger[M Message](ctx context.Context, args []string, e TriggerEnv[M]) error {
-	if e.Service == "" || e.Codec == nil || e.IDs == nil || e.Store == nil || e.Queue == nil {
+	if e.Service == "" || e.Codec == nil || e.RunCodec == nil || e.IDs == nil || e.Store == nil || e.Queue == nil {
 		return errors.New("gobworker: missing trigger dependencies")
 	}
 	e.Clock, e.Logger = orClock(e.Clock), orLogger(e.Logger)
@@ -106,7 +108,7 @@ func Trigger[M Message](ctx context.Context, args []string, e TriggerEnv[M]) err
 }
 
 func triggerMessage[M Message](e TriggerEnv[M], opts Options, name string, at time.Time, attempt int) (M, error) {
-	return e.Codec.Trigger(e.IDs.Trigger(e.Service, name, at, attempt), opts.TriggerPrefix+name, name, opts.format(at))
+	return e.RunCodec.Trigger(e.IDs.Trigger(e.Service, name, at, attempt), opts.TriggerPrefix+name, name, opts.format(at))
 }
 
 type triggerRequest struct {
