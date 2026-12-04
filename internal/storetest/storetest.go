@@ -31,13 +31,13 @@ func (m Msg) JobRef() worker.Ref {
 type Codec struct{}
 
 // Fields keeps the actor and the payload.
-func (Codec) Fields(m Msg) (worker.Fields, error) {
-	return worker.Fields{Meta: map[string]string{"actor_id": m.Actor}, Payload: m.Payload}, nil
+func (Codec) Fields(m Msg) (map[string]string, []byte, error) {
+	return map[string]string{"actor_id": m.Actor}, m.Payload, nil
 }
 
 // Restore is the inverse of Fields.
-func (Codec) Restore(ref worker.Ref, f worker.Fields) (Msg, error) {
-	return Msg{ID: ref.ID, Kind: ref.Kind, Tenant: ref.Partition, Actor: f.Meta["actor_id"], Payload: f.Payload}, nil
+func (Codec) Restore(ref worker.Ref, meta map[string]string, payload []byte) (Msg, error) {
+	return Msg{ID: ref.ID, Kind: ref.Kind, Tenant: ref.Partition, Actor: meta["actor_id"], Payload: payload}, nil
 }
 
 // Store is a driver under test.

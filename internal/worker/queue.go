@@ -27,16 +27,12 @@ type QueueLimits struct {
 	MaxReceiveWait time.Duration
 }
 
-// Sender puts a body on a queue after delay.
-type Sender interface {
-	Send(ctx context.Context, body []byte, delay time.Duration) error
-}
-
 // Queue is a queue the loop reads. Receive returns at most one message: each worker handles one at
 // a time, and nothing extends the visibility of a message waiting behind another. Several workers
 // call one Queue concurrently.
 type Queue interface {
-	Sender
+	// Send puts a body on the queue after delay.
+	Send(ctx context.Context, body []byte, delay time.Duration) error
 	// Receive waits up to wait for one message; false means none came.
 	Receive(ctx context.Context, wait time.Duration) (Received, bool, error)
 	// Delete deletes a received message.
@@ -50,17 +46,19 @@ type Queue interface {
 	Limits() QueueLimits
 }
 
-// Getter reads one item.
-type Getter[M Message] interface {
-	// Get returns ErrNotFound for a missing item.
-	Get(ctx context.Context, partition, jobID string) (Item[M], error)
-}
-
 // Store keeps job items. Writes are conditional on the claim and the status; a failed condition
 // returns ErrConflict, and a missing item ErrNotFound. Several workers call one Store concurrently.
 type Store[M Message] interface {
-	Recorder
-	Getter[M]
+	// Get returns ErrNotFound for a missing item.
+	Get(ctx context.Context, partition, jobID string) (Item[M], error)
+	// Checkpoint writes progress, extends the lease and returns the status.
+	Checkpoint(ctx context.Context, c Claim, p Progress, lease time.Duration, now time.Time) (Status, error)
+	// Finalize moves a running item to finalizing and extends the lease.
+	Finalize(ctx context.Context, c Claim, lease time.Duration, now time.Time) error
+	// Finish ends the job as succeeded. A handler reports a failure by returning an error, not by writing failed.
+	Finish(ctx context.Context, c Claim, result string, now time.Time) error
+	// MarkCanceled ends a canceling item as canceled.
+	MarkCanceled(ctx context.Context, c Claim, now time.Time) error
 	// Take creates a running item with attempt 1. It returns ErrExists when the item is there.
 	Take(ctx context.Context, service string, m M, lease time.Duration, now time.Time) (Item[M], error)
 	// Retake takes over an item whose lease ran out, on condition that its attempt and failures are
@@ -75,20 +73,13 @@ type Store[M Message] interface {
 	Fail(ctx context.Context, c Claim, reason string, permanent bool, maxErrors int, now time.Time) (Item[M], error)
 }
 
-// ProtectLimits are a protector driver's bounds on one protection. Zero means no bound.
-type ProtectLimits struct {
-	// Min is the shortest protection.
-	Min time.Duration
-	// Max is the longest protection.
-	Max time.Duration
-}
-
 // Protector keeps the process from being stopped by scale-in while a job runs.
 type Protector interface {
 	// Protect keeps the process from scale-in for d.
 	Protect(ctx context.Context, d time.Duration) error
 	// Unprotect ends the protection.
 	Unprotect(ctx context.Context) error
-	// Limits are the bounds New checks every job kind's Protect against.
-	Limits() ProtectLimits
+	// Limits are the shortest and longest protection; zero means no bound. Run checks every job
+	// kind's Protect against them.
+	Limits() (minimum, maximum time.Duration)
 }

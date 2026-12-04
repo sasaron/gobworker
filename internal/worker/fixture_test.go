@@ -150,8 +150,8 @@ func (p *protector) Unprotect(context.Context) error {
 }
 
 // Limits are those of ECS.
-func (p *protector) Limits() worker.ProtectLimits {
-	return worker.ProtectLimits{Min: time.Minute, Max: 48 * time.Hour}
+func (p *protector) Limits() (minimum, maximum time.Duration) {
+	return time.Minute, 48 * time.Hour
 }
 
 func (p *protector) list() []string {
@@ -183,7 +183,7 @@ func newFixtureWith(t *testing.T, opts worker.Options, periods []worker.Period, 
 	f := &fixture{
 		t:       t,
 		clock:   clk,
-		queue:   &queue{Queue: memqueue.New(memqueue.Options{Visibility: receiveVisibility, Clock: clk}), counts: map[string]int{}},
+		queue:   &queue{Queue: memqueue.New(memqueue.Options{Visibility: receiveVisibility, Now: clk.Now}), counts: map[string]int{}},
 		store:   &store{Store: memstore.New[msg](itemCodec{}), fail: map[string]error{}},
 		reg:     worker.NewRegistry[msg](periods...),
 		log:     &bytes.Buffer{},
@@ -197,15 +197,14 @@ func newFixtureWith(t *testing.T, opts worker.Options, periods []worker.Period, 
 	f.deps = worker.Deps[msg]{
 		Service: service,
 		Options: opts,
-		Config: worker.Config[msg]{Queues: []worker.QueueConfig[msg]{
+		Queues: []worker.QueueConfig[msg]{
 			{Name: "jobs", Registries: []*worker.Registry[msg]{f.reg}},
-		}},
+		},
 		OpenQueue: func(context.Context, string) (worker.Queue, error) { return f.queue, nil },
 		Store:     f.store,
 		Codec:     codec{service: service},
 		RunCodec:  runCodec{},
-		IDs:       ids{},
-		Clock:     clk,
+		Now:       clk.Now,
 		Logger:    slog.New(slog.NewTextHandler(io.MultiWriter(f.log, io.Discard), nil)),
 		Rand:      func() float64 { return 0.5 },
 	}
@@ -214,7 +213,7 @@ func newFixtureWith(t *testing.T, opts worker.Options, periods []worker.Period, 
 
 func (f *fixture) loop() *worker.Loop[msg] {
 	f.t.Helper()
-	l, err := worker.New(f.t.Context(), f.deps)
+	l, err := worker.New(f.deps)
 	if err != nil {
 		f.t.Fatalf("New() error = %v", err)
 	}
@@ -229,17 +228,6 @@ func (f *fixture) once(ctx context.Context, times int) {
 			f.t.Fatalf("Once() error = %v", err)
 		}
 	}
-}
-
-// dispatcher sends every job to one queue, whatever its kind.
-type dispatcher struct{ q worker.Sender }
-
-func (d dispatcher) Dispatch(ctx context.Context, m msg) error {
-	body, err := codec{service: service}.Encode(service, m)
-	if err != nil {
-		return err
-	}
-	return d.q.Send(ctx, body, 0)
 }
 
 // deleted lists the IDs of deleted messages.
@@ -316,4 +304,16 @@ func itemName(value any) (event, string, error) {
 		return e, "", worker.ErrUnreadable
 	}
 	return e, s, nil
+}
+
+// build runs New and then the checks that Run and Once make against the drivers.
+func build(ctx context.Context, d worker.Deps[msg]) (*worker.Loop[msg], error) {
+	l, err := worker.New(d)
+	if err != nil {
+		return nil, err
+	}
+	if err := worker.Start(ctx, l); err != nil {
+		return nil, err
+	}
+	return l, nil
 }

@@ -5,45 +5,41 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 )
 
-// RerunEnv is what Rerun needs.
-type RerunEnv[M Message] struct {
-	// Service is passed to IDs. Dispatcher encodes the job under its own service.
-	Service string
-	// Config is the loop's: its registries tell which kinds are rerunnable.
-	Config Config[M]
-	// RunCodec builds the new job.
+// rerunEnv is what Rerun takes from the loop.
+type rerunEnv[M Message] struct {
+	Service  string
+	Config   config[M]
 	RunCodec RunCodec[M]
-	// IDs derives the new job's ID.
-	IDs IDs
-	// Store is read for the failed job and the rerun.
-	Store Getter[M]
-	// Dispatcher sends the new job, only after every check passes, so a refused rerun touches no
-	// queue. NewDispatcher on the loop's Config sends it to the queue of its kind. Store and
-	// Dispatcher calls take DefaultCallTimeout.
-	Dispatcher Dispatcher[M]
-	// Logger is slog.Default() when nil.
-	Logger *slog.Logger
+	Store    Store[M]
+	Dispatch func(ctx context.Context, m M) error
+	Logger   *slog.Logger
+	Timeout  time.Duration
 }
 
 // Rerun sends a failed job again as a new job whose ID derives from the failed one, with the same
 // message otherwise. Only failed jobs of Rerunnable kinds are rerun: a job that is not terminal would
 // run alongside, and a succeeded or canceled one would have its result written again. A job ID
 // without an item has no payload to rerun.
-func Rerun[M Message](ctx context.Context, e RerunEnv[M], partition, jobID string) error {
-	if e.Service == "" || len(e.Config.Queues) == 0 || e.RunCodec == nil || e.IDs == nil || e.Store == nil || e.Dispatcher == nil {
+func (l *Loop[M]) Rerun(ctx context.Context, partition, jobID string) error {
+	return rerun(ctx, rerunEnv[M]{
+		Service: l.service, Config: config[M]{Queues: l.deps.Queues}, RunCodec: l.deps.RunCodec,
+		Store: l.store, Dispatch: l.dispatch, Logger: l.logger, Timeout: l.opts.CallTimeout,
+	}, partition, jobID)
+}
+
+func rerun[M Message](ctx context.Context, e rerunEnv[M], partition, jobID string) error {
+	if e.RunCodec == nil {
 		return errors.New("gobworker: missing rerun dependencies")
-	}
-	if err := e.Config.validate(); err != nil {
-		return err
 	}
 	if err := ValidateKey(partition, jobID); err != nil {
 		return err
 	}
-	logger := orLogger(e.Logger)
+	logger := e.Logger
 	get := func(partition, jobID string) (Item[M], error) {
-		gctx, cancel := context.WithTimeout(ctx, DefaultCallTimeout)
+		gctx, cancel := context.WithTimeout(ctx, e.Timeout)
 		defer cancel()
 		return e.Store.Get(gctx, partition, jobID)
 	}
@@ -62,7 +58,7 @@ func Rerun[M Message](ctx context.Context, e RerunEnv[M], partition, jobID strin
 	if !ok || !spec.Rerunnable {
 		return fmt.Errorf("gobworker: kind %s is not rerunnable", kind)
 	}
-	m := e.RunCodec.Rerun(it.Message, e.IDs.Rerun(e.Service, jobID))
+	m := e.RunCodec.Rerun(it.Message, e.Service)
 	ref := m.JobRef()
 	switch _, err := get(ref.Partition, ref.ID); {
 	case err == nil:
@@ -70,7 +66,7 @@ func Rerun[M Message](ctx context.Context, e RerunEnv[M], partition, jobID strin
 	case !errors.Is(err, ErrNotFound):
 		return err
 	}
-	if err := call(ctx, DefaultCallTimeout, func(ctx context.Context) error { return e.Dispatcher.Dispatch(ctx, m) }); err != nil {
+	if err := call(ctx, e.Timeout, func(ctx context.Context) error { return e.Dispatch(ctx, m) }); err != nil {
 		return fmt.Errorf("gobworker: can't rerun job %s: %w", jobID, err)
 	}
 	logger.InfoContext(ctx, "reran a failed job", "job_id", jobID, "rerun_job_id", ref.ID, "kind", ref.Kind)

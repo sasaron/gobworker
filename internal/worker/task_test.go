@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/sasaron/gobworker/internal/memstore"
 	"github.com/sasaron/gobworker/internal/worker"
 )
 
@@ -54,7 +55,9 @@ func TestNew_FillsSpecFromOptions(t *testing.T) {
 	}
 }
 
+// stepRecorder is a store that records the progress Step writes and the status it reads back.
 type stepRecorder struct {
+	*memstore.Store[msg]
 	progress []worker.Progress
 	status   worker.Status
 	canceled int
@@ -65,32 +68,22 @@ func (r *stepRecorder) Checkpoint(_ context.Context, _ worker.Claim, p worker.Pr
 	return r.status, nil
 }
 
-func (r *stepRecorder) Finalize(context.Context, worker.Claim, time.Duration, time.Time) error {
-	return nil
-}
-
-func (r *stepRecorder) Finish(context.Context, worker.Claim, string, time.Time) error {
-	return nil
-}
-
 func (r *stepRecorder) MarkCanceled(context.Context, worker.Claim, time.Time) error {
 	r.canceled++
 	return nil
 }
 
-type epoch struct{}
-
-func (epoch) Now() time.Time { return time.Unix(0, 0) }
+func epoch() time.Time { return time.Unix(0, 0) }
 
 func TestTask_Step(t *testing.T) {
 	progress := func(context.Context) (worker.Progress, error) {
 		return worker.Progress{Total: 2, Succeeded: 1}, nil
 	}
-	newTask := func(r worker.Recorder, stop chan struct{}) *worker.Task[msg] {
-		return worker.NewTask(worker.Item[msg]{}, worker.DefaultLease, r, stop, epoch{})
+	newTask := func(r *stepRecorder, stop chan struct{}) *worker.Task[msg] {
+		return worker.NewTask[msg](worker.Item[msg]{}, r, stop, worker.DefaultLease, epoch)
 	}
 	t.Run("writes progress after the step", func(t *testing.T) {
-		r := &stepRecorder{status: worker.StatusRunning}
+		r := &stepRecorder{Store: memstore.New[msg](itemCodec{}), status: worker.StatusRunning}
 		canceled, err := newTask(r, make(chan struct{})).Step(t.Context(), progress)
 		if err != nil || canceled {
 			t.Fatalf("Step() = %v, %v", canceled, err)
@@ -103,7 +96,7 @@ func TestTask_Step(t *testing.T) {
 		stop := make(chan struct{})
 		close(stop)
 		called := false
-		r := &stepRecorder{status: worker.StatusRunning}
+		r := &stepRecorder{Store: memstore.New[msg](itemCodec{}), status: worker.StatusRunning}
 		_, err := newTask(r, stop).Step(t.Context(), func(context.Context) (worker.Progress, error) {
 			called = true
 			return worker.Progress{}, nil
@@ -114,7 +107,7 @@ func TestTask_Step(t *testing.T) {
 	})
 	t.Run("returns a step error without progress", func(t *testing.T) {
 		boom := errors.New("boom")
-		r := &stepRecorder{status: worker.StatusRunning}
+		r := &stepRecorder{Store: memstore.New[msg](itemCodec{}), status: worker.StatusRunning}
 		_, err := newTask(r, make(chan struct{})).Step(t.Context(), func(context.Context) (worker.Progress, error) {
 			return worker.Progress{Total: 1}, boom
 		})
@@ -123,7 +116,7 @@ func TestTask_Step(t *testing.T) {
 		}
 	})
 	t.Run("marks canceled while canceling", func(t *testing.T) {
-		r := &stepRecorder{status: worker.StatusCanceling}
+		r := &stepRecorder{Store: memstore.New[msg](itemCodec{}), status: worker.StatusCanceling}
 		canceled, err := newTask(r, make(chan struct{})).Step(t.Context(), progress)
 		if err != nil || !canceled || r.canceled != 1 {
 			t.Errorf("Step() = %v, %v, MarkCanceled calls = %d, want canceled once", canceled, err, r.canceled)
@@ -132,16 +125,16 @@ func TestTask_Step(t *testing.T) {
 }
 
 func parallelTask(stop <-chan struct{}) *worker.Task[msg] {
-	return worker.NewTask(worker.Item[msg]{}, worker.DefaultLease, nil, stop, nil)
+	return worker.NewTask[msg](worker.Item[msg]{}, nil, stop, worker.DefaultLease, nil)
 }
 
 // Each unit sleeps on the bubble's clock, so all units that Parallel lets start run at once and the
 // peak is exactly the limit.
-func TestParallel_RunsAllWithinLimit(t *testing.T) {
+func TestTask_Parallel_RunsAllWithinLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var running, peak atomic.Int32
 		var finished []int
-		err := worker.Parallel(t.Context(), parallelTask(make(chan struct{})), 3, 20, func(_ context.Context, _ int) error {
+		err := parallelTask(make(chan struct{})).Parallel(t.Context(), 3, 20, func(_ context.Context, _ int) error {
 			n := running.Add(1)
 			for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
 			}
@@ -164,10 +157,10 @@ func TestParallel_RunsAllWithinLimit(t *testing.T) {
 	})
 }
 
-func TestParallel_StopSignal_Releases(t *testing.T) {
+func TestTask_Parallel_StopSignal_Releases(t *testing.T) {
 	stop := make(chan struct{})
 	var started atomic.Int32
-	err := worker.Parallel(t.Context(), parallelTask(stop), 1, 10, func(_ context.Context, i int) error {
+	err := parallelTask(stop).Parallel(t.Context(), 1, 10, func(_ context.Context, i int) error {
 		started.Add(1)
 		if i == 1 {
 			close(stop)

@@ -9,19 +9,8 @@ import (
 	"time"
 )
 
-// Subscriber handles one event. It returns nil only when the message may be deleted; an event it
-// rejects on purpose is logged and returns nil. An error wrapping ErrUnreadable keeps the message
-// as is, any other error extends its visibility. From the loop, ctx is not canceled by the stop
-// signal and has no deadline: bound the subscriber's own calls. HandleEvent passes its caller's ctx.
-// The loop's workers call subscribers concurrently.
-type Subscriber func(ctx context.Context, value any) (Result, error)
-
-// Result's zero value means done. RequeueAfter sends the message again after that wait and deletes
-// this one, instead of holding the worker while waiting.
-type Result struct {
-	// RequeueAfter is the wait before the event is handled again; the loop caps it at the queue's maximum delay.
-	RequeueAfter time.Duration
-}
+// subscriber handles one event; Subscribe documents its contract.
+type subscriber = func(ctx context.Context, value any) (requeueAfter time.Duration, err error)
 
 // Registry holds the job kinds, subscriptions and scheduled tasks of one service, as registered.
 // New fills zero fields from Deps.Options. Finish registering before New: New copies the job kinds
@@ -29,11 +18,11 @@ type Result struct {
 // for concurrent use.
 type Registry[M Message] struct {
 	jobs           map[string]Spec[M]
-	exact          map[string]Subscriber
-	prefixes       map[string]Subscriber
+	exact          map[string]subscriber
+	prefixes       map[string]subscriber
 	periods        map[string]Period
-	scheduledFuncs map[string]ScheduledFunc
-	scheduledJobs  map[string]ScheduledJobs[M]
+	scheduledFuncs map[string]scheduledFunc
+	scheduledJobs  map[string]scheduledJobs[M]
 }
 
 // NewRegistry takes the periods of the service's scheduled tasks; the scheduler process computes
@@ -41,11 +30,11 @@ type Registry[M Message] struct {
 func NewRegistry[M Message](periods ...Period) *Registry[M] {
 	r := &Registry[M]{
 		jobs:           map[string]Spec[M]{},
-		exact:          map[string]Subscriber{},
-		prefixes:       map[string]Subscriber{},
+		exact:          map[string]subscriber{},
+		prefixes:       map[string]subscriber{},
 		periods:        map[string]Period{},
-		scheduledFuncs: map[string]ScheduledFunc{},
-		scheduledJobs:  map[string]ScheduledJobs[M]{},
+		scheduledFuncs: map[string]scheduledFunc{},
+		scheduledJobs:  map[string]scheduledJobs[M]{},
 	}
 	for _, p := range periods {
 		r.periods[p.Name] = p
@@ -75,8 +64,14 @@ func (r *Registry[M]) Spec(kind string) (Spec[M], bool) {
 	return s, ok
 }
 
-// Subscribe routes events whose key equals key.
-func (r *Registry[M]) Subscribe(key string, fn Subscriber) error {
+// Subscribe routes events whose key equals key to fn. fn returns a nil error only when the message
+// may be deleted; an event it rejects on purpose is logged and returns nil. An error wrapping
+// ErrUnreadable keeps the message as is, any other error extends its visibility. A positive
+// requeueAfter sends the message again after that wait, capped at the queue's maximum delay, and
+// deletes this one instead of holding the worker. From the loop, ctx is not canceled by the stop
+// signal and has no deadline: bound fn's own calls. HandleEvent passes its caller's ctx. The loop's
+// workers call subscribers concurrently.
+func (r *Registry[M]) Subscribe(key string, fn func(ctx context.Context, value any) (requeueAfter time.Duration, err error)) error {
 	if key == "" {
 		return errors.New("gobworker: empty event key")
 	}
@@ -92,7 +87,8 @@ func (r *Registry[M]) Subscribe(key string, fn Subscriber) error {
 
 // SubscribePrefix routes events whose key starts with prefix and has no exact subscription. A
 // prefix that overlaps another is rejected, since either could take the event.
-func (r *Registry[M]) SubscribePrefix(prefix string, fn Subscriber) error {
+// fn is as in Subscribe.
+func (r *Registry[M]) SubscribePrefix(prefix string, fn func(ctx context.Context, value any) (requeueAfter time.Duration, err error)) error {
 	if prefix == "" {
 		return errors.New("gobworker: empty event key prefix")
 	}
@@ -108,7 +104,7 @@ func (r *Registry[M]) SubscribePrefix(prefix string, fn Subscriber) error {
 	return nil
 }
 
-func (r *Registry[M]) subscriber(key string) (Subscriber, bool) {
+func (r *Registry[M]) subscriber(key string) (subscriber, bool) {
 	if fn, ok := r.exact[key]; ok {
 		return fn, true
 	}
@@ -120,8 +116,14 @@ func (r *Registry[M]) subscriber(key string) (Subscriber, bool) {
 	return nil, false
 }
 
-// AddScheduledFunc adds a short scheduled task. The name must be in the list given to NewRegistry.
-func (r *Registry[M]) AddScheduledFunc(name string, s ScheduledFunc) error {
+// AddScheduledFunc adds a short scheduled task. The name must be in the list given to NewRegistry,
+// whose Period says how often it runs. fn gets the scheduled time in Options.Location and finishes
+// the work itself; ctx is the trigger job's Codec.Context. lease is how long a run holds its
+// trigger job, as Spec.Lease; zero takes Options.Lease. fn writes no checkpoint, so the lease is
+// not extended: a run must end within it, or another worker runs the same period again. New checks
+// it against the queue's limits.
+func (r *Registry[M]) AddScheduledFunc(name string, lease time.Duration, fn func(ctx context.Context, at time.Time) error) error {
+	s := scheduledFunc{Handler: fn, Lease: lease}
 	if err := s.validate(); err != nil {
 		return fmt.Errorf("gobworker: schedule %s: %w", name, err)
 	}
@@ -132,8 +134,12 @@ func (r *Registry[M]) AddScheduledFunc(name string, s ScheduledFunc) error {
 	return nil
 }
 
-// AddScheduledJobs adds a long scheduled task. It shares names with AddScheduledFunc.
-func (r *Registry[M]) AddScheduledJobs(name string, s ScheduledJobs[M]) error {
+// AddScheduledJobs adds a long scheduled task, which shares names with AddScheduledFunc. Per run, it
+// sends one job of kind per unit that units lists, through Deps.Dispatch, by default to the queue
+// Deps.Queues names for kind. Units that come back with an error are still sent, and then the error
+// is returned. ctx is the trigger job's Codec.Context.
+func (r *Registry[M]) AddScheduledJobs(name, kind string, units func(ctx context.Context, at time.Time) ([]Unit[M], error)) error {
+	s := scheduledJobs[M]{Kind: kind, Units: units}
 	if err := s.validate(); err != nil {
 		return fmt.Errorf("gobworker: schedule %s: %w", name, err)
 	}
@@ -175,7 +181,7 @@ func (r *Registry[M]) Validate() error {
 
 // HandleEvent hands one queue body to its subscriber, for a function that receives queue
 // messages from elsewhere, such as AWS Lambda. It returns nil for what the loop would delete
-// unhandled: a drop and an invalid body. Without requeueing, RequeueAfter is returned as an error
+// unhandled: a drop and an invalid body. Without requeueing, a requeueAfter is returned as an error
 // for redelivery, and so is a body that is not an event.
 func (r *Registry[M]) HandleEvent(ctx context.Context, c Codec[M], body []byte) error {
 	env, err := c.Decode(body)
@@ -194,26 +200,23 @@ func (r *Registry[M]) HandleEvent(ctx context.Context, c Codec[M], body []byte) 
 	if !ok {
 		return fmt.Errorf("gobworker: no subscriber for %s", env.Key)
 	}
-	res, err := fn(ctx, env.Value)
+	after, err := fn(ctx, env.Value)
 	if err != nil {
 		return fmt.Errorf("gobworker: event %s (%s) failed: %w", env.ID, env.Type, err)
 	}
-	if res.RequeueAfter > 0 {
-		return fmt.Errorf("gobworker: event %s (%s) asks to be sent again after %s", env.ID, env.Type, res.RequeueAfter)
+	if after > 0 {
+		return fmt.Errorf("gobworker: event %s (%s) asks to be sent again after %s", env.ID, env.Type, after)
 	}
 	return nil
 }
 
 // loopJobs returns the job kinds filled from opts, plus one trigger kind per scheduled task.
-func (r *Registry[M]) loopJobs(opts Options, service string, dispatch Dispatcher[M], rc RunCodec[M], ids IDs, logger *slog.Logger) (map[string]Spec[M], error) {
+func (r *Registry[M]) loopJobs(opts Options, service string, dispatch func(ctx context.Context, m M) error, rc RunCodec[M], logger *slog.Logger) (map[string]Spec[M], error) {
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
 	if len(r.periods) > 0 && rc == nil {
 		return nil, errors.New("gobworker: scheduled tasks need a RunCodec")
-	}
-	if len(r.scheduledJobs) > 0 && ids == nil {
-		return nil, errors.New("gobworker: long scheduled tasks need IDs")
 	}
 	jobs := make(map[string]Spec[M], len(r.jobs)+len(r.periods))
 	for kind, s := range r.jobs {
@@ -230,7 +233,7 @@ func (r *Registry[M]) loopJobs(opts Options, service string, dispatch Dispatcher
 		}
 		s, ok := r.scheduledFuncs[name]
 		if !ok {
-			s = r.scheduledJobs[name].spec(service, name, dispatch, rc, ids, opts.CallTimeout)
+			s = r.scheduledJobs[name].spec(service, name, dispatch, rc, opts.CallTimeout)
 		}
 		jobs[kind] = triggerSpec(p, s, opts, rc, logger)
 	}
@@ -252,7 +255,7 @@ const retryEvery = 24 * time.Hour
 // Short tasks don't watch the stop signal, so they are protected for the longer of the period and
 // the timeout; a run must still end within its lease. Failures of shorter periods fail at once and
 // leave the work to the next run.
-func triggerSpec[M Message](p Period, s ScheduledFunc, o Options, rc RunCodec[M], logger *slog.Logger) Spec[M] {
+func triggerSpec[M Message](p Period, s scheduledFunc, o Options, rc RunCodec[M], logger *slog.Logger) Spec[M] {
 	protect := max(p.Every, o.Timeout)
 	lease := s.Lease
 	if lease == 0 {

@@ -101,14 +101,14 @@ func TestLoop_ObservedNames_Fixed(t *testing.T) {
 		f := observed(t, worker.Options{}, eventBody(t, "item.created", "a"), eventBody(t, "item.created", "later"),
 			eventBody(t, "item.created", "fail"), `{"Type":"Notification","Message":"{}"}`)
 		f.queue.counts["m-2"] = 6
-		_ = f.reg.Subscribe("item.created", func(_ context.Context, v any) (worker.Result, error) {
+		_ = f.reg.Subscribe("item.created", func(_ context.Context, v any) (time.Duration, error) {
 			switch _, s, _ := itemName(v); s {
 			case "later":
-				return worker.Result{RequeueAfter: time.Second}, nil
+				return time.Second, nil
 			case "fail":
-				return worker.Result{}, errBoom
+				return 0, errBoom
 			}
-			return worker.Result{}, nil
+			return 0, nil
 		})
 
 		f.once(t.Context(), 4)
@@ -200,7 +200,7 @@ func TestLoop_ObservedNames_Fixed(t *testing.T) {
 		}
 		f := observed(t, worker.Options{}, string(mismatchBody), eventBody(t, "item.created", "a"))
 		f.queue.counts["m-1"] = 2
-		_ = f.reg.Subscribe("item.created", func(context.Context, any) (worker.Result, error) { return worker.Result{}, nil })
+		_ = f.reg.Subscribe("item.created", func(context.Context, any) (time.Duration, error) { return 0, nil })
 
 		f.once(t.Context(), 2)
 		if got := sum(t, reader, "acme.worker.discarded", "acme.worker.service"); got[service] != 1 {

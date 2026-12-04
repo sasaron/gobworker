@@ -24,10 +24,10 @@ func TestLoop_EventOutcomes_DeletesOnlyHandled(t *testing.T) {
 		eventBody(t, "item.created", "panic"),
 	)
 	var got []string
-	err := f.reg.Subscribe("item.created", func(_ context.Context, v any) (worker.Result, error) {
+	err := f.reg.Subscribe("item.created", func(_ context.Context, v any) (time.Duration, error) {
 		e, s, err := itemName(v)
 		if err != nil {
-			return worker.Result{}, err
+			return 0, err
 		}
 		if e.Tenant != "TENANT#t-1" {
 			t.Errorf("tenant = %q", e.Tenant)
@@ -35,11 +35,11 @@ func TestLoop_EventOutcomes_DeletesOnlyHandled(t *testing.T) {
 		got = append(got, s)
 		switch s {
 		case "fail":
-			return worker.Result{}, errBoom
+			return 0, errBoom
 		case "panic":
 			panic("boom")
 		}
-		return worker.Result{}, nil
+		return 0, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -62,9 +62,9 @@ func TestLoop_EventOutcomes_DeletesOnlyHandled(t *testing.T) {
 func TestLoop_EventRequeueAfter_RequeuesWithClampedDelay(t *testing.T) {
 	f := newFixture(t, eventBody(t, "item.changed", "a"), eventBody(t, "item.changed", "b"))
 	delays := map[string]time.Duration{"a": 30 * time.Second, "b": time.Hour}
-	_ = f.reg.Subscribe("item.changed", func(_ context.Context, v any) (worker.Result, error) {
+	_ = f.reg.Subscribe("item.changed", func(_ context.Context, v any) (time.Duration, error) {
 		_, s, _ := itemName(v)
-		return worker.Result{RequeueAfter: delays[s]}, nil
+		return delays[s], nil
 	})
 
 	f.once(t.Context(), 2)
@@ -347,12 +347,12 @@ func TestLoop_StopSignal_ReleasesJob(t *testing.T) {
 func TestLoop_StopSignal_SubscriberFinishes(t *testing.T) {
 	f := newFixture(t, eventBody(t, "item.created", "ok"))
 	ctx, cancel := context.WithCancel(t.Context())
-	err := f.reg.Subscribe("item.created", func(sctx context.Context, _ any) (worker.Result, error) {
+	err := f.reg.Subscribe("item.created", func(sctx context.Context, _ any) (time.Duration, error) {
 		cancel()
 		if sctx.Err() != nil {
 			t.Error("the subscriber's context was canceled")
 		}
-		return worker.Result{}, nil
+		return 0, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -484,16 +484,16 @@ func TestLoop_PrefixEvent_RoutedByPrefix(t *testing.T) {
 		`{"id":"e-4","detailType":"d","source":"partner/shop/123/a"}`,
 	)
 	var got []string
-	err := f.reg.SubscribePrefix("partner/shop/", func(_ context.Context, v any) (worker.Result, error) {
+	err := f.reg.SubscribePrefix("partner/shop/", func(_ context.Context, v any) (time.Duration, error) {
 		e, _ := v.(event)
 		got = append(got, e.ID)
 		if e.Body["payload"] != "1" {
 			t.Errorf("detail = %v", e.Body)
 		}
 		if e.ID == "e-2" {
-			return worker.Result{}, errBoom
+			return 0, errBoom
 		}
-		return worker.Result{}, nil
+		return 0, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -514,7 +514,7 @@ func TestLoop_PrefixEvent_RoutedByPrefix(t *testing.T) {
 }
 
 // Limits come from the queue: a lease longer than its visibility or a backoff longer than its delay is rejected.
-func TestNew_SpecBeyondQueueLimits_Rejected(t *testing.T) {
+func TestRun_SpecBeyondQueueLimits_Rejected(t *testing.T) {
 	for name, spec := range map[string]worker.Spec[msg]{
 		"lease":   {Lease: 13 * time.Hour, Timeout: 24 * time.Hour},
 		"backoff": {Backoff: []time.Duration{16 * time.Minute}},
@@ -525,23 +525,23 @@ func TestNew_SpecBeyondQueueLimits_Rejected(t *testing.T) {
 			if err := f.reg.AddJob("import", spec); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := worker.New(t.Context(), f.deps); err == nil {
-				t.Error("New() error = nil, want a limit error")
+			if _, err := build(t.Context(), f.deps); err == nil {
+				t.Error("Run() error = nil, want a limit error")
 			}
 		})
 	}
 }
 
 // A limit error names the queue whose limit the job kind passes.
-func TestNew_LeaseBeyondQueueVisibility_ErrorNamesQueue(t *testing.T) {
+func TestRun_LeaseBeyondQueueVisibility_ErrorNamesQueue(t *testing.T) {
 	f := newFixture(t)
 	if err := f.reg.AddJob("import", worker.Spec[msg]{Handler: complete, Lease: 13 * time.Hour, Timeout: 24 * time.Hour}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := worker.New(t.Context(), f.deps)
+	_, err := build(t.Context(), f.deps)
 	want := "gobworker: queue jobs: job kind import: lease 13h0m0s is longer than the queue's maximum visibility 12h0m0s"
 	if err == nil || err.Error() != want {
-		t.Errorf("New() error = %v, want %s", err, want)
+		t.Errorf("Run() error = %v, want %s", err, want)
 	}
 }
 
@@ -552,37 +552,37 @@ func TestNew_NoPeriodsNoRunCodec_Builds(t *testing.T) {
 	if err := f.reg.AddJob("import", worker.Spec[msg]{Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := worker.New(t.Context(), f.deps); err != nil {
+	if _, err := build(t.Context(), f.deps); err != nil {
 		t.Errorf("New() error = %v, want nil", err)
 	}
 }
 
 // A listed period needs a RunCodec to read the scheduled time back from its trigger job.
-func TestNew_PeriodWithoutRunCodec_Rejected(t *testing.T) {
+func TestRun_PeriodWithoutRunCodec_Rejected(t *testing.T) {
 	f := newFixtureWith(t, worker.Options{}, []worker.Period{{Name: "hourly", Every: time.Hour}})
 	f.deps.RunCodec = nil
-	if err := f.reg.AddScheduledFunc("hourly", worker.ScheduledFunc{Handler: func(context.Context, time.Time) error { return nil }}); err != nil {
+	if err := f.reg.AddScheduledFunc("hourly", 0, func(context.Context, time.Time) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	_, err := worker.New(t.Context(), f.deps)
+	_, err := build(t.Context(), f.deps)
 	if err == nil || err.Error() != "gobworker: scheduled tasks need a RunCodec" {
-		t.Errorf("New() error = %v, want gobworker: scheduled tasks need a RunCodec", err)
+		t.Errorf("Run() error = %v, want gobworker: scheduled tasks need a RunCodec", err)
 	}
 }
 
 // A long scheduled task needs a RunCodec too: its trigger job carries the scheduled time.
-func TestNew_ScheduledJobsWithoutRunCodec_Rejected(t *testing.T) {
+func TestRun_ScheduledJobsWithoutRunCodec_Rejected(t *testing.T) {
 	f := newFixtureWith(t, worker.Options{}, []worker.Period{{Name: "hourly", Every: time.Hour}})
 	f.deps.RunCodec = nil
-	if err := f.reg.AddScheduledJobs("hourly", worker.ScheduledJobs[msg]{Kind: "import", Units: func(context.Context, time.Time) ([]worker.Unit[msg], error) { return nil, nil }}); err != nil {
+	if err := f.reg.AddScheduledJobs("hourly", "import", func(context.Context, time.Time) ([]worker.Unit[msg], error) { return nil, nil }); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.reg.AddJob("import", worker.Spec[msg]{Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := worker.New(t.Context(), f.deps)
+	_, err := build(t.Context(), f.deps)
 	if err == nil || err.Error() != "gobworker: scheduled tasks need a RunCodec" {
-		t.Errorf("New() error = %v, want gobworker: scheduled tasks need a RunCodec", err)
+		t.Errorf("Run() error = %v, want gobworker: scheduled tasks need a RunCodec", err)
 	}
 }
 
@@ -591,13 +591,13 @@ func TestLoop_Run_HandlesUntilCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	f := newFixture(t, eventBody(t, "item.created", "a"), eventBody(t, "item.created", "b"))
 	var seen []string
-	_ = f.reg.Subscribe("item.created", func(_ context.Context, v any) (worker.Result, error) {
+	_ = f.reg.Subscribe("item.created", func(_ context.Context, v any) (time.Duration, error) {
 		_, s, _ := itemName(v)
 		seen = append(seen, s)
 		if len(seen) == 2 {
 			cancel()
 		}
-		return worker.Result{}, nil
+		return 0, nil
 	})
 
 	if err := f.loop().Run(ctx); err != nil {
@@ -620,8 +620,8 @@ func TestLoop_EventFails_ExtendsVisibilityByReceiveCount(t *testing.T) {
 	)
 	f.queue.counts["m-1"] = 3
 	f.queue.counts["m-2"] = 10
-	_ = f.reg.Subscribe("item.created", func(context.Context, any) (worker.Result, error) {
-		return worker.Result{}, errBoom
+	_ = f.reg.Subscribe("item.created", func(context.Context, any) (time.Duration, error) {
+		return 0, errBoom
 	})
 
 	f.once(t.Context(), 5)
@@ -643,7 +643,7 @@ func TestLoop_StoreFails_ExtendsVisibility(t *testing.T) {
 	for name, tc := range map[string]struct {
 		item    *worker.Item[msg]
 		fail    string
-		handler worker.Handler[msg]
+		handler func(ctx context.Context, t *worker.Task[msg]) error
 	}{
 		"can't take":                     {fail: "take"},
 		"can't read the item":            {item: &worker.Item[msg]{Status: worker.StatusRunning, LeaseUntil: t0.Add(time.Minute), Attempt: 1}, fail: "get"},

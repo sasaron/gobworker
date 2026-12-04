@@ -33,11 +33,11 @@ func newLanes(t *testing.T, concurrency int) *lanes {
 		ls.queues[name] = memqueue.New(memqueue.Options{})
 	}
 	events := worker.NewRegistry[msg]()
-	ls.f.deps.Config = worker.Config[msg]{Queues: []worker.QueueConfig[msg]{
+	ls.f.deps.Queues = []worker.QueueConfig[msg]{
 		{Name: "imports", Concurrency: concurrency, Registries: []*worker.Registry[msg]{ls.f.reg}},
 		{Name: "reports", Registries: []*worker.Registry[msg]{events}},
 		{Name: "events", Registries: []*worker.Registry[msg]{events}},
-	}}
+	}
 	ls.f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) { return ls.queues[name], nil }
 	// A job holds its slot until release, then steps once, so it sees the stop signal there.
 	if err := ls.f.reg.AddJob("import", worker.Spec[msg]{Handler: func(ctx context.Context, task *worker.Task[msg]) error {
@@ -55,12 +55,12 @@ func newLanes(t *testing.T, concurrency int) *lanes {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := events.Subscribe("item.created", func(_ context.Context, v any) (worker.Result, error) {
+	if err := events.Subscribe("item.created", func(_ context.Context, v any) (time.Duration, error) {
 		_, name, err := itemName(v)
 		ls.mu.Lock()
 		ls.events = append(ls.events, name)
 		ls.mu.Unlock()
-		return worker.Result{}, err
+		return 0, err
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -192,17 +192,17 @@ func TestRun_OwnRegistries_HandleOnTheirQueue(t *testing.T) {
 			qs[n] = memqueue.New(memqueue.Options{})
 			regs[n] = worker.NewRegistry[msg]()
 		}
-		f.deps.Config = worker.Config[msg]{Queues: []worker.QueueConfig[msg]{
+		f.deps.Queues = []worker.QueueConfig[msg]{
 			{Name: "imports", Registries: []*worker.Registry[msg]{regs["imports"]}},
 			{Name: "reports", Registries: []*worker.Registry[msg]{regs["reports"]}},
 			{Name: "events", Registries: []*worker.Registry[msg]{regs["events"]}},
-		}}
+		}
 		f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) { return qs[name], nil }
 		if err := regs["reports"].AddJob("report", worker.Spec[msg]{Handler: complete}); err != nil {
 			t.Fatal(err)
 		}
-		if err := regs["events"].Subscribe("item.created", func(context.Context, any) (worker.Result, error) {
-			return worker.Result{RequeueAfter: time.Minute}, nil
+		if err := regs["events"].Subscribe("item.created", func(context.Context, any) (time.Duration, error) {
+			return time.Minute, nil
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -247,10 +247,10 @@ func TestRun_CodecPanics_WorkerGoesOn(t *testing.T) {
 		f := newFixture(t, "panic", eventBody(t, "item.created", "a"))
 		f.deps.Codec = panicky{f.deps.Codec}
 		var got []string
-		if err := f.reg.Subscribe("item.created", func(_ context.Context, v any) (worker.Result, error) {
+		if err := f.reg.Subscribe("item.created", func(_ context.Context, v any) (time.Duration, error) {
 			_, name, err := itemName(v)
 			got = append(got, name)
-			return worker.Result{}, err
+			return 0, err
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -287,7 +287,7 @@ func TestRun_ReceiveFails_EachWorkerWaitsOthersGoOn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t, eventBody(t, "item.created", "a"))
 		bad := &failing{Queue: memqueue.New(memqueue.Options{})}
-		f.deps.Config.Queues = append(f.deps.Config.Queues, worker.QueueConfig[msg]{Name: "bad", Concurrency: 2, Registries: []*worker.Registry[msg]{f.reg}})
+		f.deps.Queues = append(f.deps.Queues, worker.QueueConfig[msg]{Name: "bad", Concurrency: 2, Registries: []*worker.Registry[msg]{f.reg}})
 		f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) {
 			if name == "bad" {
 				return bad, nil
@@ -295,9 +295,9 @@ func TestRun_ReceiveFails_EachWorkerWaitsOthersGoOn(t *testing.T) {
 			return f.queue, nil
 		}
 		var handled int
-		if err := f.reg.Subscribe("item.created", func(context.Context, any) (worker.Result, error) {
+		if err := f.reg.Subscribe("item.created", func(context.Context, any) (time.Duration, error) {
 			handled++
-			return worker.Result{}, nil
+			return 0, nil
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -320,7 +320,7 @@ func TestRun_ReceiveFails_EachWorkerWaitsOthersGoOn(t *testing.T) {
 func TestRun_OverlappingJobs_ProtectedUntilLastEnds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t)
-		f.deps.Config.Queues[0].Concurrency = 2
+		f.deps.Queues[0].Concurrency = 2
 		p := &protector{}
 		f.deps.Protector = p
 		ends := map[string]chan struct{}{"job-1": make(chan struct{}), "job-2": make(chan struct{})}
@@ -373,7 +373,7 @@ func TestRun_OverlappingJobs_ProtectedUntilLastEnds(t *testing.T) {
 func TestRun_JobWithinProtection_NoSecondProtect(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t)
-		f.deps.Config.Queues[0].Concurrency = 2
+		f.deps.Queues[0].Concurrency = 2
 		p := &protector{}
 		f.deps.Protector = p
 		end := make(chan struct{})

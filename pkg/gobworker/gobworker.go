@@ -6,7 +6,6 @@
 package gobworker
 
 import (
-	"context"
 	"time"
 
 	"github.com/sasaron/gobworker/internal/worker"
@@ -55,6 +54,10 @@ var (
 	ErrUnreadable = worker.ErrUnreadable
 	// ErrReleased is returned by a handler that stopped on the stop signal. It is not counted as a failure.
 	ErrReleased = worker.ErrReleased
+	// ErrExists is returned by Store.Take for an item that already exists.
+	ErrExists = worker.ErrExists
+	// ErrConflict is returned by a Store write whose condition on the item does not hold.
+	ErrConflict = worker.ErrConflict
 )
 
 // Codec translates between queue bodies and the user's messages.
@@ -63,14 +66,8 @@ type Codec[M Message] = worker.Codec[M]
 // RunCodec builds the jobs the library starts itself: scheduled runs and reruns.
 type RunCodec[M Message] = worker.RunCodec[M]
 
-// Fields are what a store keeps of a message besides its Ref.
-type Fields = worker.Fields
-
 // ItemCodec turns messages into stored fields and back.
 type ItemCodec[M Message] = worker.ItemCodec[M]
-
-// IDs derives job IDs.
-type IDs = worker.IDs
 
 // EnvelopeKind tells what a decoded body carries.
 type EnvelopeKind = worker.EnvelopeKind
@@ -91,38 +88,20 @@ type Received = worker.Received
 // QueueLimits are a queue driver's bounds.
 type QueueLimits = worker.QueueLimits
 
-// Sender puts a body on a queue after delay.
-type Sender = worker.Sender
-
 // Queue is a queue the loop reads.
 type Queue = worker.Queue
-
-// Getter reads one item.
-type Getter[M Message] = worker.Getter[M]
 
 // Store keeps job items.
 type Store[M Message] = worker.Store[M]
 
-// Recorder is what a handler writes to its item.
-type Recorder = worker.Recorder
-
-// ProtectLimits are a protector driver's bounds on one protection.
-type ProtectLimits = worker.ProtectLimits
-
 // Protector keeps the process from being stopped by scale-in while a job runs.
 type Protector = worker.Protector
 
-// Clock returns the current time.
-type Clock = worker.Clock
-
-// Options are the library settings shared by Deps, TriggerEnv and dynamostore.New.
+// Options are the library settings shared by Deps and dynamostore.New.
 type Options = worker.Options
 
 // Period names a scheduled task and says how often it runs.
 type Period = worker.Period
-
-// Handler runs a job.
-type Handler[M Message] = worker.Handler[M]
 
 // Spec describes a job kind.
 type Spec[M Message] = worker.Spec[M]
@@ -131,21 +110,9 @@ type Spec[M Message] = worker.Spec[M]
 type Task[M Message] = worker.Task[M]
 
 // NewTask builds the task of one take; the loop does this, and tests of handlers do too.
-func NewTask[M Message](it Item[M], lease time.Duration, r Recorder, stop <-chan struct{}, c Clock) *Task[M] {
-	return worker.NewTask(it, lease, r, stop, c)
+func NewTask[M Message](it Item[M], s Store[M], stop <-chan struct{}, lease time.Duration, now func() time.Time) *Task[M] {
+	return worker.NewTask(it, s, stop, lease, now)
 }
-
-// Parallel runs fn for i from 0 to n-1, at most limit at a time, and stops starting new ones after an
-// error or the stop signal.
-func Parallel[M Message](ctx context.Context, t *Task[M], limit, n int, fn func(ctx context.Context, i int) error, done func(ctx context.Context, finished int) error) error {
-	return worker.Parallel(ctx, t, limit, n, fn, done)
-}
-
-// Subscriber handles one event.
-type Subscriber = worker.Subscriber
-
-// Result is what a subscriber asks of the message it handled.
-type Result = worker.Result
 
 // Registry holds the job kinds, subscriptions and scheduled tasks of one service.
 type Registry[M Message] = worker.Registry[M]
@@ -153,46 +120,18 @@ type Registry[M Message] = worker.Registry[M]
 // NewRegistry takes the periods of the service's scheduled tasks.
 func NewRegistry[M Message](periods ...Period) *Registry[M] { return worker.NewRegistry[M](periods...) }
 
-// ScheduledFunc is a short scheduled task.
-type ScheduledFunc = worker.ScheduledFunc
-
 // Unit is one job a long scheduled task sends per run.
 type Unit[M Message] = worker.Unit[M]
-
-// ScheduledJobs is a long scheduled task: per run, it sends one job per unit.
-type ScheduledJobs[M Message] = worker.ScheduledJobs[M]
-
-// Config says which queues a loop reads and which registries handle them.
-type Config[M Message] = worker.Config[M]
 
 // QueueConfig is one queue a loop reads.
 type QueueConfig[M Message] = worker.QueueConfig[M]
 
-// Dispatcher starts jobs.
-type Dispatcher[M Message] = worker.Dispatcher[M]
-
 // Deps are what a Loop runs on.
 type Deps[M Message] = worker.Deps[M]
 
-// Loop receives messages from the queues its Config names and handles them.
+// Loop receives messages from the queues Deps.Queues names and handles them. Its Trigger and Rerun
+// methods send the jobs that run a scheduled task once and rerun a failed job.
 type Loop[M Message] = worker.Loop[M]
 
-// New opens every configured queue and checks the job kinds of each against its limits.
-func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) { return worker.New(ctx, d) }
-
-// TriggerEnv is what Trigger needs.
-type TriggerEnv[M Message] = worker.TriggerEnv[M]
-
-// Trigger reads "schedule <name> [<scheduled time> [--attempt <n>]]" and sends the job that runs the
-// scheduled task once.
-func Trigger[M Message](ctx context.Context, args []string, e TriggerEnv[M]) error {
-	return worker.Trigger(ctx, args, e)
-}
-
-// RerunEnv is what Rerun needs.
-type RerunEnv[M Message] = worker.RerunEnv[M]
-
-// Rerun sends a failed job again as a new job whose ID derives from the failed one.
-func Rerun[M Message](ctx context.Context, e RerunEnv[M], partition, jobID string) error {
-	return worker.Rerun(ctx, e, partition, jobID)
-}
+// New checks d without I/O. Run and Once open the queues and check the job kinds against their limits.
+func New[M Message](d Deps[M]) (*Loop[M], error) { return worker.New(d) }

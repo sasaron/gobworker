@@ -13,27 +13,27 @@ import (
 )
 
 // threeQueues has the fixture's registry read from three queues, each with its own concurrency.
-func threeQueues(f *fixture) worker.Config[msg] {
+func threeQueues(f *fixture) []worker.QueueConfig[msg] {
 	regs := []*worker.Registry[msg]{f.reg}
-	return worker.Config[msg]{Queues: []worker.QueueConfig[msg]{
+	return []worker.QueueConfig[msg]{
 		{Name: "imports", Concurrency: 1, Registries: regs},
 		{Name: "reports", Concurrency: 2, Registries: regs},
 		{Name: "events", Concurrency: 3, Registries: regs},
-	}}
+	}
 }
 
-// New opens every queue the configuration names, in order, and keeps each queue's concurrency.
-func TestNew_ThreeQueues_OpensEachWithItsConcurrency(t *testing.T) {
+// Run opens every queue the configuration names, in order, and keeps each queue's concurrency.
+func TestRun_ThreeQueues_OpensEachWithItsConcurrency(t *testing.T) {
 	f := newFixture(t)
-	f.deps.Config = threeQueues(f)
+	f.deps.Queues = threeQueues(f)
 	var opened []string
 	f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) {
 		opened = append(opened, name)
 		return f.queue, nil
 	}
-	l, err := worker.New(t.Context(), f.deps)
+	l, err := build(t.Context(), f.deps)
 	if err != nil {
-		t.Fatalf("New() error = %v", err)
+		t.Fatalf("Run() error = %v", err)
 	}
 	if want := []string{"imports", "reports", "events"}; !slices.Equal(opened, want) {
 		t.Errorf("opened = %v, want %v", opened, want)
@@ -44,9 +44,12 @@ func TestNew_ThreeQueues_OpensEachWithItsConcurrency(t *testing.T) {
 }
 
 // Zero concurrency means one message at a time.
-func TestNew_ZeroConcurrency_IsOne(t *testing.T) {
+func TestRun_ZeroConcurrency_IsOne(t *testing.T) {
 	f := newFixture(t)
-	l := f.loop()
+	l, err := build(t.Context(), f.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got, want := worker.Concurrency(l), []string{"jobs=1"}; !slices.Equal(got, want) {
 		t.Errorf("concurrency = %v, want %v", got, want)
 	}
@@ -55,7 +58,7 @@ func TestNew_ZeroConcurrency_IsOne(t *testing.T) {
 // Once handles one message, so it refuses a loop of several queues rather than pick one.
 func TestOnce_SeveralQueues_Refused(t *testing.T) {
 	f := newFixture(t)
-	f.deps.Config = threeQueues(f)
+	f.deps.Queues = threeQueues(f)
 	err := f.loop().Once(t.Context())
 	if err == nil || err.Error() != "gobworker: Once reads one queue, and the loop has several" {
 		t.Errorf("Once() error = %v, want gobworker: Once reads one queue, and the loop has several", err)
@@ -67,14 +70,14 @@ func TestLoop_EventOfSecondRegistry_Handled(t *testing.T) {
 	f := newFixture(t, eventBody(t, "item.created", "a"))
 	second := worker.NewRegistry[msg]()
 	var got []string
-	if err := second.Subscribe("item.created", func(_ context.Context, v any) (worker.Result, error) {
+	if err := second.Subscribe("item.created", func(_ context.Context, v any) (time.Duration, error) {
 		_, s, err := itemName(v)
 		got = append(got, s)
-		return worker.Result{}, err
+		return 0, err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	f.deps.Config.Queues[0].Registries = append(f.deps.Config.Queues[0].Registries, second)
+	f.deps.Queues[0].Registries = append(f.deps.Queues[0].Registries, second)
 	f.once(t.Context(), 1)
 	if !slices.Equal(got, []string{"a"}) {
 		t.Errorf("subscriber got %v, want [a]", got)
@@ -84,7 +87,7 @@ func TestLoop_EventOfSecondRegistry_Handled(t *testing.T) {
 	}
 }
 
-func handled(context.Context, any) (worker.Result, error) { return worker.Result{}, nil }
+func handled(context.Context, any) (time.Duration, error) { return 0, nil }
 
 // clashing returns two registries given the same registration.
 func clashing(t *testing.T, register func(*worker.Registry[msg]) error, periods ...worker.Period) []*worker.Registry[msg] {
@@ -180,7 +183,7 @@ func TestConfig_Validate_Rejects(t *testing.T) {
 		}, "gobworker: schedule hourly is on queues a and b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := worker.ValidateConfig(worker.Config[msg]{Queues: tc.queues(t)})
+			err := worker.ValidateQueues(tc.queues(t))
 			if err == nil || err.Error() != tc.want {
 				t.Errorf("Validate() error = %v, want %s", err, tc.want)
 			}
@@ -191,8 +194,8 @@ func TestConfig_Validate_Rejects(t *testing.T) {
 // A registry with only event subscriptions may serve several queues.
 func TestConfig_EventRegistryOnSeveralQueues_Accepted(t *testing.T) {
 	one := []*worker.Registry[msg]{worker.NewRegistry[msg]()}
-	c := worker.Config[msg]{Queues: []worker.QueueConfig[msg]{{Name: "a", Registries: one}, {Name: "b", Registries: one}}}
-	if err := worker.ValidateConfig(c); err != nil {
+	queues := []worker.QueueConfig[msg]{{Name: "a", Registries: one}, {Name: "b", Registries: one}}
+	if err := worker.ValidateQueues(queues); err != nil {
 		t.Errorf("Validate() error = %v, want nil", err)
 	}
 }
@@ -200,8 +203,8 @@ func TestConfig_EventRegistryOnSeveralQueues_Accepted(t *testing.T) {
 // New checks the configuration before it opens any queue.
 func TestNew_InvalidConfig_Rejected(t *testing.T) {
 	f := newFixture(t)
-	f.deps.Config = worker.Config[msg]{}
-	_, err := worker.New(t.Context(), f.deps)
+	f.deps.Queues = nil
+	_, err := build(t.Context(), f.deps)
 	if err == nil || err.Error() != "gobworker: no queues configured" {
 		t.Errorf("New() error = %v, want gobworker: no queues configured", err)
 	}
@@ -211,66 +214,66 @@ func TestNew_InvalidConfig_Rejected(t *testing.T) {
 func TestNew_NoOpenQueue_Rejected(t *testing.T) {
 	f := newFixture(t)
 	f.deps.OpenQueue = nil
-	_, err := worker.New(t.Context(), f.deps)
+	_, err := build(t.Context(), f.deps)
 	if err == nil || err.Error() != "gobworker: missing dependencies" {
 		t.Errorf("New() error = %v, want gobworker: missing dependencies", err)
 	}
 }
 
 // An opener's error is returned with the queue's name.
-func TestNew_OpenQueueFails_Rejected(t *testing.T) {
+func TestRun_OpenQueueFails_Rejected(t *testing.T) {
 	f := newFixture(t)
 	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) { return nil, errBoom }
-	_, err := worker.New(t.Context(), f.deps)
+	_, err := build(t.Context(), f.deps)
 	want := "gobworker: can't open queue jobs: boom"
 	if err == nil || err.Error() != want || !errors.Is(err, errBoom) {
-		t.Errorf("New() error = %q, want %q wrapping errBoom", err, want)
+		t.Errorf("Run() error = %q, want %q wrapping errBoom", err, want)
 	}
 }
 
 // An opener that returns no queue and no error is refused rather than used.
-func TestNew_OpenQueueReturnsNil_Rejected(t *testing.T) {
+func TestRun_OpenQueueReturnsNil_Rejected(t *testing.T) {
 	f := newFixture(t)
 	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) { return nil, nil }
-	_, err := worker.New(t.Context(), f.deps)
+	_, err := build(t.Context(), f.deps)
 	want := "gobworker: can't open queue jobs: OpenQueue returned no queue"
 	if err == nil || err.Error() != want {
-		t.Errorf("New() error = %q, want %q", err, want)
+		t.Errorf("Run() error = %q, want %q", err, want)
 	}
 }
 
 // Each queue's kinds are checked against that queue's own limits.
-func TestNew_ReceiveWaitBeyondOneQueue_ErrorNamesThatQueue(t *testing.T) {
+func TestRun_ReceiveWaitBeyondOneQueue_ErrorNamesThatQueue(t *testing.T) {
 	f := newFixture(t)
-	f.deps.Config = threeQueues(f)
+	f.deps.Queues = threeQueues(f)
 	f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) {
 		if name == "reports" {
 			return memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxReceiveWait: time.Second}}), nil
 		}
 		return f.queue, nil
 	}
-	_, err := worker.New(t.Context(), f.deps)
+	_, err := build(t.Context(), f.deps)
 	want := "gobworker: queue reports: receive wait 20s is longer than the queue's maximum 1s"
 	if err == nil || err.Error() != want {
-		t.Errorf("New() error = %v, want %s", err, want)
+		t.Errorf("Run() error = %v, want %s", err, want)
 	}
 }
 
 // A trigger kind of one registry and the same job kind in another can't share a queue.
-func TestNew_TriggerKindInAnotherRegistry_Rejected(t *testing.T) {
+func TestRun_TriggerKindInAnotherRegistry_Rejected(t *testing.T) {
 	f := newFixtureWith(t, worker.Options{}, []worker.Period{{Name: "hourly", Every: time.Hour}})
-	if err := f.reg.AddScheduledFunc("hourly", worker.ScheduledFunc{Handler: func(context.Context, time.Time) error { return nil }}); err != nil {
+	if err := f.reg.AddScheduledFunc("hourly", 0, func(context.Context, time.Time) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	other := worker.NewRegistry[msg]()
 	if err := other.AddJob("schedule:hourly", worker.Spec[msg]{Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
-	f.deps.Config.Queues[0].Registries = append(f.deps.Config.Queues[0].Registries, other)
-	_, err := worker.New(t.Context(), f.deps)
+	f.deps.Queues[0].Registries = append(f.deps.Queues[0].Registries, other)
+	_, err := build(t.Context(), f.deps)
 	want := "gobworker: queue jobs: job kind schedule:hourly is in two registries, as a job kind or a trigger kind"
 	if err == nil || err.Error() != want {
-		t.Errorf("New() error = %v, want %s", err, want)
+		t.Errorf("Run() error = %v, want %s", err, want)
 	}
 }
 
@@ -281,7 +284,7 @@ func TestLoop_JobOfSecondRegistry_Handled(t *testing.T) {
 	if err := second.AddJob("import", worker.Spec[msg]{Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
-	f.deps.Config.Queues[0].Registries = append(f.deps.Config.Queues[0].Registries, second)
+	f.deps.Queues[0].Registries = append(f.deps.Queues[0].Registries, second)
 	f.once(t.Context(), 1)
 	if got := f.store.item(message()).Status; got != worker.StatusSucceeded {
 		t.Errorf("status = %s, want %s", got, worker.StatusSucceeded)
@@ -292,20 +295,20 @@ func TestLoop_JobOfSecondRegistry_Handled(t *testing.T) {
 func TestLoop_ExactKeyInLaterRegistry_BeatsPrefix(t *testing.T) {
 	f := newFixture(t, eventBody(t, "item.created", "a"))
 	var got []string
-	if err := f.reg.SubscribePrefix("item.", func(context.Context, any) (worker.Result, error) {
+	if err := f.reg.SubscribePrefix("item.", func(context.Context, any) (time.Duration, error) {
 		got = append(got, "prefix")
-		return worker.Result{}, nil
+		return 0, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	second := worker.NewRegistry[msg]()
-	if err := second.Subscribe("item.created", func(context.Context, any) (worker.Result, error) {
+	if err := second.Subscribe("item.created", func(context.Context, any) (time.Duration, error) {
 		got = append(got, "exact")
-		return worker.Result{}, nil
+		return 0, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	f.deps.Config.Queues[0].Registries = append(f.deps.Config.Queues[0].Registries, second)
+	f.deps.Queues[0].Registries = append(f.deps.Queues[0].Registries, second)
 	f.once(t.Context(), 1)
 	if !slices.Equal(got, []string{"exact"}) {
 		t.Errorf("handled by %v, want [exact]", got)
@@ -332,57 +335,57 @@ func missingImportsAndEvents(f *fixture, opened *[]string) func(context.Context,
 	}
 }
 
-// New refuses to start when configured queues are missing, and names every one with its cause.
-func TestNew_MissingQueues_RejectedWithEveryName(t *testing.T) {
+// Run refuses to start when configured queues are missing, and names every one with its cause.
+func TestRun_MissingQueues_RejectedWithEveryName(t *testing.T) {
 	f := newFixture(t)
-	f.deps.Config = threeQueues(f)
+	f.deps.Queues = threeQueues(f)
 	f.deps.OpenQueue = missingImportsAndEvents(f, new([]string))
-	l, err := worker.New(t.Context(), f.deps)
+	l, err := build(t.Context(), f.deps)
 	want := "gobworker: can't open queue imports: no queue imports; queue events: no queue events"
 	if l != nil || err == nil || err.Error() != want {
-		t.Errorf("New() = %v, %q, want no loop and %q", l, err, want)
+		t.Errorf("Run() = %v, %q, want no loop and %q", l, err, want)
 	}
 }
 
 // Every cause stays reachable through errors.Is.
-func TestNew_MissingQueues_WrapsEveryCause(t *testing.T) {
+func TestRun_MissingQueues_WrapsEveryCause(t *testing.T) {
 	f := newFixture(t)
-	f.deps.Config = threeQueues(f)
+	f.deps.Queues = threeQueues(f)
 	f.deps.OpenQueue = missingImportsAndEvents(f, new([]string))
-	_, err := worker.New(t.Context(), f.deps)
+	_, err := build(t.Context(), f.deps)
 	if !errors.Is(err, errNoImports) || !errors.Is(err, errNoEvents) {
-		t.Errorf("New() error = %v, want one wrapping errNoImports and errNoEvents", err)
+		t.Errorf("Run() error = %v, want one wrapping errNoImports and errNoEvents", err)
 	}
 }
 
-// A queue that can't be opened doesn't keep New from trying the rest.
-func TestNew_MissingQueue_RestStillOpened(t *testing.T) {
+// A queue that can't be opened doesn't keep Run from trying the rest.
+func TestRun_MissingQueue_RestStillOpened(t *testing.T) {
 	f := newFixture(t)
-	f.deps.Config = threeQueues(f)
+	f.deps.Queues = threeQueues(f)
 	var opened []string
 	f.deps.OpenQueue = missingImportsAndEvents(f, &opened)
-	_, _ = worker.New(t.Context(), f.deps)
+	_, _ = build(t.Context(), f.deps)
 	if want := []string{"imports", "reports", "events"}; !slices.Equal(opened, want) {
 		t.Errorf("opened = %v, want %v", opened, want)
 	}
 }
 
 // A queue name is printed as it is, even with a formatting verb in it.
-func TestNew_MissingQueueWithPercentName_NamedVerbatim(t *testing.T) {
+func TestRun_MissingQueueWithPercentName_NamedVerbatim(t *testing.T) {
 	f := newFixture(t)
-	f.deps.Config.Queues[0].Name = "jobs-%d"
+	f.deps.Queues[0].Name = "jobs-%d"
 	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) { return nil, errNoEvents }
-	_, err := worker.New(t.Context(), f.deps)
+	_, err := build(t.Context(), f.deps)
 	want := "gobworker: can't open queue jobs-%d: no queue events"
 	if err == nil || err.Error() != want {
-		t.Errorf("New() error = %v, want %s", err, want)
+		t.Errorf("Run() error = %v, want %s", err, want)
 	}
 }
 
 // A missing queue is reported ahead of another queue's limits, as every queue is opened first.
-func TestNew_MissingQueueAndQueueOverLimits_MissingReported(t *testing.T) {
+func TestRun_MissingQueueAndQueueOverLimits_MissingReported(t *testing.T) {
 	f := newFixture(t)
-	f.deps.Config = threeQueues(f)
+	f.deps.Queues = threeQueues(f)
 	f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) {
 		switch name {
 		case "imports":
@@ -392,32 +395,32 @@ func TestNew_MissingQueueAndQueueOverLimits_MissingReported(t *testing.T) {
 		}
 		return f.queue, nil
 	}
-	_, err := worker.New(t.Context(), f.deps)
+	_, err := build(t.Context(), f.deps)
 	want := "gobworker: can't open queue events: no queue events"
 	if err == nil || err.Error() != want {
-		t.Errorf("New() error = %v, want %s", err, want)
+		t.Errorf("Run() error = %v, want %s", err, want)
 	}
 }
 
 // A stop during startup is reported as a stop, not as missing queues.
-func TestNew_ContextCancelled_ReportedAsStop(t *testing.T) {
+func TestRun_ContextCancelled_ReportedAsStop(t *testing.T) {
 	f := newFixture(t)
-	f.deps.Config = threeQueues(f)
+	f.deps.Queues = threeQueues(f)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	f.deps.OpenQueue = func(ctx context.Context, _ string) (worker.Queue, error) { return nil, ctx.Err() }
-	_, err := worker.New(ctx, f.deps)
+	_, err := build(ctx, f.deps)
 	want := "gobworker: stopped while opening queues: context canceled"
 	if err == nil || err.Error() != want {
-		t.Errorf("New() error = %v, want %s", err, want)
+		t.Errorf("Run() error = %v, want %s", err, want)
 	}
 }
 
 // Each OpenQueue call gets its own CallTimeout.
-func TestNew_OpenQueue_EachBoundedByCallTimeout(t *testing.T) {
+func TestRun_OpenQueue_EachBoundedByCallTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t)
-		f.deps.Config = threeQueues(f)
+		f.deps.Queues = threeQueues(f)
 		f.deps.Options.CallTimeout = 3 * time.Second
 		var left []time.Duration
 		f.deps.OpenQueue = func(ctx context.Context, _ string) (worker.Queue, error) {
@@ -426,7 +429,7 @@ func TestNew_OpenQueue_EachBoundedByCallTimeout(t *testing.T) {
 			<-ctx.Done()
 			return f.queue, nil
 		}
-		if _, err := worker.New(t.Context(), f.deps); err != nil {
+		if _, err := build(t.Context(), f.deps); err != nil {
 			t.Fatal(err)
 		}
 		if want := []time.Duration{3 * time.Second, 3 * time.Second, 3 * time.Second}; !slices.Equal(left, want) {

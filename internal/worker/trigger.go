@@ -5,52 +5,42 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strconv"
 	"time"
 )
 
-// TriggerEnv is what Trigger needs. Trigger runs in the scheduler process, which opens only the
-// store and the queue.
-type TriggerEnv[M Message] struct {
-	// Service is passed to IDs. Dispatcher encodes the job under its own service.
-	Service string
-	// Periods is the same list the service's registry takes.
-	Periods []Period
-	// Options must be the value passed to the loop's Deps.Options.
-	Options Options
-	// RunCodec builds the trigger job.
+// triggerEnv is what Trigger takes from the loop.
+type triggerEnv[M Message] struct {
+	Service  string
+	Periods  []Period
+	Options  Options
 	RunCodec RunCodec[M]
-	// IDs derives the trigger job's ID.
-	IDs IDs
-	// Store is read to refuse finished runs, after the arguments are checked.
-	Store Getter[M]
-	// Dispatcher sends the trigger job, only after every check passes, so wrong arguments touch no
-	// queue. NewDispatcher on the loop's Config sends it to the queue of the schedule's registry.
-	Dispatcher Dispatcher[M]
-	// Clock is the system clock when nil.
-	Clock Clock
-	// Logger is slog.Default() when nil.
-	Logger *slog.Logger
-}
-
-// IsTrigger reports whether args start a scheduled run.
-func IsTrigger(args []string) bool {
-	return len(args) > 0 && args[0] == "schedule"
+	Store    Store[M]
+	Dispatch func(ctx context.Context, m M) error
+	Now      func() time.Time
+	Logger   *slog.Logger
 }
 
 // Trigger reads "schedule <name> [<scheduled time> [--attempt <n>]]" and sends the job that runs the
 // scheduled task once. Without a time it runs the period that contains now. A given time must have
 // come and must not be terminal (a failed run may be retried with --attempt); otherwise a manual run
 // would be silently dropped, or a future run would drop the regular one under the same job ID.
-func Trigger[M Message](ctx context.Context, args []string, e TriggerEnv[M]) error {
-	if e.Service == "" || e.RunCodec == nil || e.IDs == nil || e.Store == nil || e.Dispatcher == nil {
+// The scheduler process may build its registries with periods alone, without handlers, so that it
+// opens neither the store's other users nor the services the handlers call.
+func (l *Loop[M]) Trigger(ctx context.Context, args []string) error {
+	return trigger(ctx, args, triggerEnv[M]{
+		Service: l.service, Periods: l.periods(), Options: l.opts, RunCodec: l.deps.RunCodec,
+		Store: l.store, Dispatch: l.dispatch, Now: l.now, Logger: l.logger,
+	})
+}
+
+func trigger[M Message](ctx context.Context, args []string, e triggerEnv[M]) error {
+	if e.RunCodec == nil {
 		return errors.New("gobworker: missing trigger dependencies")
 	}
-	e.Clock, e.Logger = orClock(e.Clock), orLogger(e.Logger)
-	opts := e.Options.withDefaults()
-	if err := opts.validate(); err != nil {
-		return err
-	}
+	opts := e.Options
 	req, err := parseTrigger(args)
 	if err != nil {
 		return err
@@ -59,7 +49,7 @@ func Trigger[M Message](ctx context.Context, args []string, e TriggerEnv[M]) err
 	if err != nil {
 		return err
 	}
-	now := e.Clock.Now()
+	now := e.Now()
 	at := opts.floor(p, now)
 	if req.at != "" {
 		given, err := opts.parse(p, req.at)
@@ -88,7 +78,7 @@ func Trigger[M Message](ctx context.Context, args []string, e TriggerEnv[M]) err
 		return err
 	}
 	ref := m.JobRef()
-	if err := call(ctx, opts.CallTimeout, func(ctx context.Context) error { return e.Dispatcher.Dispatch(ctx, m) }); err != nil {
+	if err := call(ctx, opts.CallTimeout, func(ctx context.Context) error { return e.Dispatch(ctx, m) }); err != nil {
 		return fmt.Errorf("gobworker: can't send schedule %s: %w", p.Name, err)
 	}
 	e.Logger.InfoContext(ctx, "sent scheduled task", "schedule", p.Name, "scheduled_at", opts.format(at),
@@ -96,8 +86,8 @@ func Trigger[M Message](ctx context.Context, args []string, e TriggerEnv[M]) err
 	return nil
 }
 
-func triggerMessage[M Message](e TriggerEnv[M], opts Options, name string, at time.Time, attempt int) (M, error) {
-	return e.RunCodec.Trigger(e.IDs.Trigger(e.Service, name, at, attempt), opts.TriggerPrefix+name, name, opts.format(at))
+func triggerMessage[M Message](e triggerEnv[M], opts Options, name string, at time.Time, attempt int) (M, error) {
+	return e.RunCodec.Trigger(e.Service, opts.TriggerPrefix+name, name, at, attempt, opts.format(at))
 }
 
 type triggerRequest struct {
@@ -139,7 +129,7 @@ func lookupPeriod(periods []Period, name string) (Period, error) {
 // checkRetryable allows --attempt only for daily runs whose previous attempt failed, within the
 // retry window. Shorter periods leave the work to the next run. Past the window, writes the earlier
 // attempt finished would be repeated without the protection the window stands for.
-func checkRetryable[M Message](ctx context.Context, e TriggerEnv[M], opts Options, p Period, at time.Time, attempt int, now time.Time) error {
+func checkRetryable[M Message](ctx context.Context, e triggerEnv[M], opts Options, p Period, at time.Time, attempt int, now time.Time) error {
 	if p.Every < retryEvery {
 		return fmt.Errorf("gobworker: schedule %s runs every %v and is not retried by attempt", p.Name, p.Every)
 	}
@@ -160,7 +150,7 @@ func checkRetryable[M Message](ctx context.Context, e TriggerEnv[M], opts Option
 }
 
 // checkNotFinished rejects a terminal run; the loop would drop a request with the same job ID.
-func checkNotFinished[M Message](ctx context.Context, e TriggerEnv[M], opts Options, p Period, at time.Time, attempt int) error {
+func checkNotFinished[M Message](ctx context.Context, e triggerEnv[M], opts Options, p Period, at time.Time, attempt int) error {
 	it, err := runItem(ctx, e, opts, p, at, attempt)
 	if errors.Is(err, ErrNotFound) {
 		return nil
@@ -174,7 +164,7 @@ func checkNotFinished[M Message](ctx context.Context, e TriggerEnv[M], opts Opti
 	return nil
 }
 
-func runItem[M Message](ctx context.Context, e TriggerEnv[M], opts Options, p Period, at time.Time, attempt int) (Item[M], error) {
+func runItem[M Message](ctx context.Context, e triggerEnv[M], opts Options, p Period, at time.Time, attempt int) (Item[M], error) {
 	m, err := triggerMessage(e, opts, p.Name, at, attempt)
 	if err != nil {
 		return Item[M]{}, err
@@ -183,4 +173,17 @@ func runItem[M Message](ctx context.Context, e TriggerEnv[M], opts Options, p Pe
 	gctx, cancel := context.WithTimeout(ctx, opts.CallTimeout)
 	defer cancel()
 	return e.Store.Get(gctx, ref.Partition, ref.ID)
+}
+
+// periods are the periods of every registry the loop reads, in configuration order.
+func (l *Loop[M]) periods() []Period {
+	var ps []Period
+	for _, q := range l.deps.Queues {
+		for _, r := range q.Registries {
+			for _, name := range slices.Sorted(maps.Keys(r.periods)) {
+				ps = append(ps, r.periods[name])
+			}
+		}
+	}
+	return ps
 }

@@ -45,11 +45,11 @@ func (s *Store[M]) Take(_ context.Context, service string, m M, lease time.Durat
 	if err := worker.ValidateKey(ref.Partition, ref.ID); err != nil {
 		return worker.Item[M]{}, err
 	}
-	f, err := s.codec.Fields(m)
+	meta, payload, err := s.codec.Fields(m)
 	if err != nil {
 		return worker.Item[M]{}, fmt.Errorf("memstore: can't encode the message: %w", err)
 	}
-	if m, err = s.codec.Restore(ref, f); err != nil {
+	if m, err = s.codec.Restore(ref, meta, payload); err != nil {
 		return worker.Item[M]{}, fmt.Errorf("memstore: can't decode the message: %w", err)
 	}
 	s.mu.Lock()
@@ -216,7 +216,7 @@ func (s *Store[M]) Cancel(_ context.Context, partition, jobID string, now time.T
 	k := key{partition, jobID}
 	it, ok := s.rows[k]
 	if !ok {
-		m, err := s.codec.Restore(worker.Ref{Partition: partition, ID: jobID}, worker.Fields{})
+		m, err := s.codec.Restore(worker.Ref{Partition: partition, ID: jobID}, nil, nil)
 		if err != nil {
 			return "", fmt.Errorf("memstore: can't decode the message: %w", err)
 		}

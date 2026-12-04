@@ -98,13 +98,13 @@ func (t *Table[M]) Take(ctx context.Context, service string, m M, lease time.Dur
 	if err := worker.ValidateKey(ref.Partition, ref.ID); err != nil {
 		return worker.Item[M]{}, err
 	}
-	f, err := t.codec.Fields(m)
+	meta, payload, err := t.codec.Fields(m)
 	if err != nil {
 		return worker.Item[M]{}, fmt.Errorf("dynamostore: can't encode the message: %w", err)
 	}
 	it := worker.Item[M]{Message: m, Service: service, Status: worker.StatusRunning, CreatedAt: now, LeaseUntil: now.Add(lease), Attempt: 1}
 	av := key(ref.Partition, ref.ID)
-	for k, v := range f.Meta {
+	for k, v := range meta {
 		if reserved[k] {
 			return worker.Item[M]{}, fmt.Errorf("%w: dynamostore: meta key %q is an item attribute", worker.ErrInvalid, k)
 		}
@@ -117,8 +117,8 @@ func (t *Table[M]) Take(ctx context.Context, service string, m M, lease time.Dur
 	av[attrLeaseUntil] = str(t.formatTime(it.LeaseUntil))
 	av[attrAttempt] = num(1)
 	av[attrFailures] = num(0)
-	if f.Payload != nil {
-		av[attrPayload] = &types.AttributeValueMemberB{Value: f.Payload}
+	if payload != nil {
+		av[attrPayload] = &types.AttributeValueMemberB{Value: payload}
 	}
 	if err := t.create(ctx, av); err != nil {
 		return worker.Item[M]{}, err
@@ -509,19 +509,20 @@ func (t *Table[M]) update(ctx context.Context, partition, jobID string, in *dyna
 }
 
 func (t *Table[M]) decode(partition, jobID string, av map[string]types.AttributeValue) (worker.Item[M], error) {
-	var f worker.Fields
+	var meta map[string]string
+	var payload []byte
 	for k, v := range av {
 		if s, ok := v.(*types.AttributeValueMemberS); ok && !reserved[k] {
-			if f.Meta == nil {
-				f.Meta = map[string]string{}
+			if meta == nil {
+				meta = map[string]string{}
 			}
-			f.Meta[k] = s.Value
+			meta[k] = s.Value
 		}
 	}
 	if b, ok := av[attrPayload].(*types.AttributeValueMemberB); ok {
-		f.Payload = b.Value
+		payload = b.Value
 	}
-	m, err := t.codec.Restore(worker.Ref{Partition: partition, ID: jobID, Kind: stringOf(av[attrKind])}, f)
+	m, err := t.codec.Restore(worker.Ref{Partition: partition, ID: jobID, Kind: stringOf(av[attrKind])}, meta, payload)
 	if err != nil {
 		return worker.Item[M]{}, fmt.Errorf("dynamostore: can't restore the message: %w", err)
 	}

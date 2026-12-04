@@ -29,8 +29,9 @@ func New(agentURI string) *Protection {
 	return &Protection{client: &http.Client{Timeout: callTimeout}, url: agentURI + "/task-protection/v1/state"}
 }
 
-// FromEnv returns the protection of this task, or false outside ECS.
-func FromEnv() (*Protection, bool) {
+// FromEnv returns the protection of this task, or false outside ECS. It returns the interface, so
+// that outside ECS Deps.Protector is a nil interface and not a typed nil.
+func FromEnv() (worker.Protector, bool) {
 	uri := os.Getenv("ECS_AGENT_URI")
 	if uri == "" {
 		return nil, false
@@ -63,8 +64,8 @@ const (
 )
 
 // Limits are the ECS bounds on one protection.
-func (p *Protection) Limits() worker.ProtectLimits {
-	return worker.ProtectLimits{Min: MinProtect, Max: MaxProtect}
+func (p *Protection) Limits() (minimum, maximum time.Duration) {
+	return MinProtect, MaxProtect
 }
 
 // Protect rounds d up to minutes. Each call sets the expiry anew.

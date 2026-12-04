@@ -25,9 +25,11 @@ type Deps[M Message] struct {
 	Service string
 	// Options fill the zero fields of the registries' job kinds; zero fields take the library defaults.
 	Options Options
-	// Config names the queues and the registries that handle them.
-	Config Config[M]
-	// OpenQueue opens a queue Config names. New calls it once per queue; the context has a CallTimeout
+	// Queues name the queues the loop reads, how many messages it handles at once on each, and the
+	// registries that handle them. They are read independently: no limit is shared across them and
+	// none is read first.
+	Queues []QueueConfig[M]
+	// OpenQueue opens a queue Queues names. New calls it once per queue; the context has a CallTimeout
 	// deadline and ends when OpenQueue returns.
 	OpenQueue func(ctx context.Context, name string) (Queue, error)
 	// Store keeps the job items.
@@ -36,15 +38,15 @@ type Deps[M Message] struct {
 	Codec Codec[M]
 	// RunCodec is needed when a registry lists periods.
 	RunCodec RunCodec[M]
-	// IDs is needed when a registry has long scheduled tasks.
-	IDs IDs
-	// Dispatcher sends the units of long scheduled tasks. When nil, each unit goes to the queue Config
-	// names for its kind, and New rejects a unit kind that no queue handles.
-	Dispatcher Dispatcher[M]
+	// Dispatch starts the jobs the library sends itself: the units of long scheduled tasks, and the jobs
+	// of Trigger and Rerun. A caller may route a kind or write through its own outbox; workers call it
+	// concurrently. When nil, each job goes to the queue Queues names for its kind, opened on its first
+	// job, and New rejects a unit kind that no queue handles.
+	Dispatch func(ctx context.Context, m M) error
 	// Protector may be nil: then nothing is protected. It protects while any job runs.
 	Protector Protector
-	// Clock is the system clock when nil. Workers call it concurrently.
-	Clock Clock
+	// Now is time.Now when nil. Workers call it concurrently.
+	Now func() time.Time
 	// Logger is slog.Default() when nil.
 	Logger *slog.Logger
 	// Rand is math/rand/v2's Float64 when nil. Workers call it concurrently.
@@ -55,14 +57,21 @@ type Deps[M Message] struct {
 	MeterProvider metric.MeterProvider
 }
 
-// Loop receives messages from the queues its Config names and handles them.
+// Loop receives messages from the queues Deps.Queues names and handles them.
 type Loop[M Message] struct {
+	deps                   Deps[M]
+	minProtect, maxProtect time.Duration
+	dispatch               func(ctx context.Context, m M) error
+	// queues is the default dispatcher, nil when Deps.Dispatch is set.
+	queues  *QueueDispatcher[M]
+	startMu sync.Mutex
+	lanes   []*lane[M]
+
 	service     string
-	lanes       []*lane[M]
 	store       Store[M]
 	codec       Codec[M]
 	protector   Protector
-	clock       Clock
+	now         func() time.Time
 	logger      *slog.Logger
 	rand        func() float64
 	opts        Options
@@ -109,19 +118,20 @@ func newNames(prefix string) names {
 	}
 }
 
-// New opens every configured queue and checks the job kinds of each, including the trigger kinds
-// of scheduled tasks, against that queue's and the protector's limits. It refuses to start if any
-// queue can't be opened, and names every such queue in its error.
-func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
+// New checks the dependencies, the options and the shape of the configuration. It opens nothing, so
+// a process that only calls Trigger or Rerun opens no queue it does not send to. Run and Once open
+// the queues and check the job kinds against their limits.
+func New[M Message](d Deps[M]) (*Loop[M], error) {
 	if d.Service == "" || d.OpenQueue == nil || d.Store == nil || d.Codec == nil {
 		return nil, errors.New("gobworker: missing dependencies")
 	}
-	clock, logger := orClock(d.Clock), orLogger(d.Logger)
+	now, logger := orNow(d.Now), orLogger(d.Logger)
 	opts := d.Options.withDefaults()
 	if err := opts.validate(); err != nil {
 		return nil, err
 	}
-	if err := d.Config.validate(); err != nil {
+	cfg := config[M]{Queues: d.Queues}
+	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 	n := newNames(opts.Prefix)
@@ -150,40 +160,29 @@ func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
 	if r == nil {
 		r = rand.Float64
 	}
-	var protect ProtectLimits
+	var minProtect, maxProtect time.Duration
 	if d.Protector != nil {
-		protect = d.Protector.Limits()
+		minProtect, maxProtect = d.Protector.Limits()
 	}
-	routes, jobKinds, err := d.Config.routes(opts)
+	routes, jobKinds, err := cfg.routes(opts)
 	if err != nil {
 		return nil, err
 	}
-	if d.Dispatcher == nil {
-		if err := checkUnitKinds(d.Config, jobKinds); err != nil {
+	if d.Dispatch == nil {
+		if err := checkUnitKinds(d.Queues, jobKinds); err != nil {
 			return nil, err
 		}
 	}
-	queues, err := openQueues(ctx, d, opts.CallTimeout)
-	if err != nil {
-		return nil, err
-	}
-	dispatch := loopDispatcher(d, routes, queues)
-	lanes := make([]*lane[M], 0, len(d.Config.Queues))
-	for i, qc := range d.Config.Queues {
-		ln, err := newLane(d, qc, queues[i], dispatch, opts, protect, logger)
-		if err != nil {
-			return nil, err
-		}
-		lanes = append(lanes, ln)
-	}
-	return &Loop[M]{
+	l := &Loop[M]{
+		deps:        d,
+		minProtect:  minProtect,
+		maxProtect:  maxProtect,
 		service:     d.Service,
-		lanes:       lanes,
 		store:       d.Store,
 		codec:       d.Codec,
 		protector:   d.Protector,
 		protection:  protection[M]{holds: map[*jobRun[M]]time.Time{}},
-		clock:       clock,
+		now:         now,
 		logger:      logger,
 		rand:        r,
 		opts:        opts,
@@ -191,15 +190,53 @@ func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
 		tracer:      tp.Tracer(instrumentationName),
 		discarded:   discarded,
 		redelivered: redelivered,
-	}, nil
+	}
+	l.dispatch = d.Dispatch
+	if l.dispatch == nil {
+		l.queues = newQueueDispatcher(d.Service, d.Codec, func(ctx context.Context, name string) (Queue, error) {
+			return openQueue(ctx, d, name, opts.CallTimeout)
+		}, routes)
+		l.dispatch = l.queues.Dispatch
+	}
+	return l, nil
+}
+
+// start opens every configured queue and checks the job kinds of each, including the trigger kinds
+// of scheduled tasks, against that queue's and the protector's limits, once per loop.
+func (l *Loop[M]) start(ctx context.Context) error {
+	l.startMu.Lock()
+	defer l.startMu.Unlock()
+	if l.lanes != nil {
+		return nil
+	}
+	d := l.deps
+	queues, err := openQueues(ctx, d, l.opts.CallTimeout)
+	if err != nil {
+		return err
+	}
+	if l.queues != nil {
+		for i, qc := range d.Queues {
+			l.queues.seed(qc.Name, queues[i])
+		}
+	}
+	lanes := make([]*lane[M], 0, len(d.Queues))
+	for i, qc := range d.Queues {
+		ln, err := newLane(d, qc, queues[i], l.dispatch, l.opts, l.minProtect, l.maxProtect, l.logger)
+		if err != nil {
+			return err
+		}
+		lanes = append(lanes, ln)
+	}
+	l.lanes = lanes
+	return nil
 }
 
 // openQueues tries every queue so that one deploy reports all the missing ones, not just the first.
 func openQueues[M Message](ctx context.Context, d Deps[M], timeout time.Duration) ([]Queue, error) {
-	queues := make([]Queue, len(d.Config.Queues))
+	queues := make([]Queue, len(d.Queues))
 	var parts []string
 	var errs []any
-	for i, qc := range d.Config.Queues {
+	for i, qc := range d.Queues {
 		q, err := openQueue(ctx, d, qc.Name, timeout)
 		if err != nil {
 			parts = append(parts, "queue "+strings.ReplaceAll(qc.Name, "%", "%%")+": %w")
@@ -227,22 +264,9 @@ func openQueue[M Message](ctx context.Context, d Deps[M], name string, timeout t
 	return q, err
 }
 
-// loopDispatcher is Deps.Dispatcher, or one that sends to the queues New opened.
-func loopDispatcher[M Message](d Deps[M], routes map[string]string, queues []Queue) Dispatcher[M] {
-	if d.Dispatcher != nil {
-		return d.Dispatcher
-	}
-	byName := make(map[string]Sender, len(queues))
-	for i, qc := range d.Config.Queues {
-		byName[qc.Name] = queues[i]
-	}
-	open := func(_ context.Context, name string) (Sender, error) { return byName[name], nil }
-	return newQueueDispatcher(d.Service, d.Codec, open, routes)
-}
-
 // checkUnitKinds is for the default dispatcher only: a caller's dispatcher may route a kind elsewhere.
-func checkUnitKinds[M Message](c Config[M], jobKinds map[string]string) error {
-	for _, qc := range c.Queues {
+func checkUnitKinds[M Message](queues []QueueConfig[M], jobKinds map[string]string) error {
+	for _, qc := range queues {
 		for _, r := range qc.Registries {
 			for _, name := range slices.Sorted(maps.Keys(r.scheduledJobs)) {
 				if kind := r.scheduledJobs[name].Kind; jobKinds[kind] == "" {
@@ -254,8 +278,8 @@ func checkUnitKinds[M Message](c Config[M], jobKinds map[string]string) error {
 	return nil
 }
 
-func newLane[M Message](d Deps[M], qc QueueConfig[M], q Queue, dispatch Dispatcher[M], opts Options, protect ProtectLimits, logger *slog.Logger) (*lane[M], error) {
-	jobs, err := laneJobs(qc, dispatch, opts, d.Service, d.RunCodec, d.IDs, logger)
+func newLane[M Message](d Deps[M], qc QueueConfig[M], q Queue, dispatch func(ctx context.Context, m M) error, opts Options, minProtect, maxProtect time.Duration, logger *slog.Logger) (*lane[M], error) {
+	jobs, err := laneJobs(qc, dispatch, opts, d.Service, d.RunCodec, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +291,7 @@ func newLane[M Message](d Deps[M], qc QueueConfig[M], q Queue, dispatch Dispatch
 		if err := checkLimits(s, limits); err != nil {
 			return nil, fmt.Errorf("gobworker: queue %s: job kind %s: %w", qc.Name, kind, err)
 		}
-		if err := checkProtect(s, d.Protector != nil, protect); err != nil {
+		if err := checkProtect(s, d.Protector != nil, minProtect, maxProtect); err != nil {
 			return nil, fmt.Errorf("gobworker: queue %s: job kind %s: %w", qc.Name, kind, err)
 		}
 	}
@@ -298,25 +322,21 @@ func checkLoopLimits(o Options, l QueueLimits) error {
 	return nil
 }
 
-func checkProtect[M Message](s Spec[M], hasProtector bool, l ProtectLimits) error {
+func checkProtect[M Message](s Spec[M], hasProtector bool, minimum, maximum time.Duration) error {
 	if !hasProtector || s.Protect == 0 {
 		return nil
 	}
-	if (l.Min > 0 && s.Protect < l.Min) || (l.Max > 0 && s.Protect > l.Max) {
-		return fmt.Errorf("protection %v is outside the protector's %v to %v", s.Protect, l.Min, l.Max)
+	if (minimum > 0 && s.Protect < minimum) || (maximum > 0 && s.Protect > maximum) {
+		return fmt.Errorf("protection %v is outside the protector's %v to %v", s.Protect, minimum, maximum)
 	}
 	return nil
 }
 
-type systemClock struct{}
-
-func (systemClock) Now() time.Time { return time.Now() }
-
-func orClock(c Clock) Clock {
-	if c == nil {
-		return systemClock{}
+func orNow(now func() time.Time) func() time.Time {
+	if now == nil {
+		return time.Now
 	}
-	return c
+	return now
 }
 
 func orLogger(l *slog.Logger) *slog.Logger {
@@ -331,7 +351,12 @@ func orLogger(l *slog.Logger) *slog.Logger {
 // of long jobs does not hold up the others. A job running when ctx is canceled gets the stop signal,
 // and a subscriber keeps an uncanceled context; Run returns after every handler returns, with no
 // time limit.
+// Run first opens every configured queue, refuses to start if any can't be opened, and names every
+// such queue in its error.
 func (l *Loop[M]) Run(ctx context.Context) error {
+	if err := l.start(ctx); err != nil {
+		return err
+	}
 	var wg sync.WaitGroup
 	for _, ln := range l.lanes {
 		for range ln.concurrency {
@@ -381,6 +406,9 @@ func (l *Loop[M]) wait(ctx context.Context, d time.Duration) {
 // it to step a loop in tests, or to handle a fixed number of messages from a one-off task. Do not call
 // it concurrently with Run or with another Once on the same Loop.
 func (l *Loop[M]) Once(ctx context.Context) error {
+	if err := l.start(ctx); err != nil {
+		return err
+	}
 	if len(l.lanes) > 1 {
 		return errors.New("gobworker: Once reads one queue, and the loop has several")
 	}
@@ -467,7 +495,7 @@ func redeliveryVisibility(base, maxVisibility time.Duration, receiveCount int) t
 }
 
 func (d *delivery[M]) extend(ctx context.Context, leaseUntil time.Time) {
-	remaining := leaseUntil.Sub(d.l.clock.Now())
+	remaining := leaseUntil.Sub(d.l.now())
 	if remaining <= 0 {
 		return
 	}
@@ -552,22 +580,22 @@ func (l *Loop[M]) handleEvent(ctx context.Context, d *delivery[M], env Envelope[
 	}
 	// Like a job handler, a subscriber finishes the message it has on the stop signal.
 	sctx := context.WithoutCancel(ctx)
-	var res Result
+	var after time.Duration
 	err := l.invoke(sctx, d.logger, func() (err error) {
-		res, err = fn(sctx, env.Value)
+		after, err = fn(sctx, env.Value)
 		return err
 	})
-	d.settle(ctx, res, err)
+	d.settle(ctx, after, err)
 }
 
-func (d *delivery[M]) settle(ctx context.Context, res Result, err error) {
+func (d *delivery[M]) settle(ctx context.Context, after time.Duration, err error) {
 	switch {
 	case errors.Is(err, ErrUnreadable):
 		d.keep(ctx, "unreadable body")
 	case err != nil:
 		d.retry(ctx, "event handling failed", "error", err)
-	case res.RequeueAfter > 0:
-		d.requeue(ctx, res.RequeueAfter)
+	case after > 0:
+		d.requeue(ctx, after)
 	default:
 		d.ack(ctx)
 	}
@@ -592,7 +620,7 @@ func (l *Loop[M]) handleJob(ctx context.Context, d *delivery[M], m M) {
 // claim takes the item. When it can't, it settles the message and returns false.
 func (l *Loop[M]) claim(ctx context.Context, d *delivery[M], m M, spec Spec[M]) (Item[M], bool) {
 	lease := spec.Lease
-	now := l.clock.Now()
+	now := l.now()
 	tctx, cancel := context.WithTimeout(ctx, l.opts.CallTimeout)
 	it, err := l.store.Take(tctx, l.service, m, lease, now)
 	cancel()
@@ -680,7 +708,7 @@ func (l *Loop[M]) run(ctx context.Context, d *delivery[M], spec Spec[M], it Item
 	l.protect(hctx, jr)
 
 	stop := make(chan struct{})
-	task := NewTask(it, spec.Lease, l.store, stop, l.clock)
+	task := NewTask(it, l.store, stop, spec.Lease, l.now)
 	task.LastAttempt = it.Failures+1 >= spec.MaxErrors
 	done := make(chan error, 1)
 	go func() {
@@ -726,7 +754,7 @@ func (jr *jobRun[M]) tick(ctx context.Context) {
 	case cur.Attempt != jr.claim.Attempt:
 		jr.d.logger.WarnContext(ctx, "another worker took the job over", "current_attempt", cur.Attempt)
 		jr.extending = false
-	case cur.LeaseUntil.Before(jr.l.clock.Now()):
+	case cur.LeaseUntil.Before(jr.l.now()):
 		jr.d.logger.ErrorContext(ctx, "lease expired and is not extended; stopping visibility extension")
 		jr.extending = false
 		jr.l.release(ctx, jr)
@@ -743,7 +771,7 @@ func (jr *jobRun[M]) tick(ctx context.Context) {
 // overdue reports a job still running past its timeout with a short span; the job span is sent
 // only when the handler returns.
 func (jr *jobRun[M]) overdue(ctx context.Context, cur Item[M]) {
-	if cur.Status != StatusRunning || jr.l.clock.Now().Before(jr.overdueAt) {
+	if cur.Status != StatusRunning || jr.l.now().Before(jr.overdueAt) {
 		return
 	}
 	jr.l.markJob(ctx, "worker.job.overdue", jr.l.names.overdue, cur.Message)
@@ -783,7 +811,7 @@ func (jr *jobRun[M]) finished(ctx context.Context) {
 
 func (jr *jobRun[M]) released(ctx context.Context) {
 	rctx, cancel := context.WithTimeout(ctx, jr.l.opts.CallTimeout)
-	err := jr.l.store.Release(rctx, jr.claim, jr.l.clock.Now())
+	err := jr.l.store.Release(rctx, jr.claim, jr.l.now())
 	cancel()
 	if err != nil {
 		jr.d.retry(ctx, "can't write the release", "error", err)
@@ -795,7 +823,7 @@ func (jr *jobRun[M]) released(ctx context.Context) {
 
 func (jr *jobRun[M]) failed(ctx context.Context, cause error) {
 	fctx, cancel := context.WithTimeout(ctx, jr.l.opts.CallTimeout)
-	cur, err := jr.l.store.Fail(fctx, jr.claim, cause.Error(), IsPermanent(cause), jr.spec.MaxErrors, jr.l.clock.Now())
+	cur, err := jr.l.store.Fail(fctx, jr.claim, cause.Error(), IsPermanent(cause), jr.spec.MaxErrors, jr.l.now())
 	cancel()
 	if err != nil {
 		jr.d.retry(ctx, "can't write the failure", "error", err, "cause", cause)
@@ -857,7 +885,7 @@ func (l *Loop[M]) protect(ctx context.Context, jr *jobRun[M]) {
 	// The protector is called under the lock so that its state follows the order of the changes.
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now := l.clock.Now()
+	now := l.now()
 	if _, ok := p.holds[jr]; !ok {
 		p.holds[jr] = now.Add(jr.spec.Protect)
 	}

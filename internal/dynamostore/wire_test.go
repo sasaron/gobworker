@@ -27,12 +27,12 @@ func (m msg) JobRef() worker.Ref {
 
 type codec struct{}
 
-func (codec) Fields(m msg) (worker.Fields, error) {
-	return worker.Fields{Meta: map[string]string{"actor_kind": m.ActorKind, "actor_id": m.ActorID}, Payload: m.Payload}, nil
+func (codec) Fields(m msg) (map[string]string, []byte, error) {
+	return map[string]string{"actor_kind": m.ActorKind, "actor_id": m.ActorID}, m.Payload, nil
 }
 
-func (codec) Restore(ref worker.Ref, f worker.Fields) (msg, error) {
-	return msg{ID: ref.ID, Kind: ref.Kind, Tenant: ref.Partition, ActorKind: f.Meta["actor_kind"], ActorID: f.Meta["actor_id"], Payload: f.Payload}, nil
+func (codec) Restore(ref worker.Ref, meta map[string]string, payload []byte) (msg, error) {
+	return msg{ID: ref.ID, Kind: ref.Kind, Tenant: ref.Partition, ActorKind: meta["actor_kind"], ActorID: meta["actor_id"], Payload: payload}, nil
 }
 
 type recordingAPI struct {

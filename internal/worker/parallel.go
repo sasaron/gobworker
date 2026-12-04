@@ -8,7 +8,7 @@ import (
 // Parallel runs fn for i from 0 to n-1, at most limit at a time; limit is at least 1. After an error or
 // the stop signal it starts no new i, waits for the running ones and returns the first error.
 // done runs after each i with the number finished so far, one call at a time; its error counts as fn's.
-func Parallel[M Message](ctx context.Context, t *Task[M], limit, n int, fn func(ctx context.Context, i int) error, done func(ctx context.Context, finished int) error) error {
+func (t *Task[M]) Parallel(ctx context.Context, limit, n int, fn func(ctx context.Context, i int) error, done func(ctx context.Context, finished int) error) error {
 	var (
 		mu       sync.Mutex
 		first    error

@@ -14,9 +14,9 @@ func (msg) JobRef() gobworker.Ref { return gobworker.Ref{} }
 
 type itemCodec struct{}
 
-func (itemCodec) Fields(msg) (gobworker.Fields, error) { return gobworker.Fields{}, nil }
+func (itemCodec) Fields(msg) (map[string]string, []byte, error) { return nil, nil, nil }
 
-func (itemCodec) Restore(gobworker.Ref, gobworker.Fields) (msg, error) { return msg{}, nil }
+func (itemCodec) Restore(gobworker.Ref, map[string]string, []byte) (msg, error) { return msg{}, nil }
 
 // An empty store has no items.
 func TestStore_GetMissing_NotFound(t *testing.T) {

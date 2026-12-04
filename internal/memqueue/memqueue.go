@@ -26,8 +26,8 @@ type Options struct {
 	// Limits are returned by Queue.Limits. Zero is DefaultMaxDelay, DefaultMaxVisibility and
 	// DefaultMaxReceiveWait.
 	Limits worker.QueueLimits
-	// Clock decides when messages are visible. Waiting in Receive uses real timers.
-	Clock worker.Clock
+	// Now decides when messages are visible; nil is time.Now. Waiting in Receive uses real timers.
+	Now func() time.Time
 }
 
 // Message is a snapshot of one message. Deleted ones stay in the list.
@@ -54,10 +54,6 @@ type Queue struct {
 	notify   chan struct{}
 }
 
-type systemClock struct{}
-
-func (systemClock) Now() time.Time { return time.Now() }
-
 // New returns an empty queue.
 func New(o Options) *Queue {
 	if o.Visibility <= 0 {
@@ -66,8 +62,8 @@ func New(o Options) *Queue {
 	if o.Limits == (worker.QueueLimits{}) {
 		o.Limits = worker.QueueLimits{MaxDelay: DefaultMaxDelay, MaxVisibility: DefaultMaxVisibility, MaxReceiveWait: DefaultMaxReceiveWait}
 	}
-	if o.Clock == nil {
-		o.Clock = systemClock{}
+	if o.Now == nil {
+		o.Now = time.Now
 	}
 	return &Queue{opts: o, notify: make(chan struct{})}
 }
@@ -91,7 +87,7 @@ func (q *Queue) Messages() []Message {
 func (q *Queue) Send(_ context.Context, body []byte, delay time.Duration) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	now := q.opts.Clock.Now()
+	now := q.opts.Now()
 	q.messages = append(q.messages, &Message{
 		ID:        fmt.Sprintf("m-%d", len(q.messages)),
 		Body:      append([]byte(nil), body...),
@@ -125,7 +121,7 @@ func (q *Queue) Receive(ctx context.Context, wait time.Duration) (worker.Receive
 func (q *Queue) take() (worker.Received, bool, <-chan struct{}) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	now := q.opts.Clock.Now()
+	now := q.opts.Now()
 	for _, m := range q.messages {
 		if m.Deleted || m.VisibleAt.After(now) {
 			continue
@@ -166,7 +162,7 @@ func (q *Queue) ChangeVisibility(_ context.Context, r worker.Received, d time.Du
 	if err != nil {
 		return err
 	}
-	m.VisibleAt = q.opts.Clock.Now().Add(max(d, 0))
+	m.VisibleAt = q.opts.Now().Add(max(d, 0))
 	return nil
 }
 

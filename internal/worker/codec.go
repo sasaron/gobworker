@@ -28,45 +28,31 @@ type Codec[M Message] interface {
 
 // RunCodec builds the jobs the library starts itself: the trigger and the units of a scheduled task,
 // and a rerun. The loop needs it when a registry lists periods; Trigger and Rerun always need it.
+// The builders also derive the job IDs. An ID must be a pure function of the arguments, so that a
+// second request for the same run gets the same ID and the loop drops it on the terminal item. In
+// every method, at is the scheduled time in Options.Location.
 type RunCodec[M Message] interface {
-	// Scheduled returns the job of one unit of a long scheduled task, from the unit's message.
-	Scheduled(unit M, jobID, kind, schedule string) M
-	// Trigger returns the job that runs a scheduled task once, carrying the scheduled time as Trigger formats it with Options.
-	Trigger(jobID, kind, schedule, scheduledAt string) (M, error)
+	// Scheduled returns the job of one unit of a long scheduled task, from the unit's message. key
+	// tells units of one run apart and may be empty.
+	Scheduled(unit M, service, kind, schedule string, at time.Time, key string) M
+	// Trigger returns the job that runs a scheduled task at its scheduled time, carrying scheduledAt,
+	// the time as Trigger formats it with Options. Attempt 0 is the regular run.
+	Trigger(service, kind, schedule string, at time.Time, attempt int, scheduledAt string) (M, error)
 	// ScheduledAt reads back the scheduled time that Trigger put in the message.
 	ScheduledAt(m M) (string, error)
-	// Rerun returns m under a new job ID.
-	Rerun(m M, jobID string) M
+	// Rerun returns m under a new job ID derived from service and m's job ID.
+	Rerun(m M, service string) M
 }
 
-// Fields are what a store keeps of a message besides its Ref. Meta keys must not collide with the
-// store's own attribute names.
-type Fields struct {
-	// Meta are string attributes, such as who requested the job.
-	Meta map[string]string
-	// Payload is the rest of the message.
-	Payload []byte
-}
-
-// ItemCodec turns messages into stored fields and back. Restore must accept a Ref with an empty
-// Kind and empty Fields: that is an item canceled before it was taken.
+// ItemCodec turns messages into what a store keeps besides the Ref, and back. Meta are string
+// attributes, such as who requested the job; their keys must not collide with the store's own
+// attribute names. Payload is the rest of the message. Restore must accept a Ref with an empty
+// Kind, nil meta and a nil payload: that is an item canceled before it was taken.
 type ItemCodec[M Message] interface {
 	// Fields are what the store keeps of m besides its Ref.
-	Fields(m M) (Fields, error)
-	// Restore builds the message from a stored Ref and Fields.
-	Restore(ref Ref, f Fields) (M, error)
-}
-
-// IDs derives job IDs. Each must be a pure function of its arguments, so that a second request for
-// the same run gets the same ID and the loop drops it on the terminal item.
-type IDs interface {
-	// Scheduled is the job of one unit of a long scheduled task. key tells units of one run apart and may be empty.
-	// In every method, at is the scheduled time in Options.Location.
-	Scheduled(service, kind, schedule string, at time.Time, key string) string
-	// Trigger is the job that runs a scheduled task at its scheduled time. Attempt 0 is the regular run.
-	Trigger(service, schedule string, at time.Time, attempt int) string
-	// Rerun is the job that reruns a failed job.
-	Rerun(service, jobID string) string
+	Fields(m M) (meta map[string]string, payload []byte, err error)
+	// Restore builds the message from a stored Ref, meta and payload.
+	Restore(ref Ref, meta map[string]string, payload []byte) (M, error)
 }
 
 // EnvelopeKind tells what a decoded body carries.

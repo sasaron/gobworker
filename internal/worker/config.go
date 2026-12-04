@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,10 +10,8 @@ import (
 	"strings"
 )
 
-// Config says which queues a loop reads, how many messages it handles at once on each, and which
-// registries handle a queue's messages. Queues are named; Deps.OpenQueue opens them.
-type Config[M Message] struct {
-	// Queues are read independently: no limit is shared across them and none is read first.
+// config is Deps.Queues with its checks.
+type config[M Message] struct {
 	Queues []QueueConfig[M]
 }
 
@@ -28,11 +27,11 @@ type QueueConfig[M Message] struct {
 	Registries []*Registry[M]
 }
 
-// Validate requires at least one queue, each with a unique name, a concurrency that is not negative
+// validate requires at least one queue, each with a unique name, a concurrency that is not negative
 // and at least one registry. Registries of one queue must not share a job kind, a period name, an
 // event key or overlapping event key prefixes, since either could take the message. A job kind or a
 // schedule must not be on two queues, since the jobs the library sends would have two destinations.
-func (c Config[M]) validate() error {
+func (c config[M]) validate() error {
 	if len(c.Queues) == 0 {
 		return errors.New("gobworker: no queues configured")
 	}
@@ -54,7 +53,7 @@ func (c Config[M]) validate() error {
 
 // validateDestinations gives every job kind and schedule one queue, so that the jobs the library
 // sends itself have one destination.
-func (c Config[M]) validateDestinations() error {
+func (c config[M]) validateDestinations() error {
 	kinds, periods := map[string]string{}, map[string]string{}
 	for _, q := range c.Queues {
 		for _, r := range q.Registries {
@@ -123,7 +122,7 @@ func (q QueueConfig[M]) validate() error {
 }
 
 // spec finds the job kind in the registries of any queue.
-func (c Config[M]) spec(kind string) (Spec[M], bool) {
+func (c config[M]) spec(kind string) (Spec[M], bool) {
 	for _, q := range c.Queues {
 		for _, r := range q.Registries {
 			if s, ok := r.jobs[kind]; ok {
@@ -146,10 +145,10 @@ type lane[M Message] struct {
 
 // laneJobs merges the job kinds of the lane's registries. Units of long scheduled tasks go through
 // dispatch.
-func laneJobs[M Message](q QueueConfig[M], dispatch Dispatcher[M], opts Options, service string, rc RunCodec[M], ids IDs, logger *slog.Logger) (map[string]Spec[M], error) {
+func laneJobs[M Message](q QueueConfig[M], dispatch func(ctx context.Context, m M) error, opts Options, service string, rc RunCodec[M], logger *slog.Logger) (map[string]Spec[M], error) {
 	jobs := map[string]Spec[M]{}
 	for _, r := range q.Registries {
-		rj, err := r.loopJobs(opts, service, dispatch, rc, ids, logger)
+		rj, err := r.loopJobs(opts, service, dispatch, rc, logger)
 		if err != nil {
 			return nil, err
 		}
@@ -164,7 +163,7 @@ func laneJobs[M Message](q QueueConfig[M], dispatch Dispatcher[M], opts Options,
 }
 
 // subscriber looks for an exact subscription in every registry before any prefix, as one registry does.
-func (ln *lane[M]) subscriber(key string) (Subscriber, bool) {
+func (ln *lane[M]) subscriber(key string) (subscriber, bool) {
 	for _, r := range ln.registries {
 		if fn, ok := r.exact[key]; ok {
 			return fn, true

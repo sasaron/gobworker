@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"fmt"
 	"time"
 )
@@ -20,4 +21,9 @@ func Concurrency[M Message](l *Loop[M]) []string {
 	return s
 }
 
-func ValidateConfig[M Message](c Config[M]) error { return c.validate() }
+func ValidateQueues[M Message](queues []QueueConfig[M]) error {
+	return config[M]{Queues: queues}.validate()
+}
+
+// Start opens the queues of l and checks its job kinds, as Run and Once do first.
+func Start[M Message](ctx context.Context, l *Loop[M]) error { return l.start(ctx) }

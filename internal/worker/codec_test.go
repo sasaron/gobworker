@@ -132,17 +132,18 @@ func (codec) Attributes(m msg) []attribute.KeyValue {
 	return []attribute.KeyValue{attribute.String("tenant", m.Tenant)}
 }
 
-// runCodec builds trigger, unit and rerun jobs. It is apart from codec so that codec shows a Codec
-// needs none of these methods.
+// runCodec builds trigger, unit and rerun jobs, with IDs that join the arguments, which keeps them
+// pure and readable in tests. It is apart from codec so that codec shows a Codec needs none of these
+// methods.
 type runCodec struct{}
 
-func (runCodec) Scheduled(u msg, jobID, kind, schedule string) msg {
-	u.ID, u.Kind, u.Actor = jobID, kind, schedule
+func (runCodec) Scheduled(u msg, service, kind, schedule string, at time.Time, key string) msg {
+	u.ID, u.Kind, u.Actor = scheduledID(service, kind, schedule, at, key), kind, schedule
 	return u
 }
 
-func (runCodec) Trigger(jobID, kind, schedule, at string) (msg, error) {
-	return msg{ID: jobID, Kind: kind, Tenant: "GLOBAL", Actor: schedule, Payload: at}, nil
+func (runCodec) Trigger(service, kind, schedule string, at time.Time, attempt int, scheduledAt string) (msg, error) {
+	return msg{ID: triggerID(service, schedule, at, attempt), Kind: kind, Tenant: "GLOBAL", Actor: schedule, Payload: scheduledAt}, nil
 }
 
 func (runCodec) ScheduledAt(m msg) (string, error) {
@@ -152,35 +153,16 @@ func (runCodec) ScheduledAt(m msg) (string, error) {
 	return m.Payload, nil
 }
 
-func (runCodec) Rerun(m msg, jobID string) msg {
-	m.ID = jobID
+func (runCodec) Rerun(m msg, service string) msg {
+	m.ID = rerunID(service, m.ID)
 	return m
 }
 
-// itemCodec keeps the actor as meta and the payload as bytes.
-type itemCodec struct{}
-
-func (itemCodec) Fields(m msg) (worker.Fields, error) {
-	return worker.Fields{Meta: map[string]string{"actor": m.Actor}, Payload: []byte(m.Payload)}, nil
-}
-
-func (itemCodec) Restore(ref worker.Ref, f worker.Fields) (msg, error) {
-	return msg{ID: ref.ID, Kind: ref.Kind, Tenant: ref.Partition, Actor: f.Meta["actor"], Payload: string(f.Payload)}, nil
-}
-
-func fromContext(ctx context.Context, k string) string {
-	v, _ := ctx.Value(ctxKey(k)).(string)
-	return v
-}
-
-// ids joins its arguments, which keeps them pure and readable in tests.
-type ids struct{}
-
-func (ids) Scheduled(service, kind, schedule string, at time.Time, key string) string {
+func scheduledID(service, kind, schedule string, at time.Time, key string) string {
 	return strings.Join([]string{"scheduled", service, kind, schedule, at.UTC().Format(time.RFC3339), key}, "|")
 }
 
-func (ids) Trigger(service, schedule string, at time.Time, attempt int) string {
+func triggerID(service, schedule string, at time.Time, attempt int) string {
 	parts := []string{"trigger", service, schedule, at.UTC().Format(time.RFC3339)}
 	if attempt > 0 {
 		parts = append(parts, strconv.Itoa(attempt))
@@ -188,4 +170,20 @@ func (ids) Trigger(service, schedule string, at time.Time, attempt int) string {
 	return strings.Join(parts, "|")
 }
 
-func (ids) Rerun(service, jobID string) string { return "rerun|" + service + "|" + jobID }
+func rerunID(service, jobID string) string { return "rerun|" + service + "|" + jobID }
+
+// itemCodec keeps the actor as meta and the payload as bytes.
+type itemCodec struct{}
+
+func (itemCodec) Fields(m msg) (map[string]string, []byte, error) {
+	return map[string]string{"actor": m.Actor}, []byte(m.Payload), nil
+}
+
+func (itemCodec) Restore(ref worker.Ref, meta map[string]string, payload []byte) (msg, error) {
+	return msg{ID: ref.ID, Kind: ref.Kind, Tenant: ref.Partition, Actor: meta["actor"], Payload: string(payload)}, nil
+}
+
+func fromContext(ctx context.Context, k string) string {
+	v, _ := ctx.Value(ctxKey(k)).(string)
+	return v
+}

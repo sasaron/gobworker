@@ -2,7 +2,6 @@ package worker_test
 
 import (
 	"context"
-	"log/slog"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -25,22 +24,22 @@ func newRouted(t *testing.T) *routed {
 	t.Helper()
 	rt := &routed{f: newFixtureWith(t, schedOpts, nil), queues: map[string]*memqueue.Queue{}}
 	for _, n := range []string{"imports", "reports"} {
-		rt.queues[n] = memqueue.New(memqueue.Options{Clock: rt.f.clock})
+		rt.queues[n] = memqueue.New(memqueue.Options{Now: rt.f.clock.Now})
 	}
 	imports := worker.NewRegistry[msg](hourly)
-	if err := imports.AddScheduledJobs("hourly", worker.ScheduledJobs[msg]{Kind: "report", Units: func(context.Context, time.Time) ([]worker.Unit[msg], error) {
+	if err := imports.AddScheduledJobs("hourly", "report", func(context.Context, time.Time) ([]worker.Unit[msg], error) {
 		return []worker.Unit[msg]{{Key: "t-1", Message: msg{Tenant: "TENANT#t-1"}}}, nil
-	}}); err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
 	reports := worker.NewRegistry[msg]()
 	if err := reports.AddJob("report", worker.Spec[msg]{Rerunnable: true, Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
-	rt.f.deps.Config = worker.Config[msg]{Queues: []worker.QueueConfig[msg]{
+	rt.f.deps.Queues = []worker.QueueConfig[msg]{
 		{Name: "imports", Registries: []*worker.Registry[msg]{imports}},
 		{Name: "reports", Registries: []*worker.Registry[msg]{reports}},
-	}}
+	}
 	rt.f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) { return rt.queues[name], nil }
 	return rt
 }
@@ -48,7 +47,7 @@ func newRouted(t *testing.T) *routed {
 // dispatcher is the default dispatcher on rt's configuration, recording the queues it opens.
 func (rt *routed) dispatcher(t *testing.T) *worker.QueueDispatcher[msg] {
 	t.Helper()
-	d, err := worker.NewDispatcher(service, rt.f.deps.Config, schedOpts, codec{service: service}, func(_ context.Context, name string) (worker.Sender, error) {
+	d, err := worker.NewDispatcher(service, rt.f.deps.Queues, schedOpts, codec{service: service}, func(_ context.Context, name string) (worker.Queue, error) {
 		rt.opens = append(rt.opens, name)
 		return rt.queues[name], nil
 	})
@@ -72,13 +71,27 @@ func (rt *routed) kinds(t *testing.T, queue string) []string {
 	return kinds
 }
 
-func (rt *routed) trigger(t *testing.T, d worker.Dispatcher[msg]) {
+// command is a loop on rt's configuration as a command process runs it: with the default
+// dispatcher, recording the queues it opens, a minute past t0.
+func (rt *routed) command(t *testing.T) *worker.Loop[msg] {
 	t.Helper()
-	e := worker.TriggerEnv[msg]{
-		Service: service, Periods: []worker.Period{hourly}, Options: schedOpts, RunCodec: runCodec{}, IDs: ids{},
-		Store: rt.f.store.Store, Dispatcher: d, Clock: &clock{now: t0.Add(time.Minute)}, Logger: slog.New(slog.DiscardHandler),
+	d := rt.f.deps
+	d.Dispatch = nil
+	d.Now = func() time.Time { return t0.Add(time.Minute) }
+	d.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) {
+		rt.opens = append(rt.opens, name)
+		return rt.queues[name], nil
 	}
-	if err := worker.Trigger(t.Context(), []string{"schedule", "hourly"}, e); err != nil {
+	l, err := worker.New(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func (rt *routed) trigger(t *testing.T) {
+	t.Helper()
+	if err := rt.command(t).Trigger(t.Context(), []string{"schedule", "hourly"}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -86,7 +99,7 @@ func (rt *routed) trigger(t *testing.T, d worker.Dispatcher[msg]) {
 // Trigger sends the trigger job to the queue whose registry holds the schedule.
 func TestTrigger_QueueDispatcher_SendsToScheduleQueue(t *testing.T) {
 	rt := newRouted(t)
-	rt.trigger(t, rt.dispatcher(t))
+	rt.trigger(t)
 	if got := rt.kinds(t, "imports"); !slices.Equal(got, []string{"schedule:hourly"}) {
 		t.Errorf("imports holds %v, want [schedule:hourly]", got)
 	}
@@ -99,7 +112,7 @@ func TestTrigger_QueueDispatcher_SendsToScheduleQueue(t *testing.T) {
 func TestRun_ScheduledUnits_SentToTheirKindsQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rt := newRouted(t)
-		rt.trigger(t, rt.dispatcher(t))
+		rt.trigger(t)
 		runUntilIdle(t, rt.f.loop())
 		if got := rt.kinds(t, "reports"); !slices.Equal(got, []string{"report"}) {
 			t.Errorf("reports holds %v, want [report]", got)
@@ -115,8 +128,8 @@ func TestRerun_QueueDispatcher_SendsToKindsQueue(t *testing.T) {
 	rt := newRouted(t)
 	s := memstore.New[msg](itemCodec{})
 	s.Put(worker.Item[msg]{Message: msg{ID: "job-1", Kind: "report", Tenant: "TENANT#t-1", Actor: "user-1"}, Service: service, Status: worker.StatusFailed, Attempt: 3})
-	e := worker.RerunEnv[msg]{Service: service, Config: rt.f.deps.Config, RunCodec: runCodec{}, IDs: ids{}, Store: s, Dispatcher: rt.dispatcher(t), Logger: slog.New(slog.DiscardHandler)}
-	if err := worker.Rerun(t.Context(), e, "TENANT#t-1", "job-1"); err != nil {
+	rt.f.deps.Store = s
+	if err := rt.command(t).Rerun(t.Context(), "TENANT#t-1", "job-1"); err != nil {
 		t.Fatal(err)
 	}
 	if got := rt.kinds(t, "reports"); !slices.Equal(got, []string{"report"}) {
@@ -127,7 +140,7 @@ func TestRerun_QueueDispatcher_SendsToKindsQueue(t *testing.T) {
 	}
 }
 
-// outbox records the jobs it is given instead of sending them.
+// outbox records the jobs it is given instead of sending them; Deps.Dispatch takes its method.
 type outbox struct{ jobs []msg }
 
 func (o *outbox) Dispatch(_ context.Context, m msg) error {
@@ -140,10 +153,10 @@ func TestRun_DepsDispatcher_ReceivesUnits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rt := newRouted(t)
 		o := &outbox{}
-		rt.f.deps.Dispatcher = o
-		rt.trigger(t, rt.dispatcher(t))
+		rt.f.deps.Dispatch = o.Dispatch
+		rt.trigger(t)
 		runUntilIdle(t, rt.f.loop())
-		want := []msg{{ID: ids{}.Scheduled(service, "report", "hourly", t0, "t-1"), Kind: "report", Tenant: "TENANT#t-1", Actor: "hourly"}}
+		want := []msg{{ID: scheduledID(service, "report", "hourly", t0, "t-1"), Kind: "report", Tenant: "TENANT#t-1", Actor: "hourly"}}
 		if !slices.Equal(o.jobs, want) {
 			t.Errorf("dispatched %+v, want %+v", o.jobs, want)
 		}
@@ -156,8 +169,8 @@ func TestRun_DepsDispatcher_ReceivesUnits(t *testing.T) {
 // With the default dispatcher, New refuses units of a kind no queue handles.
 func TestNew_UnitKindOnNoQueue_Rejected(t *testing.T) {
 	rt := newRouted(t)
-	rt.f.deps.Config.Queues = rt.f.deps.Config.Queues[:1]
-	_, err := worker.New(t.Context(), rt.f.deps)
+	rt.f.deps.Queues = rt.f.deps.Queues[:1]
+	_, err := build(t.Context(), rt.f.deps)
 	want := "gobworker: schedule hourly sends units of job kind report, which no queue handles"
 	if err == nil || err.Error() != want {
 		t.Errorf("New() error = %v, want %s", err, want)
@@ -167,9 +180,9 @@ func TestNew_UnitKindOnNoQueue_Rejected(t *testing.T) {
 // A caller's dispatcher may take units of a kind no queue handles, as an outbox may route it elsewhere.
 func TestNew_UnitKindOnNoQueueWithDepsDispatcher_Accepted(t *testing.T) {
 	rt := newRouted(t)
-	rt.f.deps.Config.Queues = rt.f.deps.Config.Queues[:1]
-	rt.f.deps.Dispatcher = &outbox{}
-	if _, err := worker.New(t.Context(), rt.f.deps); err != nil {
+	rt.f.deps.Queues = rt.f.deps.Queues[:1]
+	rt.f.deps.Dispatch = (&outbox{}).Dispatch
+	if _, err := build(t.Context(), rt.f.deps); err != nil {
 		t.Errorf("New() error = %v, want nil", err)
 	}
 }
@@ -181,8 +194,8 @@ func TestNew_JobKindIsTriggerKindOfAnotherQueue_Rejected(t *testing.T) {
 	if err := clash.AddJob("schedule:hourly", worker.Spec[msg]{Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
-	rt.f.deps.Config.Queues[1].Registries = append(rt.f.deps.Config.Queues[1].Registries, clash)
-	_, err := worker.New(t.Context(), rt.f.deps)
+	rt.f.deps.Queues[1].Registries = append(rt.f.deps.Queues[1].Registries, clash)
+	_, err := build(t.Context(), rt.f.deps)
 	want := "gobworker: job kind schedule:hourly on queue reports is the trigger kind of schedule hourly on queue imports"
 	if err == nil || err.Error() != want {
 		t.Errorf("New() error = %v, want %s", err, want)
@@ -226,7 +239,7 @@ func TestQueueDispatcher_UnknownKind_Rejected(t *testing.T) {
 
 // A queue that can't be opened is told apart from a send that fails.
 func TestQueueDispatcher_OpenFails_NamesTheQueue(t *testing.T) {
-	d, err := worker.NewDispatcher(service, newRouted(t).f.deps.Config, schedOpts, codec{service: service}, func(context.Context, string) (worker.Sender, error) {
+	d, err := worker.NewDispatcher(service, newRouted(t).f.deps.Queues, schedOpts, codec{service: service}, func(context.Context, string) (worker.Queue, error) {
 		return nil, errBoom
 	})
 	if err != nil {
@@ -240,19 +253,19 @@ func TestQueueDispatcher_OpenFails_NamesTheQueue(t *testing.T) {
 
 // NewDispatcher needs a service, a codec and an opener.
 func TestNewDispatcher_MissingDependency_Rejected(t *testing.T) {
-	open := func(context.Context, string) (worker.Sender, error) { return nil, nil }
+	open := func(context.Context, string) (worker.Queue, error) { return nil, nil }
 	for _, tc := range []struct {
 		name    string
 		service string
 		codec   worker.Codec[msg]
-		open    func(context.Context, string) (worker.Sender, error)
+		open    func(context.Context, string) (worker.Queue, error)
 	}{
 		{"no service", "", codec{service: service}, open},
 		{"no codec", service, nil, open},
 		{"no opener", service, codec{service: service}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := worker.NewDispatcher(tc.service, newRouted(t).f.deps.Config, schedOpts, tc.codec, tc.open)
+			_, err := worker.NewDispatcher(tc.service, newRouted(t).f.deps.Queues, schedOpts, tc.codec, tc.open)
 			if want := "gobworker: missing dispatcher dependencies"; err == nil || err.Error() != want {
 				t.Errorf("NewDispatcher() error = %v, want %s", err, want)
 			}
@@ -260,14 +273,14 @@ func TestNewDispatcher_MissingDependency_Rejected(t *testing.T) {
 	}
 }
 
-// failingSender fails every send.
-type failingSender struct{}
+// failingSender fails every send; the dispatcher calls nothing else.
+type failingSender struct{ worker.Queue }
 
 func (failingSender) Send(context.Context, []byte, time.Duration) error { return errBoom }
 
 // A send that fails names the queue apart from a failed open.
 func TestQueueDispatcher_SendFails_NamesTheQueue(t *testing.T) {
-	d, err := worker.NewDispatcher(service, newRouted(t).f.deps.Config, schedOpts, codec{service: service}, func(context.Context, string) (worker.Sender, error) {
+	d, err := worker.NewDispatcher(service, newRouted(t).f.deps.Queues, schedOpts, codec{service: service}, func(context.Context, string) (worker.Queue, error) {
 		return failingSender{}, nil
 	})
 	if err != nil {
@@ -281,7 +294,7 @@ func TestQueueDispatcher_SendFails_NamesTheQueue(t *testing.T) {
 
 // An opener that returns no queue and no error fails the job instead of panicking.
 func TestQueueDispatcher_OpenReturnsNoQueue_Fails(t *testing.T) {
-	d, err := worker.NewDispatcher(service, newRouted(t).f.deps.Config, schedOpts, codec{service: service}, func(context.Context, string) (worker.Sender, error) {
+	d, err := worker.NewDispatcher(service, newRouted(t).f.deps.Queues, schedOpts, codec{service: service}, func(context.Context, string) (worker.Queue, error) {
 		return nil, nil
 	})
 	if err != nil {
@@ -297,7 +310,7 @@ func TestQueueDispatcher_OpenReturnsNoQueue_Fails(t *testing.T) {
 func TestQueueDispatcher_OpenFailedOnce_RetriedOnNextJob(t *testing.T) {
 	rt := newRouted(t)
 	fail := true
-	d, err := worker.NewDispatcher(service, rt.f.deps.Config, schedOpts, codec{service: service}, func(_ context.Context, name string) (worker.Sender, error) {
+	d, err := worker.NewDispatcher(service, rt.f.deps.Queues, schedOpts, codec{service: service}, func(_ context.Context, name string) (worker.Queue, error) {
 		if fail {
 			fail = false
 			return nil, errBoom
@@ -319,7 +332,7 @@ func TestQueueDispatcher_SlowOpen_OtherQueueSends(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rt := newRouted(t)
 		hold := make(chan struct{})
-		d, err := worker.NewDispatcher(service, rt.f.deps.Config, schedOpts, codec{service: service}, func(_ context.Context, name string) (worker.Sender, error) {
+		d, err := worker.NewDispatcher(service, rt.f.deps.Queues, schedOpts, codec{service: service}, func(_ context.Context, name string) (worker.Queue, error) {
 			if name == "imports" {
 				<-hold
 			}
@@ -349,7 +362,7 @@ func TestQueueDispatcher_WaitingForOpen_StopsAtItsDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rt := newRouted(t)
 		hold := make(chan struct{})
-		d, err := worker.NewDispatcher(service, rt.f.deps.Config, schedOpts, codec{service: service}, func(_ context.Context, name string) (worker.Sender, error) {
+		d, err := worker.NewDispatcher(service, rt.f.deps.Queues, schedOpts, codec{service: service}, func(_ context.Context, name string) (worker.Queue, error) {
 			<-hold
 			return rt.queues[name], nil
 		})
@@ -375,17 +388,8 @@ func TestTrigger_OwnTriggerPrefix_SendsToScheduleQueue(t *testing.T) {
 	rt := newRouted(t)
 	opts := schedOpts
 	opts.TriggerPrefix = "cron:"
-	d, err := worker.NewDispatcher(service, rt.f.deps.Config, opts, codec{service: service}, func(_ context.Context, name string) (worker.Sender, error) {
-		return rt.queues[name], nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := worker.TriggerEnv[msg]{
-		Service: service, Periods: []worker.Period{hourly}, Options: opts, RunCodec: runCodec{}, IDs: ids{},
-		Store: rt.f.store.Store, Dispatcher: d, Clock: &clock{now: t0.Add(time.Minute)}, Logger: slog.New(slog.DiscardHandler),
-	}
-	if err := worker.Trigger(t.Context(), []string{"schedule", "hourly"}, e); err != nil {
+	rt.f.deps.Options = opts
+	if err := rt.command(t).Trigger(t.Context(), []string{"schedule", "hourly"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := rt.kinds(t, "imports"); !slices.Equal(got, []string{"cron:hourly"}) {
@@ -402,7 +406,7 @@ func TestRun_DefaultDispatcher_OpensNoQueueAgain(t *testing.T) {
 			opened = append(opened, name)
 			return rt.queues[name], nil
 		}
-		rt.trigger(t, rt.dispatcher(t))
+		rt.trigger(t)
 		runUntilIdle(t, rt.f.loop())
 		if want := []string{"imports", "reports"}; !slices.Equal(opened, want) {
 			t.Errorf("OpenQueue called for %v, want %v", opened, want)
@@ -414,11 +418,11 @@ func TestRun_DefaultDispatcher_OpensNoQueueAgain(t *testing.T) {
 func TestNew_UnitKindIsTriggerKind_Rejected(t *testing.T) {
 	rt := newRouted(t)
 	units := worker.NewRegistry[msg](daily)
-	if err := units.AddScheduledJobs("daily", worker.ScheduledJobs[msg]{Kind: "schedule:hourly", Units: func(context.Context, time.Time) ([]worker.Unit[msg], error) { return nil, nil }}); err != nil {
+	if err := units.AddScheduledJobs("daily", "schedule:hourly", func(context.Context, time.Time) ([]worker.Unit[msg], error) { return nil, nil }); err != nil {
 		t.Fatal(err)
 	}
-	rt.f.deps.Config.Queues[1].Registries = append(rt.f.deps.Config.Queues[1].Registries, units)
-	_, err := worker.New(t.Context(), rt.f.deps)
+	rt.f.deps.Queues[1].Registries = append(rt.f.deps.Queues[1].Registries, units)
+	_, err := build(t.Context(), rt.f.deps)
 	want := "gobworker: schedule daily sends units of job kind schedule:hourly, which no queue handles"
 	if err == nil || err.Error() != want {
 		t.Errorf("New() error = %v, want %s", err, want)
@@ -428,34 +432,47 @@ func TestNew_UnitKindIsTriggerKind_Rejected(t *testing.T) {
 // A unit kind no queue handles is reported before any queue is opened.
 func TestNew_UnitKindOnNoQueueAndOpenFails_UnitKindReported(t *testing.T) {
 	rt := newRouted(t)
-	rt.f.deps.Config.Queues = rt.f.deps.Config.Queues[:1]
+	rt.f.deps.Queues = rt.f.deps.Queues[:1]
 	rt.f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) { return nil, errBoom }
-	_, err := worker.New(t.Context(), rt.f.deps)
+	_, err := build(t.Context(), rt.f.deps)
 	want := "gobworker: schedule hourly sends units of job kind report, which no queue handles"
 	if err == nil || err.Error() != want {
 		t.Errorf("New() error = %v, want %s", err, want)
 	}
 }
 
-// Rerun checks the configuration it is given before it reads the store.
-func TestRerun_InvalidConfig_Rejected(t *testing.T) {
+// A queue named twice is refused by New, before Trigger or Rerun can read the store.
+func TestNew_QueueConfiguredTwice_Rejected(t *testing.T) {
 	rt := newRouted(t)
-	cfg := rt.f.deps.Config
-	cfg.Queues = append(cfg.Queues, worker.QueueConfig[msg]{Name: "reports", Registries: cfg.Queues[1].Registries})
-	s := memstore.New[msg](itemCodec{})
-	e := worker.RerunEnv[msg]{Service: service, Config: cfg, RunCodec: runCodec{}, IDs: ids{}, Store: s, Dispatcher: rt.dispatcher(t), Logger: slog.New(slog.DiscardHandler)}
-	err := worker.Rerun(t.Context(), e, "TENANT#t-1", "job-1")
+	rt.f.deps.Queues = append(rt.f.deps.Queues, worker.QueueConfig[msg]{Name: "reports", Registries: rt.f.deps.Queues[1].Registries})
+	_, err := worker.New(rt.f.deps)
 	if want := "gobworker: queue reports configured twice"; err == nil || err.Error() != want {
-		t.Errorf("Rerun() error = %v, want %s", err, want)
+		t.Errorf("New() error = %v, want %s", err, want)
 	}
 }
 
-// Rerun without a configuration is missing a dependency.
-func TestRerun_NoConfig_Rejected(t *testing.T) {
+// A refused Trigger opens no queue.
+func TestTrigger_Refused_OpensNoQueue(t *testing.T) {
 	rt := newRouted(t)
-	e := worker.RerunEnv[msg]{Service: service, RunCodec: runCodec{}, IDs: ids{}, Store: memstore.New[msg](itemCodec{}), Dispatcher: rt.dispatcher(t)}
-	err := worker.Rerun(t.Context(), e, "TENANT#t-1", "job-1")
-	if want := "gobworker: missing rerun dependencies"; err == nil || err.Error() != want {
+	if err := rt.command(t).Trigger(t.Context(), []string{"schedule", "weekly"}); err == nil {
+		t.Fatal("Trigger() error = nil")
+	}
+	if len(rt.opens) != 0 {
+		t.Errorf("opened %v, want nothing", rt.opens)
+	}
+}
+
+// A refused Rerun opens no queue.
+func TestRerun_NotFailed_OpensNoQueue(t *testing.T) {
+	rt := newRouted(t)
+	s := memstore.New[msg](itemCodec{})
+	s.Put(worker.Item[msg]{Message: msg{ID: "job-1", Kind: "report", Tenant: "TENANT#t-1", Actor: "user-1"}, Service: service, Status: worker.StatusRunning, Attempt: 1})
+	rt.f.deps.Store = s
+	err := rt.command(t).Rerun(t.Context(), "TENANT#t-1", "job-1")
+	if want := "gobworker: job job-1 is running, not failed"; err == nil || err.Error() != want {
 		t.Errorf("Rerun() error = %v, want %s", err, want)
+	}
+	if len(rt.opens) != 0 {
+		t.Errorf("opened %v, want nothing", rt.opens)
 	}
 }

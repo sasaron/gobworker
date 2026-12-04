@@ -39,20 +39,16 @@ func (codec) Attributes(msg) []attribute.KeyValue { return nil }
 
 type itemCodec struct{}
 
-func (itemCodec) Fields(msg) (gobworker.Fields, error) { return gobworker.Fields{}, nil }
+func (itemCodec) Fields(msg) (map[string]string, []byte, error) { return nil, nil, nil }
 
-func (itemCodec) Restore(ref gobworker.Ref, _ gobworker.Fields) (msg, error) {
+func (itemCodec) Restore(ref gobworker.Ref, _ map[string]string, _ []byte) (msg, error) {
 	return msg{ID: ref.ID, Kind: ref.Kind}, nil
 }
 
-type clock struct{ now time.Time }
-
-func (c clock) Now() time.Time { return c.now }
-
 // A job sent to an in-memory queue runs to the end through the public packages.
 func TestLoop_JobOnMemoryDrivers_Succeeds(t *testing.T) {
-	c := clock{now: time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)}
-	q := memqueue.New(memqueue.Options{Clock: c})
+	now := func() time.Time { return time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC) }
+	q := memqueue.New(memqueue.Options{Now: now})
 	if err := q.Send(t.Context(), []byte("import job-1"), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -67,13 +63,13 @@ func TestLoop_JobOnMemoryDrivers_Succeeds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loop, err := gobworker.New(t.Context(), gobworker.Deps[msg]{
+	loop, err := gobworker.New(gobworker.Deps[msg]{
 		Service:   "reports",
-		Config:    gobworker.Config[msg]{Queues: []gobworker.QueueConfig[msg]{{Name: "jobs", Registries: []*gobworker.Registry[msg]{reg}}}},
+		Queues:    []gobworker.QueueConfig[msg]{{Name: "jobs", Registries: []*gobworker.Registry[msg]{reg}}},
 		OpenQueue: func(context.Context, string) (gobworker.Queue, error) { return q, nil },
 		Store:     items,
 		Codec:     codec{},
-		Clock:     c,
+		Now:       now,
 	})
 	if err != nil {
 		t.Fatal(err)

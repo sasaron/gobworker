@@ -39,7 +39,7 @@ type Options struct {
 	// the handler's context.
 	CallTimeout time.Duration
 	// Location must have a fixed offset: stores compare lease times as strings. Scheduled times, and the
-	// times passed to IDs, are in it.
+	// times passed to RunCodec, are in it.
 	Location *time.Location
 	// TimeLayout formats the scheduled time in trigger messages and logs, and parses the time given to Trigger.
 	TimeLayout string
@@ -152,12 +152,6 @@ func ValidateLocation(loc *time.Location) error {
 		}
 	}
 	return nil
-}
-
-// Clock returns the current time. Tests pass a fake one.
-type Clock interface {
-	// Now is the current time.
-	Now() time.Time
 }
 
 const day = 24 * time.Hour
