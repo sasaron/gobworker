@@ -19,7 +19,7 @@ type recorder interface {
 	MarkCanceled(ctx context.Context, c Claim, now time.Time) error
 }
 
-// Spec describes a job kind. New fills zero Lease, MaxErrors, Backoff and Timeout from Deps.Options.
+// Spec describes a job kind. Run fills zero Lease, MaxErrors, Backoff and Timeout from Deps.Options.
 // Protect of 0 sets no task protection. Timeout bounds Protect from below and marks overdue jobs; it
 // does not stop the handler. Rerunnable allows Rerun on failed jobs of this kind: set it only on kinds
 // that decide from the business rows whether work is done, so a rerun skips what an earlier try wrote.
@@ -62,7 +62,7 @@ func (s Spec[M]) withDefaults(o Options) Spec[M] {
 	return s
 }
 
-// Validate compares Protect with Timeout only when Timeout is set; AddJob does not fill it. New
+// Validate compares Protect with Timeout only when Timeout is set; AddJob does not fill it. Run
 // compares Protect with the default timeout, and with the queue and protector limits.
 func (s Spec[M]) validate() error {
 	if s.Handler == nil {

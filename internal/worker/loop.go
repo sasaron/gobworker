@@ -29,8 +29,9 @@ type Deps[M Message] struct {
 	// registries that handle them. They are read independently: no limit is shared across them and
 	// none is read first.
 	Queues []QueueConfig[M]
-	// OpenQueue opens a queue Queues names. New calls it once per queue; the context has a CallTimeout
-	// deadline and ends when OpenQueue returns.
+	// OpenQueue opens a queue Queues names. Run and Once call it once per queue, and the default
+	// dispatcher on the first job for a queue; the context has a CallTimeout deadline and ends when
+	// OpenQueue returns.
 	OpenQueue func(ctx context.Context, name string) (Queue, error)
 	// Store keeps the job items.
 	Store Store[M]

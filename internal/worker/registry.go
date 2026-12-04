@@ -13,8 +13,8 @@ import (
 type subscriber = func(ctx context.Context, value any) (requeueAfter time.Duration, err error)
 
 // Registry holds the job kinds, subscriptions and scheduled tasks of one service, as registered.
-// New fills zero fields from Deps.Options. Finish registering before New: New copies the job kinds
-// and scheduled tasks, while the loop reads the subscriptions as it runs. Registration is not safe
+// Run fills zero fields from Deps.Options. Finish registering before New: New routes the job kinds
+// and Run copies them and the scheduled tasks, while the loop reads the subscriptions as it runs. Registration is not safe
 // for concurrent use.
 type Registry[M Message] struct {
 	jobs           map[string]Spec[M]
@@ -43,7 +43,7 @@ func NewRegistry[M Message](periods ...Period) *Registry[M] {
 }
 
 // AddJob keeps s as given and returns the errors the checks of s alone find. Checks that need Options or
-// the drivers are left to New.
+// the drivers are left to New and Run.
 func (r *Registry[M]) AddJob(kind string, s Spec[M]) error {
 	if kind == "" {
 		return errors.New("gobworker: empty job kind")
@@ -58,7 +58,7 @@ func (r *Registry[M]) AddJob(kind string, s Spec[M]) error {
 	return nil
 }
 
-// Spec returns the Spec of kind as registered, before New fills its zero fields.
+// Spec returns the Spec of kind as registered, before Run fills its zero fields.
 func (r *Registry[M]) Spec(kind string) (Spec[M], bool) {
 	s, ok := r.jobs[kind]
 	return s, ok
@@ -120,7 +120,7 @@ func (r *Registry[M]) subscriber(key string) (subscriber, bool) {
 // whose Period says how often it runs. fn gets the scheduled time in Options.Location and finishes
 // the work itself; ctx is the trigger job's Codec.Context. lease is how long a run holds its
 // trigger job, as Spec.Lease; zero takes Options.Lease. fn writes no checkpoint, so the lease is
-// not extended: a run must end within it, or another worker runs the same period again. New checks
+// not extended: a run must end within it, or another worker runs the same period again. Run checks
 // it against the queue's limits.
 func (r *Registry[M]) AddScheduledFunc(name string, lease time.Duration, fn func(ctx context.Context, at time.Time) error) error {
 	s := scheduledFunc{Handler: fn, Lease: lease}

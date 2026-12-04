@@ -42,7 +42,7 @@ type Queue interface {
 	// Requeue sends the body again after delay and then deletes r, so a crash in between duplicates
 	// the message instead of losing it.
 	Requeue(ctx context.Context, r Received, delay time.Duration) error
-	// Limits are the bounds New checks every job kind against.
+	// Limits are the bounds Run checks every job kind against.
 	Limits() QueueLimits
 }
 

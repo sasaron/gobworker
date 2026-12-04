@@ -18,7 +18,7 @@ type Codec[M Message] interface {
 	// A job's Ref must have an ID without '#' and a kind; the loop treats one without as ErrInvalid.
 	// Stores also need a partition, and fail the take without one.
 	Decode(body []byte) (Envelope[M], error)
-	// Encode writes the job request for m, as QueueDispatcher sends it.
+	// Encode writes the job request for m, as the loop sends it when Deps.Dispatch is nil.
 	Encode(service string, m M) ([]byte, error)
 	// Context returns the handler context of a job, as with the job's tenant and actor.
 	Context(ctx context.Context, m M) context.Context

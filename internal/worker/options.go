@@ -7,8 +7,7 @@ import (
 	"time"
 )
 
-// Options are taken by Deps, TriggerEnv, NewDispatcher and dynamostore.New; build one value and pass
-// it to all four.
+// Options are taken by Deps and dynamostore.New; build one value and pass it to both.
 // Zero fields take the library defaults; negative durations and counts are rejected.
 type Options struct {
 	// Lease, Timeout, MaxErrors and Backoff apply to job kinds whose Spec leaves them zero.
@@ -25,17 +24,17 @@ type Options struct {
 	// RedeliveryBase is the visibility of a message kept after a transient failure on its first receive.
 	// It doubles with each receive, up to RedeliveryMax.
 	RedeliveryBase time.Duration
-	// RedeliveryMax caps that visibility. New rejects one longer than the queue's MaxVisibility.
+	// RedeliveryMax caps that visibility. Run rejects one longer than the queue's MaxVisibility.
 	RedeliveryMax time.Duration
 	// ReceiveWait is how long one receive waits for a message. Zero takes the default, so a receive
-	// always long-polls; sqsqueue rounds a wait under a second up to one. New rejects one longer than
+	// always long-polls; sqsqueue rounds a wait under a second up to one. Run rejects one longer than
 	// the queue's MaxReceiveWait.
 	ReceiveWait time.Duration
 	// ReceiveRetry is the wait before receiving again after a receive failed.
 	ReceiveRetry time.Duration
 	// CallTimeout bounds each store and queue call the loop makes itself, the Finalize and Finish of
-	// the scheduled-task handlers, each Dispatch of a unit, each OpenQueue call of New, and the calls
-	// of Trigger. A receive gets ReceiveWait plus CallTimeout. Calls a handler makes through Task use
+	// the scheduled-task handlers, each Dispatch of a unit, each OpenQueue call, and the calls of
+	// Trigger and Rerun. A receive gets ReceiveWait plus CallTimeout. Calls a handler makes through Task use
 	// the handler's context.
 	CallTimeout time.Duration
 	// Location must have a fixed offset: stores compare lease times as strings. Scheduled times, and the

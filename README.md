@@ -215,7 +215,7 @@ The queue needs:
 
 ### ecsprotect
 
-Sets ECS task scale-in protection while any job runs, and removes it when the last one ends. Protection does not stop Fargate task retirement or Spot interruption; see [ecsprotect/README.md](ecsprotect/README.md).
+Sets ECS task scale-in protection while any job runs, and removes it when the last one ends. Protection does not stop Fargate task retirement or Spot interruption; see [internal/ecsprotect/README.md](internal/ecsprotect/README.md).
 
 ## Stopping
 
