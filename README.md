@@ -39,7 +39,7 @@ Register job kinds, event subscriptions and scheduled tasks, then run the loop:
 
 ```go
 opts := gobworker.Options{Prefix: "myapp"}
-reg := gobworker.NewRegistry[Job](gobworker.ScheduleDef{Name: "cleanup", Every: 24 * time.Hour})
+reg := gobworker.NewRegistry[Job](gobworker.Period{Name: "cleanup", Every: 24 * time.Hour})
 
 _ = reg.AddJob("import", gobworker.Spec[Job]{
 	Handler: func(ctx context.Context, t *gobworker.Task[Job]) error {
@@ -60,7 +60,7 @@ _ = reg.AddJob("import", gobworker.Spec[Job]{
 	Timeout: time.Hour,
 })
 _ = reg.Subscribe("item.changed", onItemChanged)
-_ = reg.AddSchedule("cleanup", gobworker.ScheduleSpec{Handler: cleanup})
+_ = reg.AddScheduledFunc("cleanup", gobworker.ScheduledFunc{Handler: cleanup})
 
 queue, err := sqsqueue.Resolve(ctx, sqs.NewFromConfig(cfg), "jobs")
 if err != nil {
@@ -88,7 +88,7 @@ A scheduler (for example a cron task) starts the same binary with `schedule <nam
 
 ```go
 err := gobworker.Trigger(ctx, os.Args[1:], gobworker.TriggerEnv[Job]{
-	Service: "reports", Schedules: defs, Options: opts, Codec: codec{}, IDs: ids{}, Store: store,
+	Service: "reports", Periods: periods, Options: opts, Codec: codec{}, IDs: ids{}, Store: store,
 	Queue: func(ctx context.Context) (gobworker.Sender, error) {
 		return sqsqueue.Resolve(ctx, sqs.NewFromConfig(cfg), "jobs")
 	},
@@ -222,7 +222,7 @@ What the library promises and requires, whatever the drivers:
 - Delivery is at least once. A message can be handled twice, so handlers must be idempotent
 - `Options.Location` must have a fixed offset. A location whose offset changes between 1970 and 2100 is rejected, including one that has since dropped daylight saving time. Stores compare lease times as strings
 - One loop reads one queue and handles one message at a time
-- A job handler must checkpoint more often than its lease. Past the lease another worker takes the job over, and both run at the same time. A short scheduled task writes no checkpoint, so it must end within `ScheduleSpec.Lease` (`Options.Lease` when zero)
+- A job handler must checkpoint more often than its lease. Past the lease another worker takes the job over, and both run at the same time. A short scheduled task writes no checkpoint, so it must end within `ScheduledFunc.Lease` (`Options.Lease` when zero)
 - The queue needs a redrive policy and a visibility timeout longer than the longest subscriber, as under [sqsqueue](#sqsqueue)
 - A handler that runs past `Timeout` is not stopped; the job is marked overdue in telemetry
 - A store that fails uses up the message's receives, and the message can move to the dead-letter queue
@@ -237,10 +237,10 @@ Limits of the current drivers. Each of these widens with another driver:
 - `ecsprotect` protects only tasks started by an ECS service
 - The DynamoDB and SQS drivers have been run against LocalStack 4.4.0 only, not against AWS
 
-Rejected on registration (`AddJob`, `Subscribe`, `SubscribePrefix`, `AddSchedule`), by rules that need neither options nor drivers:
+Rejected on registration (`AddJob`, `Subscribe`, `SubscribePrefix`, `AddScheduledFunc`), by rules that need neither options nor drivers:
 
 - A `Spec` without a handler, with a negative lease, timeout, protection, max errors or backoff step, or with `Protect` shorter than its own `Timeout`
-- A `ScheduleSpec` without a handler or with a negative lease
+- A `ScheduledFunc` without a handler or with a negative lease
 - An empty or repeated job kind, overlapping event prefixes, and a key subscribed twice
 - A schedule not in the list given to `NewRegistry`, and periods that are not whole minutes dividing a day
 

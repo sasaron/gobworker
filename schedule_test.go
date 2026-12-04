@@ -18,8 +18,8 @@ var (
 	zone      = time.FixedZone("UTC+9", 9*60*60)
 	layout    = "2006-01-02T15:04:05-07:00"
 	schedOpts = gobworker.Options{Location: zone, TimeLayout: layout}
-	hourly    = gobworker.ScheduleDef{Name: "hourly", Every: time.Hour}
-	daily     = gobworker.ScheduleDef{Name: "daily", Every: 24 * time.Hour}
+	hourly    = gobworker.Period{Name: "hourly", Every: time.Hour}
+	daily     = gobworker.Period{Name: "daily", Every: 24 * time.Hour}
 )
 
 func format(t time.Time) string { return t.In(zone).Format(layout) }
@@ -30,19 +30,19 @@ type triggerFixture struct {
 	env   gobworker.TriggerEnv[msg]
 }
 
-func newTrigger(now time.Time, defs ...gobworker.ScheduleDef) *triggerFixture {
+func newTrigger(now time.Time, periods ...gobworker.Period) *triggerFixture {
 	clk := &clock{now: now}
 	tf := &triggerFixture{store: memstore.New[msg](itemCodec{}), queue: memqueue.New(memqueue.Options{Clock: clk})}
 	tf.env = gobworker.TriggerEnv[msg]{
-		Service:   service,
-		Schedules: defs,
-		Options:   schedOpts,
-		Codec:     codec{service: service},
-		IDs:       ids{},
-		Store:     tf.store,
-		Queue:     opened(tf.queue),
-		Clock:     clk,
-		Logger:    slog.New(slog.DiscardHandler),
+		Service: service,
+		Periods: periods,
+		Options: schedOpts,
+		Codec:   codec{service: service},
+		IDs:     ids{},
+		Store:   tf.store,
+		Queue:   opened(tf.queue),
+		Clock:   clk,
+		Logger:  slog.New(slog.DiscardHandler),
 	}
 	return tf
 }
@@ -172,10 +172,10 @@ func TestTrigger_Attempt_RetriesFailedDailyRun(t *testing.T) {
 }
 
 // scheduleFixture is a loop whose registry lists hourly.
-func scheduleFixture(t *testing.T, s gobworker.ScheduleSpec) *fixture {
+func scheduleFixture(t *testing.T, s gobworker.ScheduledFunc) *fixture {
 	t.Helper()
-	f := newFixtureWith(t, schedOpts, []gobworker.ScheduleDef{hourly})
-	if err := f.reg.AddSchedule("hourly", s); err != nil {
+	f := newFixtureWith(t, schedOpts, []gobworker.Period{hourly})
+	if err := f.reg.AddScheduledFunc("hourly", s); err != nil {
 		t.Fatal(err)
 	}
 	return f
@@ -184,7 +184,7 @@ func scheduleFixture(t *testing.T, s gobworker.ScheduleSpec) *fixture {
 func (f *fixture) trigger(t *testing.T, now time.Time) {
 	t.Helper()
 	e := gobworker.TriggerEnv[msg]{
-		Service: service, Schedules: []gobworker.ScheduleDef{hourly}, Options: schedOpts, Codec: codec{service: service}, IDs: ids{},
+		Service: service, Periods: []gobworker.Period{hourly}, Options: schedOpts, Codec: codec{service: service}, IDs: ids{},
 		Store: f.store.Store, Queue: opened(f.queue), Clock: &clock{now: now}, Logger: slog.New(slog.DiscardHandler),
 	}
 	if err := gobworker.Trigger(t.Context(), []string{"schedule", "hourly"}, e); err != nil {
@@ -200,7 +200,7 @@ func TestLoop_TriggerJob_RunsScheduleOnce(t *testing.T) {
 	var got []time.Time
 	var visibility time.Duration
 	var f *fixture
-	f = scheduleFixture(t, gobworker.ScheduleSpec{Lease: 10 * time.Minute, Handler: func(_ context.Context, at time.Time) error {
+	f = scheduleFixture(t, gobworker.ScheduledFunc{Lease: 10 * time.Minute, Handler: func(_ context.Context, at time.Time) error {
 		got = append(got, at)
 		visibility = f.visibility("m-0")
 		return nil
@@ -224,12 +224,12 @@ func TestLoop_TriggerJob_RunsScheduleOnce(t *testing.T) {
 	}
 }
 
-// A long scheduled task registered with AddJobSchedule sends, when its trigger job runs, one job per
+// A long scheduled task registered with AddScheduledJobs sends, when its trigger job runs, one job per
 // unit under an ID derived from the schedule, the scheduled time and the unit key.
-func TestLoop_JobSchedule_SendsUnits(t *testing.T) {
+func TestLoop_ScheduledJobs_SendsUnits(t *testing.T) {
 	var listedAt time.Time
-	f := newFixtureWith(t, schedOpts, []gobworker.ScheduleDef{hourly})
-	if err := f.reg.AddJobSchedule("hourly", gobworker.Schedule[msg]{Kind: "import", Units: func(_ context.Context, at time.Time) ([]gobworker.Unit[msg], error) {
+	f := newFixtureWith(t, schedOpts, []gobworker.Period{hourly})
+	if err := f.reg.AddScheduledJobs("hourly", gobworker.ScheduledJobs[msg]{Kind: "import", Units: func(_ context.Context, at time.Time) ([]gobworker.Unit[msg], error) {
 		listedAt = at
 		return []gobworker.Unit[msg]{
 			{Key: "t-1", Message: msg{Tenant: "TENANT#t-1", Payload: "p"}},

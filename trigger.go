@@ -14,8 +14,8 @@ import (
 type TriggerEnv[M Message] struct {
 	// Service is passed to IDs and Codec.Encode.
 	Service string
-	// Schedules is the same list the service's registry takes.
-	Schedules []ScheduleDef
+	// Periods is the same list the service's registry takes.
+	Periods []Period
 	// Options must be the value passed to the loop's Deps.Options.
 	Options Options
 	// Codec builds and writes the trigger job.
@@ -54,7 +54,7 @@ func Trigger[M Message](ctx context.Context, args []string, e TriggerEnv[M]) err
 	if err != nil {
 		return err
 	}
-	d, err := lookupDef(e.Schedules, req.name)
+	d, err := lookupDef(e.Periods, req.name)
 	if err != nil {
 		return err
 	}
@@ -136,19 +136,19 @@ func parseTrigger(args []string) (triggerRequest, error) {
 	}
 }
 
-func lookupDef(defs []ScheduleDef, name string) (ScheduleDef, error) {
-	for _, d := range defs {
+func lookupDef(periods []Period, name string) (Period, error) {
+	for _, d := range periods {
 		if d.Name == name {
 			return d, d.Validate()
 		}
 	}
-	return ScheduleDef{}, fmt.Errorf("gobworker: schedule %s is not in the list", name)
+	return Period{}, fmt.Errorf("gobworker: schedule %s is not in the list", name)
 }
 
 // checkRetryable allows --attempt only for daily runs whose previous attempt failed, within the
 // retry window. Shorter periods leave the work to the next run. Past the window, writes the earlier
 // attempt finished would be repeated without the protection the window stands for.
-func checkRetryable[M Message](ctx context.Context, e TriggerEnv[M], opts Options, d ScheduleDef, at time.Time, attempt int, now time.Time) error {
+func checkRetryable[M Message](ctx context.Context, e TriggerEnv[M], opts Options, d Period, at time.Time, attempt int, now time.Time) error {
 	if d.Every < retryEvery {
 		return fmt.Errorf("gobworker: schedule %s runs every %v and is not retried by attempt", d.Name, d.Every)
 	}
@@ -169,7 +169,7 @@ func checkRetryable[M Message](ctx context.Context, e TriggerEnv[M], opts Option
 }
 
 // checkNotFinished rejects a terminal run; the loop would drop a request with the same job ID.
-func checkNotFinished[M Message](ctx context.Context, e TriggerEnv[M], opts Options, d ScheduleDef, at time.Time, attempt int) error {
+func checkNotFinished[M Message](ctx context.Context, e TriggerEnv[M], opts Options, d Period, at time.Time, attempt int) error {
 	it, err := runItem(ctx, e, opts, d, at, attempt)
 	if errors.Is(err, ErrNotFound) {
 		return nil
@@ -183,7 +183,7 @@ func checkNotFinished[M Message](ctx context.Context, e TriggerEnv[M], opts Opti
 	return nil
 }
 
-func runItem[M Message](ctx context.Context, e TriggerEnv[M], opts Options, d ScheduleDef, at time.Time, attempt int) (Item[M], error) {
+func runItem[M Message](ctx context.Context, e TriggerEnv[M], opts Options, d Period, at time.Time, attempt int) (Item[M], error) {
 	m, err := triggerMessage(e, opts, d.Name, at, attempt)
 	if err != nil {
 		return Item[M]{}, err

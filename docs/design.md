@@ -28,7 +28,7 @@ Out of scope for v0.1.0:
 - Priorities, rate limits, batch completion and workflows
 - Delays over the queue's maximum, and cron expressions for schedules
 - `Options` in `RerunEnv`; `Rerun` uses `DefaultCallTimeout`
-- A lease per long scheduled task (`Schedule`); its trigger job takes `Options.Lease`
+- A lease per long scheduled task (`ScheduledJobs`); its trigger job takes `Options.Lease`
 
 ## Assumptions and constraints
 
@@ -91,9 +91,9 @@ The registry routes an event by its key: exact subscriptions first, then prefix 
 
 ### Scheduled tasks
 
-A `ScheduleDef` gives a name and a period that divides a day into whole minutes. The scheduler process calls `Trigger` with the schedule name and, optionally, a scheduled time and an attempt. `Trigger` sends a job whose ID comes from `IDs.Trigger(service, schedule, at, attempt)`, so a second trigger for the same period finds the item and is dropped. It refuses a time in the future, a time older than `Retention`, and a terminal run unless `--attempt` asks for a retry within `RetryWindow`. The arguments are checked before the store is read, and the queue is opened through `TriggerEnv.Queue` only after every check passes, so a wrong command touches no queue. `Rerun` does the same: it checks the key, reads the store for the status and the kind, and opens the queue last.
+A `Period` names a scheduled task and gives its period, which divides a day into whole minutes. The scheduler process calls `Trigger` with the schedule name and, optionally, a scheduled time and an attempt. `Trigger` sends a job whose ID comes from `IDs.Trigger(service, schedule, at, attempt)`, so a second trigger for the same period finds the item and is dropped. It refuses a time in the future, a time older than `Retention`, and a terminal run unless `--attempt` asks for a retry within `RetryWindow`. The arguments are checked before the store is read, and the queue is opened through `TriggerEnv.Queue` only after every check passes, so a wrong command touches no queue. `Rerun` does the same: it checks the key, reads the store for the status and the kind, and opens the queue last.
 
-A short task (`ScheduleSpec`) runs inside the trigger job. It writes no checkpoint, so its lease is not extended: the trigger job takes `ScheduleSpec.Lease`, or `Options.Lease` when zero, and the run must end within it. Past it, another worker that receives the message takes the same period over and runs it alongside. The heartbeat keeps the message hidden for the rest of the lease, as for any job. A long task (`Schedule`) lists units for the period and sends one job per unit, with IDs from `IDs.Scheduled`, so that each unit is retried and reported on its own.
+A short task (`ScheduledFunc`) runs inside the trigger job. It writes no checkpoint, so its lease is not extended: the trigger job takes `ScheduledFunc.Lease`, or `Options.Lease` when zero, and the run must end within it. Past it, another worker that receives the message takes the same period over and runs it alongside. The heartbeat keeps the message hidden for the rest of the lease, as for any job. A long task (`ScheduledJobs`) lists units for the period and sends one job per unit, with IDs from `IDs.Scheduled`, so that each unit is retried and reported on its own.
 
 ### Stored item
 
@@ -121,7 +121,7 @@ Names start with `Options.Prefix`. `<prefix>.job.lease_expired` and `<prefix>.jo
 - The API may change before v1, in particular the split between `Codec` and `ItemCodec` and the fields of `Options`.
 - The DynamoDB and SQS drivers have been run only against an emulator (LocalStack 4.4.0), not against AWS. The wire tests fix the requests the drivers send.
 - SQS hides a message for at most 12 hours from its first receive. A job longer than that keeps its item lease, but its message is received and sent again by other workers every few minutes, with a warning on every heartbeat.
-- The scheduled-task parts of `Codec`, and the names `ScheduleDef`, `ScheduleSpec` and `Schedule`, are to be reorganized in v0.2.0.
+- The scheduled-task parts of `Codec` are to be reorganized in v0.2.0.
 - A failed `Protect` is logged and tried again at the next heartbeat; the job runs unprotected in between. A failed `Unprotect` is tried again before the next receive.
 
 ## Verification

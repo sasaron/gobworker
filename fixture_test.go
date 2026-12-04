@@ -177,7 +177,7 @@ func newFixture(t *testing.T, bodies ...string) *fixture {
 	return newFixtureWith(t, gobworker.Options{}, nil, bodies...)
 }
 
-func newFixtureWith(t *testing.T, opts gobworker.Options, defs []gobworker.ScheduleDef, bodies ...string) *fixture {
+func newFixtureWith(t *testing.T, opts gobworker.Options, periods []gobworker.Period, bodies ...string) *fixture {
 	t.Helper()
 	clk := &clock{now: t0}
 	f := &fixture{
@@ -185,7 +185,7 @@ func newFixtureWith(t *testing.T, opts gobworker.Options, defs []gobworker.Sched
 		clock:   clk,
 		queue:   &queue{Queue: memqueue.New(memqueue.Options{Visibility: receiveVisibility, Clock: clk}), counts: map[string]int{}},
 		store:   &store{Store: memstore.New[msg](itemCodec{}), fail: map[string]error{}},
-		reg:     gobworker.NewRegistry[msg](defs...),
+		reg:     gobworker.NewRegistry[msg](periods...),
 		log:     &bytes.Buffer{},
 		initial: len(bodies),
 	}

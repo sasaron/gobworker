@@ -160,9 +160,9 @@ type Clock interface {
 
 const day = 24 * time.Hour
 
-// ScheduleDef is the name and period of a scheduled task. The scheduler process computes scheduled
+// Period is the name and period of a scheduled task. The scheduler process computes scheduled
 // times from this list alone, without opening the store or calling other services.
-type ScheduleDef struct {
+type Period struct {
 	// Name is lowercase letters, digits and '-'.
 	Name string
 	// Every is the period, counted from midnight in Options.Location.
@@ -170,7 +170,7 @@ type ScheduleDef struct {
 }
 
 // Validate requires a name of lowercase letters, digits and '-', and a period of whole minutes that divides a day.
-func (d ScheduleDef) Validate() error {
+func (d Period) Validate() error {
 	if !validName(d.Name) {
 		return fmt.Errorf("gobworker: schedule name %q is not lowercase letters, digits and '-'", d.Name)
 	}
@@ -181,14 +181,14 @@ func (d ScheduleDef) Validate() error {
 }
 
 // floor truncates t to a period boundary counted from midnight in o.Location.
-func (o Options) floor(d ScheduleDef, t time.Time) time.Time {
+func (o Options) floor(d Period, t time.Time) time.Time {
 	t = t.In(o.Location)
 	midnight := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, o.Location)
 	return midnight.Add(t.Sub(midnight) / d.Every * d.Every)
 }
 
 // parse reads a scheduled time in o.TimeLayout and rejects one off the period boundaries.
-func (o Options) parse(d ScheduleDef, v string) (time.Time, error) {
+func (o Options) parse(d Period, v string) (time.Time, error) {
 	t, err := time.ParseInLocation(o.TimeLayout, v, o.Location)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("gobworker: scheduled time %q is not in the form %s: %w", v, o.TimeLayout, err)

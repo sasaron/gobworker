@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-// ScheduleSpec is a short scheduled task. Handler gets the scheduled time and finishes the work
-// itself. The period is in the ScheduleDef of the same name.
-type ScheduleSpec struct {
+// ScheduledFunc is a short scheduled task. Handler gets the scheduled time and finishes the work
+// itself. Its period is the Period of the same name.
+type ScheduledFunc struct {
 	// Handler gets the scheduled time in Options.Location. ctx is the trigger job's Codec.Context.
 	Handler func(ctx context.Context, at time.Time) error
 	// Lease is how long a run holds its trigger job, as Spec.Lease; zero takes Options.Lease. The
@@ -19,7 +19,7 @@ type ScheduleSpec struct {
 }
 
 // Validate requires a handler and rejects a negative lease.
-func (s ScheduleSpec) Validate() error {
+func (s ScheduledFunc) Validate() error {
 	if s.Handler == nil {
 		return errors.New("gobworker: no schedule handler")
 	}
@@ -38,9 +38,9 @@ type Unit[M Message] struct {
 	Message M
 }
 
-// Schedule is a long scheduled task: per run, it sends one job of Kind per unit to its own queue.
+// ScheduledJobs is a long scheduled task: per run, it sends one job of Kind per unit to its own queue.
 // Units that come back with an error are still sent, and then the error is returned.
-type Schedule[M Message] struct {
+type ScheduledJobs[M Message] struct {
 	// Kind is the job kind each unit is sent as.
 	Kind string
 	// Units lists the units of the run at the scheduled time. ctx is the trigger job's Codec.Context.
@@ -48,7 +48,7 @@ type Schedule[M Message] struct {
 }
 
 // Validate requires a kind and a unit lister.
-func (s Schedule[M]) Validate() error {
+func (s ScheduledJobs[M]) Validate() error {
 	switch {
 	case s.Kind == "":
 		return errors.New("gobworker: long schedule has no kind")
@@ -61,8 +61,8 @@ func (s Schedule[M]) Validate() error {
 // spec sends every unit. Sent units are not recorded: a rerun of the run sends them again with the
 // same job IDs, and the loop drops those on their terminal items. When one unit can't be sent the
 // rest are still sent, and the error makes the run retry.
-func (s Schedule[M]) spec(service, name string, q Sender, c Codec[M], ids IDs, timeout time.Duration) ScheduleSpec {
-	return ScheduleSpec{
+func (s ScheduledJobs[M]) spec(service, name string, q Sender, c Codec[M], ids IDs, timeout time.Duration) ScheduledFunc {
+	return ScheduledFunc{
 		Handler: func(ctx context.Context, at time.Time) error {
 			units, err := s.Units(ctx, at)
 			var errs []error

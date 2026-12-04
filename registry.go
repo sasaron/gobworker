@@ -27,27 +27,27 @@ type Result struct {
 // and scheduled tasks, while the loop reads the subscriptions as it runs. Registration is not safe
 // for concurrent use.
 type Registry[M Message] struct {
-	jobs         map[string]Spec[M]
-	exact        map[string]Subscriber
-	prefixes     map[string]Subscriber
-	defs         map[string]ScheduleDef
-	schedules    map[string]ScheduleSpec
-	jobSchedules map[string]Schedule[M]
+	jobs           map[string]Spec[M]
+	exact          map[string]Subscriber
+	prefixes       map[string]Subscriber
+	periods        map[string]Period
+	scheduledFuncs map[string]ScheduledFunc
+	scheduledJobs  map[string]ScheduledJobs[M]
 }
 
 // NewRegistry takes the service's scheduled tasks; the scheduler process computes scheduled times
 // from the same list.
-func NewRegistry[M Message](defs ...ScheduleDef) *Registry[M] {
+func NewRegistry[M Message](periods ...Period) *Registry[M] {
 	r := &Registry[M]{
-		jobs:         map[string]Spec[M]{},
-		exact:        map[string]Subscriber{},
-		prefixes:     map[string]Subscriber{},
-		defs:         map[string]ScheduleDef{},
-		schedules:    map[string]ScheduleSpec{},
-		jobSchedules: map[string]Schedule[M]{},
+		jobs:           map[string]Spec[M]{},
+		exact:          map[string]Subscriber{},
+		prefixes:       map[string]Subscriber{},
+		periods:        map[string]Period{},
+		scheduledFuncs: map[string]ScheduledFunc{},
+		scheduledJobs:  map[string]ScheduledJobs[M]{},
 	}
-	for _, d := range defs {
-		r.defs[d.Name] = d
+	for _, d := range periods {
+		r.periods[d.Name] = d
 	}
 	return r
 }
@@ -119,40 +119,40 @@ func (r *Registry[M]) subscriber(key string) (Subscriber, bool) {
 	return nil, false
 }
 
-// AddSchedule adds a short scheduled task. The name must be in the list given to NewRegistry.
-func (r *Registry[M]) AddSchedule(name string, s ScheduleSpec) error {
+// AddScheduledFunc adds a short scheduled task. The name must be in the list given to NewRegistry.
+func (r *Registry[M]) AddScheduledFunc(name string, s ScheduledFunc) error {
 	if err := s.Validate(); err != nil {
 		return fmt.Errorf("gobworker: schedule %s: %w", name, err)
 	}
 	if err := r.checkSchedule(name); err != nil {
 		return err
 	}
-	r.schedules[name] = s
+	r.scheduledFuncs[name] = s
 	return nil
 }
 
-// AddJobSchedule adds a long scheduled task. It shares names with AddSchedule.
-func (r *Registry[M]) AddJobSchedule(name string, s Schedule[M]) error {
+// AddScheduledJobs adds a long scheduled task. It shares names with AddScheduledFunc.
+func (r *Registry[M]) AddScheduledJobs(name string, s ScheduledJobs[M]) error {
 	if err := s.Validate(); err != nil {
 		return fmt.Errorf("gobworker: schedule %s: %w", name, err)
 	}
 	if err := r.checkSchedule(name); err != nil {
 		return err
 	}
-	r.jobSchedules[name] = s
+	r.scheduledJobs[name] = s
 	return nil
 }
 
 func (r *Registry[M]) checkSchedule(name string) error {
-	d, ok := r.defs[name]
+	d, ok := r.periods[name]
 	if !ok {
 		return fmt.Errorf("gobworker: schedule %s is not in the list", name)
 	}
 	if err := d.Validate(); err != nil {
 		return fmt.Errorf("gobworker: schedule %s: %w", name, err)
 	}
-	_, short := r.schedules[name]
-	_, long := r.jobSchedules[name]
+	_, short := r.scheduledFuncs[name]
+	_, long := r.scheduledJobs[name]
 	if short || long {
 		return fmt.Errorf("gobworker: schedule %s registered twice", name)
 	}
@@ -162,9 +162,9 @@ func (r *Registry[M]) checkSchedule(name string) error {
 // Validate checks that every listed scheduled task has a handler. A missing one would leave its
 // trigger jobs in the queue as a kind without a handler.
 func (r *Registry[M]) Validate() error {
-	for name := range r.defs {
-		_, short := r.schedules[name]
-		_, long := r.jobSchedules[name]
+	for name := range r.periods {
+		_, short := r.scheduledFuncs[name]
+		_, long := r.scheduledJobs[name]
 		if !short && !long {
 			return fmt.Errorf("gobworker: schedule %s has no handler", name)
 		}
@@ -208,10 +208,10 @@ func (r *Registry[M]) loopJobs(opts Options, service string, q Sender, c Codec[M
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
-	if len(r.jobSchedules) > 0 && ids == nil {
-		return nil, errors.New("gobworker: long schedules need IDs")
+	if len(r.scheduledJobs) > 0 && ids == nil {
+		return nil, errors.New("gobworker: long scheduled tasks need IDs")
 	}
-	jobs := make(map[string]Spec[M], len(r.jobs)+len(r.defs))
+	jobs := make(map[string]Spec[M], len(r.jobs)+len(r.periods))
 	for kind, s := range r.jobs {
 		s = s.withDefaults(opts)
 		if err := s.Validate(); err != nil {
@@ -219,14 +219,14 @@ func (r *Registry[M]) loopJobs(opts Options, service string, q Sender, c Codec[M
 		}
 		jobs[kind] = s
 	}
-	for name, d := range r.defs {
+	for name, d := range r.periods {
 		kind := opts.TriggerPrefix + name
 		if _, ok := jobs[kind]; ok {
 			return nil, fmt.Errorf("gobworker: job kind %s is also the trigger kind of schedule %s", kind, name)
 		}
-		s, ok := r.schedules[name]
+		s, ok := r.scheduledFuncs[name]
 		if !ok {
-			s = r.jobSchedules[name].spec(service, name, q, c, ids, opts.CallTimeout)
+			s = r.scheduledJobs[name].spec(service, name, q, c, ids, opts.CallTimeout)
 		}
 		jobs[kind] = triggerSpec(d, s, opts, c, logger)
 	}
@@ -248,7 +248,7 @@ const retryEvery = 24 * time.Hour
 // Short tasks don't watch the stop signal, so they are protected for the longer of the period and
 // the timeout; a run must still end within its lease. Failures of shorter periods fail at once and
 // leave the work to the next run.
-func triggerSpec[M Message](d ScheduleDef, s ScheduleSpec, o Options, c Codec[M], logger *slog.Logger) Spec[M] {
+func triggerSpec[M Message](d Period, s ScheduledFunc, o Options, c Codec[M], logger *slog.Logger) Spec[M] {
 	protect := max(d.Every, o.Timeout)
 	lease := s.Lease
 	if lease == 0 {
