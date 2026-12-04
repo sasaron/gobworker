@@ -213,3 +213,14 @@ gobworker の 33 は、今の 52 から 19 行を引いた見込み。
 
 識別子は v0.2.0 の 111 から、pkg/ の 60 になった。pkg/ の別名からたどれるメソッドは、v0.2.0 の 66 から 56 になった。56 の内訳は internal/worker の Loop、Task、Registry の 19、dynamostore の 11、sqsqueue の 7、memqueue の 7、memstore の 12。ecsprotect の Protection は別名をやめたので、そのメソッド 3 は Protector のインタフェースを通してだけ呼べる。
 
+
+### レビューを受けた修正
+
+Fable による実装のレビュー（2026-12-05）の指摘のうち、次の 4 つを直した。
+
+1. New の後に足した登録と、呼び出し側による Deps.Queues の書き換えが、New の検査をすり抜けていた。New は Deps.Queues とその Registries を複製する。Run は経路を計算し直し、New のものと違えば `gobworker: job kinds or schedules were registered after New` で拒む。単位の種別の検査も Run でやり直す。
+2. 遅延して開いたキューが失敗すると、Run が先に記録したキューまで消えていた。Run も既定の dispatcher と同じ経路でキューを開くようにし、記録する処理（seed）をなくした。
+3. Trigger の後の Run と、失敗した後の Run が、開いたキューをまた開いていた。2 と同じ経路で、開いたキューを持ち続ける。
+4. 同じキューで、ジョブの種別と定期タスクの起動用の種別が重なっても、New が通っていた。New の経路の計算で拒む。エラー文は Run が返していたものと同じにした。
+
+Go の規則のレビューの指摘のうち、非公開にしたメソッドの doc comment が旧名で始まる点と、internal/worker の package comment が `Package gobworker` で始まる点も直した。そのほかの判断の分かれる指摘（ErrFinished の公開、エラー文の接頭辞の二重、NewDispatcher の公開、別名の doc の補い）は直していない。

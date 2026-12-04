@@ -476,3 +476,18 @@ func TestRerun_NotFailed_OpensNoQueue(t *testing.T) {
 		t.Errorf("opened %v, want nothing", rt.opens)
 	}
 }
+
+// Run opens no queue again that a Trigger before it already opened.
+func TestRun_AfterTrigger_OpensEachQueueOnce(t *testing.T) {
+	rt := newRouted(t)
+	l := rt.command(t)
+	if err := l.Trigger(t.Context(), []string{"schedule", "hourly"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.Start(t.Context(), l); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"imports", "reports"}; !slices.Equal(rt.opens, want) {
+		t.Errorf("opened %v, want %v", rt.opens, want)
+	}
+}

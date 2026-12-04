@@ -1,6 +1,6 @@
-// Package gobworker runs jobs and event handlers from a message queue. A job keeps its state in a
-// job item, so a job survives redelivery, worker restarts and deploys, and runs to a terminal status
-// at most once per attempt number.
+// Package worker implements gobworker: it runs jobs and event handlers from a message queue. A job
+// keeps its state in a job item, so a job survives redelivery, worker restarts and deploys, and runs
+// to a terminal status at most once per attempt number.
 package worker
 
 import (
@@ -86,7 +86,7 @@ const (
 	StatusCanceled Status = "canceled"
 )
 
-// Terminal reports whether the job has ended.
+// terminal reports whether the job has ended.
 func (s Status) terminal() bool {
 	switch s {
 	case StatusSucceeded, StatusFailed, StatusCanceled:
@@ -139,7 +139,7 @@ type Claim struct {
 	Attempt int
 }
 
-// Claim is the claim of the item's current attempt.
+// claim is the claim of the item's current attempt.
 func (it Item[M]) claim() Claim {
 	ref := it.Message.JobRef()
 	return Claim{Partition: ref.Partition, JobID: ref.ID, Attempt: it.Attempt}

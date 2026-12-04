@@ -260,7 +260,7 @@ func TestRun_ReceiveWaitBeyondOneQueue_ErrorNamesThatQueue(t *testing.T) {
 }
 
 // A trigger kind of one registry and the same job kind in another can't share a queue.
-func TestRun_TriggerKindInAnotherRegistry_Rejected(t *testing.T) {
+func TestNew_TriggerKindInAnotherRegistry_Rejected(t *testing.T) {
 	f := newFixtureWith(t, worker.Options{}, []worker.Period{{Name: "hourly", Every: time.Hour}})
 	if err := f.reg.AddScheduledFunc("hourly", 0, func(context.Context, time.Time) error { return nil }); err != nil {
 		t.Fatal(err)
@@ -270,10 +270,10 @@ func TestRun_TriggerKindInAnotherRegistry_Rejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.deps.Queues[0].Registries = append(f.deps.Queues[0].Registries, other)
-	_, err := build(t.Context(), f.deps)
+	_, err := worker.New(f.deps)
 	want := "gobworker: queue jobs: job kind schedule:hourly is in two registries, as a job kind or a trigger kind"
 	if err == nil || err.Error() != want {
-		t.Errorf("Run() error = %v, want %s", err, want)
+		t.Errorf("New() error = %v, want %s", err, want)
 	}
 }
 
@@ -436,4 +436,98 @@ func TestRun_OpenQueue_EachBoundedByCallTimeout(t *testing.T) {
 			t.Errorf("time left on each OpenQueue context = %v, want %v", left, want)
 		}
 	})
+}
+
+// A job kind that is the trigger kind of a schedule in its own registry is refused before any I/O.
+func TestNew_TriggerKindInSameRegistry_Rejected(t *testing.T) {
+	f := newFixtureWith(t, worker.Options{}, []worker.Period{{Name: "hourly", Every: time.Hour}})
+	if err := f.reg.AddJob("schedule:hourly", worker.Spec[msg]{Handler: complete}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := worker.New(f.deps)
+	if want := "gobworker: job kind schedule:hourly is also the trigger kind of schedule hourly"; err == nil || err.Error() != want {
+		t.Errorf("New() error = %v, want %s", err, want)
+	}
+}
+
+// A job kind registered after New would be missing from the routes Trigger and Rerun use.
+func TestRun_JobKindAddedAfterNew_Rejected(t *testing.T) {
+	f := newFixture(t)
+	l, err := worker.New(f.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.reg.AddJob("export", worker.Spec[msg]{Handler: complete}); err != nil {
+		t.Fatal(err)
+	}
+	err = worker.Start(t.Context(), l)
+	if want := "gobworker: job kinds or schedules were registered after New"; err == nil || err.Error() != want {
+		t.Errorf("Run() error = %v, want %s", err, want)
+	}
+}
+
+// A long scheduled task registered after New is held to the unit kind check of New.
+func TestRun_UnitKindOnNoQueueAddedAfterNew_Rejected(t *testing.T) {
+	f := newFixtureWith(t, worker.Options{}, []worker.Period{{Name: "hourly", Every: time.Hour}})
+	l, err := worker.New(f.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.reg.AddScheduledJobs("hourly", "nowhere", func(context.Context, time.Time) ([]worker.Unit[msg], error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	err = worker.Start(t.Context(), l)
+	if want := "gobworker: schedule hourly sends units of job kind nowhere, which no queue handles"; err == nil || err.Error() != want {
+		t.Errorf("Run() error = %v, want %s", err, want)
+	}
+}
+
+// New keeps its own copy of Deps.Queues, so a later change by the caller doesn't reach Run.
+func TestRun_QueuesChangedAfterNew_OpensQueuesGivenToNew(t *testing.T) {
+	f := newFixture(t)
+	var opened []string
+	f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) {
+		opened = append(opened, name)
+		return f.queue, nil
+	}
+	l, err := worker.New(f.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.deps.Queues[0].Name = "other"
+	if err := worker.Start(t.Context(), l); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"jobs"}; !slices.Equal(opened, want) {
+		t.Errorf("opened %v, want %v", opened, want)
+	}
+}
+
+// After a failed start, the next one opens only the queues that failed.
+func TestRun_StartRetried_OpensOnlyFailedQueues(t *testing.T) {
+	f := newFixture(t)
+	f.deps.Queues = threeQueues(f)
+	var opened []string
+	fail := true
+	f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) {
+		opened = append(opened, name)
+		if name == "reports" && fail {
+			fail = false
+			return nil, errBoom
+		}
+		return f.queue, nil
+	}
+	l, err := worker.New(f.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.Start(t.Context(), l); err == nil {
+		t.Fatal("first Start() error = nil")
+	}
+	if err := worker.Start(t.Context(), l); err != nil {
+		t.Fatalf("second Start() error = %v", err)
+	}
+	if want := []string{"imports", "reports", "events", "reports"}; !slices.Equal(opened, want) {
+		t.Errorf("opened %v, want %v", opened, want)
+	}
 }

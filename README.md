@@ -280,7 +280,7 @@ Rejected by `New`, which knows the options but opens nothing:
 
 - `Options` with a negative duration or count, or with a `Location` whose offset changes between 1970 and 2100
 - A `Deps.Queues` with no queue, a queue without a name or a registry, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes, or a job kind or a schedule on two queues
-- A job kind on one queue that is the trigger kind of a schedule on another
+- A job kind that is the trigger kind of a schedule, on its own queue or on another
 - Without `Deps.Dispatch`, a long scheduled task whose unit kind no queue handles
 - Missing dependencies
 
@@ -291,8 +291,9 @@ Rejected by `Run` and `Once` before they handle a message, once the queues are o
 - A job kind or short scheduled task whose lease, or a backoff step, is longer than the queue driver allows
 - `ReceiveWait` or `RedeliveryMax` beyond the queue driver's limits
 - `Spec.Protect` outside the protector's limits (ECS: 1 minute to 48 hours), trigger kinds included. Without a protector the limits are not checked
-- A listed schedule without a handler, and a job kind equal to the trigger kind of a scheduled task in another registry of its queue
+- A listed schedule without a handler
 - Periods without a `RunCodec`
+- Job kinds or schedules registered after `New`, which the routes of `Trigger` and `Rerun` would miss. `New` keeps its own copy of `Deps.Queues`; event subscriptions may still be added
 
 `Trigger` and `Rerun` reject a missing `RunCodec` and wrong arguments before they touch the store or the queue. `dynamostore.New` also rejects `Options` that `New` would reject.
 

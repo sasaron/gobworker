@@ -72,15 +72,6 @@ func (d *QueueDispatcher[M]) Dispatch(ctx context.Context, m M) error {
 	return nil
 }
 
-// seed records a queue the loop already opened, so that the first job for it opens nothing.
-func (d *QueueDispatcher[M]) seed(queue string, q Queue) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	o := &opening{ready: make(chan struct{}), q: q}
-	close(o.ready)
-	d.opened[queue] = o
-}
-
 // sender opens outside the lock, so a slow open holds up only the jobs for that queue, and each of
 // those waits no longer than its own context.
 func (d *QueueDispatcher[M]) sender(ctx context.Context, queue string) (Queue, error) {
@@ -113,8 +104,8 @@ func (d *QueueDispatcher[M]) sender(ctx context.Context, queue string) (Queue, e
 }
 
 // routes maps every job kind and trigger kind to its queue, and returns the job kinds apart.
-// Validate keeps a job kind or a schedule on one queue; a job kind that is another queue's trigger
-// kind needs opts to be seen.
+// Validate keeps a job kind or a schedule on one queue; a job kind that is a trigger kind needs opts
+// to be seen, on its own queue as on another.
 func (c config[M]) routes(opts Options) (all, jobs map[string]string, err error) {
 	if err := c.validate(); err != nil {
 		return nil, nil, err
@@ -132,8 +123,16 @@ func (c config[M]) routes(opts Options) (all, jobs map[string]string, err error)
 		for _, r := range q.Registries {
 			for _, name := range slices.Sorted(maps.Keys(r.periods)) {
 				kind := opts.TriggerPrefix + name
-				if other, ok := jobs[kind]; ok && other != q.Name {
+				other, ok := jobs[kind]
+				_, own := r.jobs[kind]
+				switch {
+				case !ok:
+				case other != q.Name:
 					return nil, nil, fmt.Errorf("gobworker: job kind %s on queue %s is the trigger kind of schedule %s on queue %s", kind, other, name, q.Name)
+				case own:
+					return nil, nil, fmt.Errorf("gobworker: job kind %s is also the trigger kind of schedule %s", kind, name)
+				default:
+					return nil, nil, fmt.Errorf("gobworker: queue %s: job kind %s is in two registries, as a job kind or a trigger kind", q.Name, kind)
 				}
 				all[kind] = q.Name
 			}

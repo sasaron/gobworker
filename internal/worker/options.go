@@ -48,7 +48,7 @@ type Options struct {
 	TriggerPrefix string
 }
 
-// WithDefaults fills zero fields with the library defaults.
+// withDefaults fills zero fields with the library defaults.
 func (o Options) withDefaults() Options {
 	if o.Lease == 0 {
 		o.Lease = DefaultLease
@@ -101,7 +101,7 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
-// Validate checks the options after defaults are applied.
+// validate checks the options after defaults are applied.
 func (o Options) validate() error {
 	o = o.withDefaults()
 	switch {
@@ -164,7 +164,7 @@ type Period struct {
 	Every time.Duration
 }
 
-// Validate requires a name of lowercase letters, digits and '-', and a period of whole minutes that divides a day.
+// validate requires a name of lowercase letters, digits and '-', and a period of whole minutes that divides a day.
 func (p Period) validate() error {
 	if !validName(p.Name) {
 		return fmt.Errorf("gobworker: schedule name %q is not lowercase letters, digits and '-'", p.Name)

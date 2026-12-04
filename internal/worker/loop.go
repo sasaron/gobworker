@@ -29,9 +29,9 @@ type Deps[M Message] struct {
 	// registries that handle them. They are read independently: no limit is shared across them and
 	// none is read first.
 	Queues []QueueConfig[M]
-	// OpenQueue opens a queue Queues names. Run and Once call it once per queue, and the default
-	// dispatcher on the first job for a queue; the context has a CallTimeout deadline and ends when
-	// OpenQueue returns.
+	// OpenQueue opens a queue Queues names. The loop calls it once per queue, on the first of Run,
+	// Once and a job the default dispatcher sends there, and again only after a failed call; the
+	// context has a CallTimeout deadline and ends when OpenQueue returns.
 	OpenQueue func(ctx context.Context, name string) (Queue, error)
 	// Store keeps the job items.
 	Store Store[M]
@@ -63,8 +63,10 @@ type Loop[M Message] struct {
 	deps                   Deps[M]
 	minProtect, maxProtect time.Duration
 	dispatch               func(ctx context.Context, m M) error
-	// queues is the default dispatcher, nil when Deps.Dispatch is set.
+	// queues opens and keeps every queue the loop reads or sends to; it is the dispatcher when
+	// Deps.Dispatch is nil.
 	queues  *QueueDispatcher[M]
+	routes  map[string]string
 	startMu sync.Mutex
 	lanes   []*lane[M]
 
@@ -131,6 +133,11 @@ func New[M Message](d Deps[M]) (*Loop[M], error) {
 	if err := opts.validate(); err != nil {
 		return nil, err
 	}
+	// Copies keep a caller's later change to the slices from reaching Run.
+	d.Queues = slices.Clone(d.Queues)
+	for i := range d.Queues {
+		d.Queues[i].Registries = slices.Clone(d.Queues[i].Registries)
+	}
 	cfg := config[M]{Queues: d.Queues}
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -192,11 +199,12 @@ func New[M Message](d Deps[M]) (*Loop[M], error) {
 		discarded:   discarded,
 		redelivered: redelivered,
 	}
+	l.routes = routes
+	l.queues = newQueueDispatcher(d.Service, d.Codec, func(ctx context.Context, name string) (Queue, error) {
+		return openQueue(ctx, d, name, opts.CallTimeout)
+	}, routes)
 	l.dispatch = d.Dispatch
 	if l.dispatch == nil {
-		l.queues = newQueueDispatcher(d.Service, d.Codec, func(ctx context.Context, name string) (Queue, error) {
-			return openQueue(ctx, d, name, opts.CallTimeout)
-		}, routes)
 		l.dispatch = l.queues.Dispatch
 	}
 	return l, nil
@@ -211,14 +219,12 @@ func (l *Loop[M]) start(ctx context.Context) error {
 		return nil
 	}
 	d := l.deps
-	queues, err := openQueues(ctx, d, l.opts.CallTimeout)
-	if err != nil {
+	if err := l.checkUnchanged(); err != nil {
 		return err
 	}
-	if l.queues != nil {
-		for i, qc := range d.Queues {
-			l.queues.seed(qc.Name, queues[i])
-		}
+	queues, err := openQueues(ctx, d, l.queues.sender)
+	if err != nil {
+		return err
 	}
 	lanes := make([]*lane[M], 0, len(d.Queues))
 	for i, qc := range d.Queues {
@@ -232,13 +238,31 @@ func (l *Loop[M]) start(ctx context.Context) error {
 	return nil
 }
 
+// checkUnchanged repeats the checks of New on the registries, which a caller may have added to
+// since: the routes New gave the dispatcher must still hold.
+func (l *Loop[M]) checkUnchanged() error {
+	routes, jobKinds, err := config[M]{Queues: l.deps.Queues}.routes(l.opts)
+	if err != nil {
+		return err
+	}
+	if !maps.Equal(routes, l.routes) {
+		return errors.New("gobworker: job kinds or schedules were registered after New")
+	}
+	if l.deps.Dispatch == nil {
+		return checkUnitKinds(l.deps.Queues, jobKinds)
+	}
+	return nil
+}
+
 // openQueues tries every queue so that one deploy reports all the missing ones, not just the first.
-func openQueues[M Message](ctx context.Context, d Deps[M], timeout time.Duration) ([]Queue, error) {
+// open keeps what it opened, so a queue that Trigger or Rerun opened, or that opened before another
+// failed, is not opened again.
+func openQueues[M Message](ctx context.Context, d Deps[M], open func(ctx context.Context, name string) (Queue, error)) ([]Queue, error) {
 	queues := make([]Queue, len(d.Queues))
 	var parts []string
 	var errs []any
 	for i, qc := range d.Queues {
-		q, err := openQueue(ctx, d, qc.Name, timeout)
+		q, err := open(ctx, qc.Name)
 		if err != nil {
 			parts = append(parts, "queue "+strings.ReplaceAll(qc.Name, "%", "%%")+": %w")
 			errs = append(errs, err)

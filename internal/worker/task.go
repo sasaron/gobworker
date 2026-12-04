@@ -62,7 +62,7 @@ func (s Spec[M]) withDefaults(o Options) Spec[M] {
 	return s
 }
 
-// Validate compares Protect with Timeout only when Timeout is set; AddJob does not fill it. Run
+// validate compares Protect with Timeout only when Timeout is set; AddJob does not fill it. Run
 // compares Protect with the default timeout, and with the queue and protector limits.
 func (s Spec[M]) validate() error {
 	if s.Handler == nil {
