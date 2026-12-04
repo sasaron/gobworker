@@ -136,7 +136,7 @@ status, err := store.Cancel(ctx, "t-1", "import-42", time.Now())
 
 ### Configuration
 
-`Deps.Config` says which queues a loop reads. Each `QueueConfig` has a name, a concurrency (zero means 1) and the registries that handle the queue's messages. `New` opens every queue through `Deps.OpenQueue` and checks each queue's job kinds against that queue's limits. A registry may serve several queues. A job sent to a queue whose registries lack its kind is kept until the dead-letter queue takes it. Units of a long scheduled task go to the queue its trigger job came from. Spans and metrics keep the one `Options.Prefix`.
+`Deps.Config` says which queues a loop reads. Each `QueueConfig` has a name, a concurrency (zero means 1) and the registries that handle the queue's messages. `New` opens every queue through `Deps.OpenQueue`, refuses to start if any can't be opened, and checks each queue's job kinds against that queue's limits. A registry may serve several queues. A job sent to a queue whose registries lack its kind is kept until the dead-letter queue takes it. Units of a long scheduled task go to the queue its trigger job came from. Spans and metrics keep the one `Options.Prefix`.
 
 ```go
 config := gobworker.Config[Job]{Queues: []gobworker.QueueConfig[Job]{
@@ -282,7 +282,7 @@ Rejected by `New`, which knows the options and the drivers:
 - A listed schedule without a handler, and a job kind equal to the trigger kind of a scheduled task
 - Periods without a `RunCodec`, and long scheduled tasks without `IDs`
 - A `Config` with no queue, a queue without a name or a registry, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, or registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes. `Config.Validate` checks these alone
-- A queue that `Deps.OpenQueue` can't open
+- Queues that `Deps.OpenQueue` can't open, such as missing ones. `New` tries every configured queue, each within `Options.CallTimeout`, and names all that failed in one error
 - Missing dependencies
 
 `Trigger` and `Rerun` reject missing dependencies and wrong arguments before they touch the store or the queue. `Trigger` and `dynamostore.New` also reject `Options` that `New` would reject.

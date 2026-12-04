@@ -2,6 +2,7 @@ package gobworker_test
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -208,8 +209,9 @@ func TestNew_OpenQueueFails_Rejected(t *testing.T) {
 	f := newFixture(t)
 	f.deps.OpenQueue = func(context.Context, string) (gobworker.Queue, error) { return nil, errBoom }
 	_, err := gobworker.New(t.Context(), f.deps)
-	if err == nil || err.Error() != "gobworker: can't open queue jobs: "+errBoom.Error() {
-		t.Errorf("New() error = %v, want gobworker: can't open queue jobs: %v", err, errBoom)
+	want := "gobworker: can't open queues jobs\nqueue jobs: boom"
+	if err == nil || err.Error() != want || !errors.Is(err, errBoom) {
+		t.Errorf("New() error = %q, want %q wrapping errBoom", err, want)
 	}
 }
 
@@ -218,8 +220,9 @@ func TestNew_OpenQueueReturnsNil_Rejected(t *testing.T) {
 	f := newFixture(t)
 	f.deps.OpenQueue = func(context.Context, string) (gobworker.Queue, error) { return nil, nil }
 	_, err := gobworker.New(t.Context(), f.deps)
-	if err == nil || err.Error() != "gobworker: OpenQueue returned no queue for jobs" {
-		t.Errorf("New() error = %v, want gobworker: OpenQueue returned no queue for jobs", err)
+	want := "gobworker: can't open queues jobs\nqueue jobs: OpenQueue returned no queue"
+	if err == nil || err.Error() != want {
+		t.Errorf("New() error = %q, want %q", err, want)
 	}
 }
 
@@ -293,5 +296,49 @@ func TestLoop_ExactKeyInLaterRegistry_BeatsPrefix(t *testing.T) {
 	f.once(t.Context(), 1)
 	if !slices.Equal(got, []string{"exact"}) {
 		t.Errorf("handled by %v, want [exact]", got)
+	}
+}
+
+// errMissing stands for a driver's "no such queue" error.
+var errMissing = errors.New("no such queue")
+
+// New refuses to start when configured queues are missing, and names every one of them, after trying
+// every queue in the configuration.
+func TestNew_MissingQueues_RejectedWithEveryName(t *testing.T) {
+	f := newFixture(t)
+	f.deps.Config = threeQueues(f)
+	var opened []string
+	f.deps.OpenQueue = func(_ context.Context, name string) (gobworker.Queue, error) {
+		opened = append(opened, name)
+		if name == "imports" || name == "events" {
+			return nil, errMissing
+		}
+		return f.queue, nil
+	}
+	l, err := gobworker.New(t.Context(), f.deps)
+	want := "gobworker: can't open queues imports, events\nqueue imports: no such queue\nqueue events: no such queue"
+	if l != nil || err == nil || err.Error() != want || !errors.Is(err, errMissing) {
+		t.Errorf("New() = %v, %q, want no loop and %q wrapping errMissing", l, err, want)
+	}
+	if want := []string{"imports", "reports", "events"}; !slices.Equal(opened, want) {
+		t.Errorf("opened = %v, want %v", opened, want)
+	}
+}
+
+// Each OpenQueue call is bounded by Options.CallTimeout.
+func TestNew_OpenQueue_BoundedByCallTimeout(t *testing.T) {
+	f := newFixture(t)
+	f.deps.Options.CallTimeout = 3 * time.Second
+	var left time.Duration
+	f.deps.OpenQueue = func(ctx context.Context, _ string) (gobworker.Queue, error) {
+		deadline, _ := ctx.Deadline()
+		left = time.Until(deadline)
+		return f.queue, nil
+	}
+	if _, err := gobworker.New(t.Context(), f.deps); err != nil {
+		t.Fatal(err)
+	}
+	if left <= 0 || left > 3*time.Second {
+		t.Errorf("time left on OpenQueue's context = %v, want up to 3s", left)
 	}
 }

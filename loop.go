@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -146,9 +147,13 @@ func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
 	if d.Protector != nil {
 		protect = d.Protector.Limits()
 	}
+	queues, err := openQueues(ctx, d, opts.CallTimeout)
+	if err != nil {
+		return nil, err
+	}
 	lanes := make([]*lane[M], 0, len(d.Config.Queues))
-	for _, qc := range d.Config.Queues {
-		ln, err := newLane(ctx, d, qc, opts, protect, logger)
+	for i, qc := range d.Config.Queues {
+		ln, err := newLane(d, qc, queues[i], opts, protect, logger)
 		if err != nil {
 			return nil, err
 		}
@@ -172,14 +177,38 @@ func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
 	}, nil
 }
 
-func newLane[M Message](ctx context.Context, d Deps[M], qc QueueConfig[M], opts Options, protect ProtectLimits, logger *slog.Logger) (*lane[M], error) {
-	q, err := d.OpenQueue(ctx, qc.Name)
-	if err != nil {
-		return nil, fmt.Errorf("gobworker: can't open queue %s: %w", qc.Name, err)
+// openQueues opens every configured queue before any is used, so that a missing one stops the loop
+// from starting and every one that can't be opened is reported, not just the first.
+func openQueues[M Message](ctx context.Context, d Deps[M], timeout time.Duration) ([]Queue, error) {
+	queues := make([]Queue, len(d.Config.Queues))
+	var names []string
+	var errs []error
+	for i, qc := range d.Config.Queues {
+		q, err := callValue(ctx, timeout, func(ctx context.Context) (Queue, error) { return d.OpenQueue(ctx, qc.Name) })
+		if err == nil && q == nil {
+			err = errors.New("OpenQueue returned no queue")
+		}
+		if err != nil {
+			names = append(names, qc.Name)
+			errs = append(errs, fmt.Errorf("queue %s: %w", qc.Name, err))
+			continue
+		}
+		queues[i] = q
 	}
-	if q == nil {
-		return nil, fmt.Errorf("gobworker: OpenQueue returned no queue for %s", qc.Name)
+	if len(names) > 0 {
+		head := fmt.Errorf("gobworker: can't open queues %s", strings.Join(names, ", "))
+		return nil, errors.Join(append([]error{head}, errs...)...)
 	}
+	return queues, nil
+}
+
+func callValue[T any](ctx context.Context, timeout time.Duration, fn func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return fn(ctx)
+}
+
+func newLane[M Message](d Deps[M], qc QueueConfig[M], q Queue, opts Options, protect ProtectLimits, logger *slog.Logger) (*lane[M], error) {
 	jobs, err := laneJobs(qc, q, opts, d.Service, d.Codec, d.RunCodec, d.IDs, logger)
 	if err != nil {
 		return nil, err
