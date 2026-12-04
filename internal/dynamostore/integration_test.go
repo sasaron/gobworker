@@ -98,7 +98,7 @@ func TestTable_ExpiresAt_Integration(t *testing.T) {
 	if _, ok := raw()["expires_at"]; ok {
 		t.Error("a running item has expires_at")
 	}
-	if _, err := tb.Fail(t.Context(), it.Claim(), "boom", true, worker.DefaultMaxErrors, now); err != nil {
+	if _, err := tb.Fail(t.Context(), worker.ClaimOf(it), "boom", true, worker.DefaultMaxErrors, now); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := raw()["expires_at"].(*types.AttributeValueMemberN)

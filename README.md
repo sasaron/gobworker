@@ -20,6 +20,16 @@ A job message creates a job item, which the worker holds with a lease while the 
 go get github.com/sasaron/gobworker
 ```
 
+The packages to import are under `pkg/`:
+
+- `github.com/sasaron/gobworker/pkg/gobworker`: the loop, the registry and the interfaces
+- `github.com/sasaron/gobworker/pkg/dynamostore`: job items in Amazon DynamoDB
+- `github.com/sasaron/gobworker/pkg/sqsqueue`: Amazon SQS queues
+- `github.com/sasaron/gobworker/pkg/ecsprotect`: Amazon ECS task scale-in protection
+- `github.com/sasaron/gobworker/pkg/memstore` and `github.com/sasaron/gobworker/pkg/memqueue`: in-memory drivers for tests
+
+Their types are aliases of the implementation under `internal/`, whose doc comments describe the fields and methods.
+
 ## Usage
 
 The library is generic over your job message type. The type tells the library its partition (for example a tenant), job ID and kind; a `Codec` turns queue bodies into messages and back, and an `ItemCodec` turns messages into stored fields. A service with scheduled tasks or reruns also gives a `RunCodec`, which builds the jobs the library starts itself: triggers, units of long scheduled tasks and reruns.
@@ -93,27 +103,45 @@ if err != nil {
 return loop.Run(ctx)
 ```
 
-A scheduler (for example a cron task) starts the same binary with `schedule <name> [<scheduled time> [--attempt <n>]]`, and `gobworker.Trigger` sends the job that runs the task once. `gobworker.Rerun` sends a failed job of a kind marked `Rerunnable` again under a new job ID. Both send through a `Dispatcher`. `gobworker.NewDispatcher` on the loop's `Config` sends each job to the queue that handles its kind, and opens that queue on the first job, so a command refused by its checks touches no queue:
+A scheduler (for example a cron task) starts the same binary with `schedule <name> [<scheduled time> [--attempt <n>]]`, and `gobworker.Trigger` sends the job that runs the task once. `gobworker.Rerun` sends a failed job of a kind marked `Rerunnable` again under a new job ID. Both send through a `Dispatcher`, an interface with one method, `Dispatch(ctx, m)`. Open the queue inside `Dispatch` rather than before, so a command refused by its checks touches no queue:
 
 ```go
-dispatch, err := gobworker.NewDispatcher("reports", d.Config, opts, codec{},
-	func(ctx context.Context, name string) (gobworker.Sender, error) {
-		return sqsqueue.Resolve(ctx, sqsClient, name)
-	})
-if err != nil {
-	return err
+// dispatcher sends every job to the service's one queue, opening it on the first job.
+type dispatcher struct {
+	client *sqs.Client
+	mu     sync.Mutex
+	queue  *sqsqueue.Queue
 }
+
+func (d *dispatcher) Dispatch(ctx context.Context, j Job) error {
+	body, err := codec{}.Encode("reports", j)
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if d.queue == nil {
+		d.queue, err = sqsqueue.Resolve(ctx, d.client, "jobs")
+	}
+	q := d.queue
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return q.Send(ctx, body, 0)
+}
+
+dispatch := &dispatcher{client: sqsClient}
 err = gobworker.Trigger(ctx, os.Args[1:], gobworker.TriggerEnv[Job]{
 	Service: "reports", Periods: periods, Options: opts, RunCodec: runCodec{}, IDs: ids{}, Store: store,
 	Dispatcher: dispatch,
 })
 ```
 
-A `Dispatcher` is an interface with one method, `Dispatch(ctx, m)`, so a caller can write jobs through its own outbox instead. Set `Deps.Dispatcher` to send the units of long scheduled tasks the same way; when it is nil, the loop sends each unit to the queue that handles its kind.
+A dispatcher may route by kind to several queues, or write jobs through the caller's own outbox. Set `Deps.Dispatcher` to send the units of long scheduled tasks the same way; when it is nil, the loop sends each unit to the queue that handles its kind.
 
 ### Sending jobs
 
-Build the message and send it through the dispatcher, which picks the queue that handles its kind:
+Build the message and send it through the dispatcher:
 
 ```go
 return dispatch.Dispatch(ctx, Job{Tenant: "t-1", ID: "import-42", Kind: "import", Payload: p})
@@ -153,7 +181,7 @@ Here `events` holds only event subscriptions; `imports` and `reports` hold the j
 
 ### Options
 
-Build one `Options` value and pass the same one to the loop (`Deps.Options`), the store driver (`dynamostore.New`), `Trigger` (`TriggerEnv.Options`) and `NewDispatcher`. Zero fields take these defaults, and negative durations and counts are rejected. `New` fills the `Spec` fields left zero from `Deps.Options`.
+Build one `Options` value and pass the same one to the loop (`Deps.Options`), the store driver (`dynamostore.New`), and `Trigger` (`TriggerEnv.Options`). Zero fields take these defaults, and negative durations and counts are rejected. `New` fills the `Spec` fields left zero from `Deps.Options`.
 
 | Field | Default |
 | --- | --- |
@@ -284,7 +312,7 @@ Rejected by `New`, which knows the options and the drivers:
 - `Spec.Protect` outside the protector's limits (ECS: 1 minute to 48 hours), trigger kinds included. Without a protector the limits are not checked
 - A listed schedule without a handler, and a job kind equal to the trigger kind of a scheduled task
 - Periods without a `RunCodec`, and long scheduled tasks without `IDs`
-- A `Config` with no queue, a queue without a name or a registry, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes, or a job kind or a schedule on two queues. `Config.Validate` checks these alone
+- A `Config` with no queue, a queue without a name or a registry, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes, or a job kind or a schedule on two queues
 - A job kind on one queue that is the trigger kind of a schedule on another
 - Without `Deps.Dispatcher`, a long scheduled task whose unit kind no queue handles
 - Queues that `Deps.OpenQueue` can't open, such as missing ones when the opener checks that they exist (`sqsqueue.Resolve` does). `New` tries every configured queue, each within `Options.CallTimeout`, and names all that failed in one error
@@ -303,7 +331,7 @@ Rejected at run time, on each message:
 go vet ./...
 go test ./...
 go test -race -short ./...
-GOBWORKER_AWS_ENDPOINT=http://localhost:4566 go test ./dynamostore ./sqsqueue
+GOBWORKER_AWS_ENDPOINT=http://localhost:4566 go test ./internal/dynamostore ./internal/sqsqueue
 golangci-lint run
 ```
 

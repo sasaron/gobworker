@@ -312,7 +312,7 @@ func failPermanent(f *fixture) {
 	m := NewMsg()
 	it := f.take(m, t0)
 	at := t0.Add(time.Minute)
-	got, err := f.store.Fail(t.Context(), it.Claim(), "unreadable", true, worker.DefaultMaxErrors, at)
+	got, err := f.store.Fail(t.Context(), worker.ClaimOf(it), "unreadable", true, worker.DefaultMaxErrors, at)
 	if err != nil {
 		t.Fatalf("Fail() error = %v", err)
 	}
@@ -325,7 +325,7 @@ func failPermanent(f *fixture) {
 	if _, err := f.store.Cancel(t.Context(), canceling.Tenant, canceling.ID, t0); err != nil {
 		t.Fatalf("Cancel() error = %v", err)
 	}
-	got, err = f.store.Fail(t.Context(), it.Claim(), "unreadable", true, worker.DefaultMaxErrors, at)
+	got, err = f.store.Fail(t.Context(), worker.ClaimOf(it), "unreadable", true, worker.DefaultMaxErrors, at)
 	if err != nil {
 		t.Fatalf("Fail() while canceling error = %v", err)
 	}
@@ -341,10 +341,10 @@ func finalizingFailAndRetake(f *fixture) {
 	m := NewMsg()
 	it := f.take(m, t0)
 	at := t0.Add(time.Minute)
-	if err := f.store.Finalize(t.Context(), it.Claim(), lease, at); err != nil {
+	if err := f.store.Finalize(t.Context(), worker.ClaimOf(it), lease, at); err != nil {
 		t.Fatalf("Finalize() error = %v", err)
 	}
-	got, err := f.store.Fail(t.Context(), it.Claim(), "can't put", false, worker.DefaultMaxErrors, at)
+	got, err := f.store.Fail(t.Context(), worker.ClaimOf(it), "can't put", false, worker.DefaultMaxErrors, at)
 	if err != nil || got.Status != worker.StatusFinalizing || got.Failures != 1 {
 		t.Fatalf("Fail() while finalizing = %+v, %v", got, err)
 	}
@@ -355,10 +355,10 @@ func finalizingFailAndRetake(f *fixture) {
 	if retaken.Status != worker.StatusRunning || retaken.Attempt != 2 || retaken.Failures != 1 {
 		t.Errorf("retaken item = %+v", retaken)
 	}
-	if err := f.store.Finalize(t.Context(), retaken.Claim(), lease, at.Add(time.Minute)); err != nil {
+	if err := f.store.Finalize(t.Context(), worker.ClaimOf(retaken), lease, at.Add(time.Minute)); err != nil {
 		t.Fatalf("Finalize() after retake error = %v", err)
 	}
-	got, err = f.store.Fail(t.Context(), retaken.Claim(), "unreadable", true, worker.DefaultMaxErrors, at.Add(time.Minute))
+	got, err = f.store.Fail(t.Context(), worker.ClaimOf(retaken), "unreadable", true, worker.DefaultMaxErrors, at.Add(time.Minute))
 	if err != nil || got.Status != worker.StatusFailed || got.Failures != 2 {
 		t.Errorf("permanent failure while finalizing = %+v, %v", got, err)
 	}
@@ -369,7 +369,7 @@ func retakeExpiredFinalizing(f *fixture) {
 	t := f.t
 	m := NewMsg()
 	it := f.take(m, t0)
-	if err := f.store.Finalize(t.Context(), it.Claim(), lease, t0); err != nil {
+	if err := f.store.Finalize(t.Context(), worker.ClaimOf(it), lease, t0); err != nil {
 		t.Fatalf("Finalize() error = %v", err)
 	}
 	after := t0.Add(lease + time.Second)
@@ -382,7 +382,7 @@ func retakeExpiredFinalizing(f *fixture) {
 
 	other := NewMsg()
 	it = f.take(other, t0)
-	if err := f.store.Finalize(t.Context(), it.Claim(), lease, t0); err != nil {
+	if err := f.store.Finalize(t.Context(), worker.ClaimOf(it), lease, t0); err != nil {
 		t.Fatalf("Finalize() error = %v", err)
 	}
 	got, err := f.store.Retake(t.Context(), f.get(other), true, worker.DefaultMaxErrors, lease, after)
@@ -484,10 +484,10 @@ func cancel(f *fixture) {
 		t.Fatal(err)
 	}
 	seen := f.get(m)
-	if err := f.store.CancelExpired(t.Context(), seen.Claim(), t0.Add(time.Minute)); !errors.Is(err, worker.ErrConflict) {
+	if err := f.store.CancelExpired(t.Context(), worker.ClaimOf(seen), t0.Add(time.Minute)); !errors.Is(err, worker.ErrConflict) {
 		t.Errorf("CancelExpired() under lease error = %v, want ErrConflict", err)
 	}
-	if err := f.store.CancelExpired(t.Context(), seen.Claim(), t0.Add(lease+time.Second)); err != nil {
+	if err := f.store.CancelExpired(t.Context(), worker.ClaimOf(seen), t0.Add(lease+time.Second)); err != nil {
 		t.Fatalf("CancelExpired() error = %v", err)
 	}
 	if got := f.get(m); got.Status != worker.StatusCanceled || got.Attempt != it.Attempt {

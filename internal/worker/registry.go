@@ -53,7 +53,7 @@ func NewRegistry[M Message](periods ...Period) *Registry[M] {
 	return r
 }
 
-// AddJob keeps s as given and returns the errors Spec.Validate finds. Checks that need Options or
+// AddJob keeps s as given and returns the errors the checks of s alone find. Checks that need Options or
 // the drivers are left to New.
 func (r *Registry[M]) AddJob(kind string, s Spec[M]) error {
 	if kind == "" {
@@ -62,7 +62,7 @@ func (r *Registry[M]) AddJob(kind string, s Spec[M]) error {
 	if _, ok := r.jobs[kind]; ok {
 		return fmt.Errorf("gobworker: job kind %s registered twice", kind)
 	}
-	if err := s.Validate(); err != nil {
+	if err := s.validate(); err != nil {
 		return fmt.Errorf("gobworker: job kind %s: %w", kind, err)
 	}
 	r.jobs[kind] = s
@@ -122,7 +122,7 @@ func (r *Registry[M]) subscriber(key string) (Subscriber, bool) {
 
 // AddScheduledFunc adds a short scheduled task. The name must be in the list given to NewRegistry.
 func (r *Registry[M]) AddScheduledFunc(name string, s ScheduledFunc) error {
-	if err := s.Validate(); err != nil {
+	if err := s.validate(); err != nil {
 		return fmt.Errorf("gobworker: schedule %s: %w", name, err)
 	}
 	if err := r.checkSchedule(name); err != nil {
@@ -134,7 +134,7 @@ func (r *Registry[M]) AddScheduledFunc(name string, s ScheduledFunc) error {
 
 // AddScheduledJobs adds a long scheduled task. It shares names with AddScheduledFunc.
 func (r *Registry[M]) AddScheduledJobs(name string, s ScheduledJobs[M]) error {
-	if err := s.Validate(); err != nil {
+	if err := s.validate(); err != nil {
 		return fmt.Errorf("gobworker: schedule %s: %w", name, err)
 	}
 	if err := r.checkSchedule(name); err != nil {
@@ -149,7 +149,7 @@ func (r *Registry[M]) checkSchedule(name string) error {
 	if !ok {
 		return fmt.Errorf("gobworker: schedule %s is not in the list", name)
 	}
-	if err := p.Validate(); err != nil {
+	if err := p.validate(); err != nil {
 		return fmt.Errorf("gobworker: schedule %s: %w", name, err)
 	}
 	_, short := r.scheduledFuncs[name]
@@ -218,7 +218,7 @@ func (r *Registry[M]) loopJobs(opts Options, service string, dispatch Dispatcher
 	jobs := make(map[string]Spec[M], len(r.jobs)+len(r.periods))
 	for kind, s := range r.jobs {
 		s = s.withDefaults(opts)
-		if err := s.Validate(); err != nil {
+		if err := s.validate(); err != nil {
 			return nil, fmt.Errorf("gobworker: job kind %s: %w", kind, err)
 		}
 		jobs[kind] = s

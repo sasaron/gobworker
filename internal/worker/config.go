@@ -32,7 +32,7 @@ type QueueConfig[M Message] struct {
 // and at least one registry. Registries of one queue must not share a job kind, a period name, an
 // event key or overlapping event key prefixes, since either could take the message. A job kind or a
 // schedule must not be on two queues, since the jobs the library sends would have two destinations.
-func (c Config[M]) Validate() error {
+func (c Config[M]) validate() error {
 	if len(c.Queues) == 0 {
 		return errors.New("gobworker: no queues configured")
 	}

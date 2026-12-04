@@ -19,7 +19,7 @@ type ScheduledFunc struct {
 }
 
 // Validate requires a handler and rejects a negative lease.
-func (s ScheduledFunc) Validate() error {
+func (s ScheduledFunc) validate() error {
 	if s.Handler == nil {
 		return errors.New("gobworker: no schedule handler")
 	}
@@ -50,7 +50,7 @@ type ScheduledJobs[M Message] struct {
 }
 
 // Validate requires a kind and a unit lister.
-func (s ScheduledJobs[M]) Validate() error {
+func (s ScheduledJobs[M]) validate() error {
 	switch {
 	case s.Kind == "":
 		return errors.New("gobworker: long scheduled task has no kind")

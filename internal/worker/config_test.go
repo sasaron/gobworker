@@ -180,7 +180,7 @@ func TestConfig_Validate_Rejects(t *testing.T) {
 		}, "gobworker: schedule hourly is on queues a and b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := worker.Config[msg]{Queues: tc.queues(t)}.Validate()
+			err := worker.ValidateConfig(worker.Config[msg]{Queues: tc.queues(t)})
 			if err == nil || err.Error() != tc.want {
 				t.Errorf("Validate() error = %v, want %s", err, tc.want)
 			}
@@ -192,7 +192,7 @@ func TestConfig_Validate_Rejects(t *testing.T) {
 func TestConfig_EventRegistryOnSeveralQueues_Accepted(t *testing.T) {
 	one := []*worker.Registry[msg]{worker.NewRegistry[msg]()}
 	c := worker.Config[msg]{Queues: []worker.QueueConfig[msg]{{Name: "a", Registries: one}, {Name: "b", Registries: one}}}
-	if err := c.Validate(); err != nil {
+	if err := worker.ValidateConfig(c); err != nil {
 		t.Errorf("Validate() error = %v, want nil", err)
 	}
 }

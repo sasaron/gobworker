@@ -47,8 +47,8 @@ func Trigger[M Message](ctx context.Context, args []string, e TriggerEnv[M]) err
 		return errors.New("gobworker: missing trigger dependencies")
 	}
 	e.Clock, e.Logger = orClock(e.Clock), orLogger(e.Logger)
-	opts := e.Options.WithDefaults()
-	if err := opts.Validate(); err != nil {
+	opts := e.Options.withDefaults()
+	if err := opts.validate(); err != nil {
 		return err
 	}
 	req, err := parseTrigger(args)
@@ -130,7 +130,7 @@ func parseTrigger(args []string) (triggerRequest, error) {
 func lookupPeriod(periods []Period, name string) (Period, error) {
 	for _, p := range periods {
 		if p.Name == name {
-			return p, p.Validate()
+			return p, p.validate()
 		}
 	}
 	return Period{}, fmt.Errorf("gobworker: schedule %s is not in the list", name)
@@ -168,7 +168,7 @@ func checkNotFinished[M Message](ctx context.Context, e TriggerEnv[M], opts Opti
 	if err != nil {
 		return err
 	}
-	if it.Status.Terminal() {
+	if it.Status.terminal() {
 		return fmt.Errorf("%w: %s at %s attempt %d is %s", ErrFinished, p.Name, opts.format(at), attempt, it.Status)
 	}
 	return nil

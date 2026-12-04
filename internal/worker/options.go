@@ -50,7 +50,7 @@ type Options struct {
 }
 
 // WithDefaults fills zero fields with the library defaults.
-func (o Options) WithDefaults() Options {
+func (o Options) withDefaults() Options {
 	if o.Lease == 0 {
 		o.Lease = DefaultLease
 	}
@@ -103,8 +103,8 @@ func (o Options) WithDefaults() Options {
 }
 
 // Validate checks the options after defaults are applied.
-func (o Options) Validate() error {
-	o = o.WithDefaults()
+func (o Options) validate() error {
+	o = o.withDefaults()
 	switch {
 	case o.Lease < 0:
 		return fmt.Errorf("gobworker: lease %v is negative", o.Lease)
@@ -172,7 +172,7 @@ type Period struct {
 }
 
 // Validate requires a name of lowercase letters, digits and '-', and a period of whole minutes that divides a day.
-func (p Period) Validate() error {
+func (p Period) validate() error {
 	if !validName(p.Name) {
 		return fmt.Errorf("gobworker: schedule name %q is not lowercase letters, digits and '-'", p.Name)
 	}
@@ -214,4 +214,12 @@ func validName(v string) bool {
 		}
 	}
 	return true
+}
+
+// ResolveOptions checks o and fills its zero fields with the library defaults, for the stores.
+func ResolveOptions(o Options) (Options, error) {
+	if err := o.validate(); err != nil {
+		return Options{}, err
+	}
+	return o.withDefaults(), nil
 }

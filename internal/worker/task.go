@@ -66,7 +66,7 @@ func (s Spec[M]) withDefaults(o Options) Spec[M] {
 
 // Validate compares Protect with Timeout only when Timeout is set; AddJob does not fill it. New
 // compares Protect with the default timeout, and with the queue and protector limits.
-func (s Spec[M]) Validate() error {
+func (s Spec[M]) validate() error {
 	if s.Handler == nil {
 		return errors.New("gobworker: no handler")
 	}
@@ -111,7 +111,7 @@ type Task[M Message] struct {
 
 // NewTask builds the task of one take; the loop does this, and tests of handlers do too.
 func NewTask[M Message](it Item[M], lease time.Duration, r Recorder, stop <-chan struct{}, c Clock) *Task[M] {
-	return &Task[M]{Message: it.Message, Claim: it.Claim(), lease: lease, recorder: r, stop: stop, clock: c}
+	return &Task[M]{Message: it.Message, Claim: it.claim(), lease: lease, recorder: r, stop: stop, clock: c}
 }
 
 // Stopping closes on the stop signal.

@@ -14,7 +14,8 @@ import (
 
 func noop(context.Context, *worker.Task[msg]) error { return nil }
 
-func TestSpec_Validate(t *testing.T) {
+// AddJob refuses a Spec that fails its checks.
+func TestRegistry_AddJob_ChecksSpec(t *testing.T) {
 	for name, tc := range map[string]struct {
 		spec worker.Spec[msg]
 		ok   bool
@@ -31,8 +32,8 @@ func TestSpec_Validate(t *testing.T) {
 		"negative backoff":             {worker.Spec[msg]{Handler: noop, Backoff: []time.Duration{-time.Second}}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := tc.spec.Validate(); (err == nil) != tc.ok {
-				t.Errorf("Validate() error = %v, want ok=%v", err, tc.ok)
+			if err := worker.NewRegistry[msg]().AddJob("import", tc.spec); (err == nil) != tc.ok {
+				t.Errorf("AddJob() error = %v, want ok=%v", err, tc.ok)
 			}
 		})
 	}

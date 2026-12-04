@@ -43,8 +43,8 @@ func NewDispatcher[M Message](service string, c Config[M], opts Options, codec C
 	if service == "" || codec == nil || open == nil {
 		return nil, errors.New("gobworker: missing dispatcher dependencies")
 	}
-	opts = opts.WithDefaults()
-	if err := opts.Validate(); err != nil {
+	opts = opts.withDefaults()
+	if err := opts.validate(); err != nil {
 		return nil, err
 	}
 	routes, _, err := c.routes(opts)
@@ -114,7 +114,7 @@ func (d *QueueDispatcher[M]) sender(ctx context.Context, queue string) (Sender, 
 // Validate keeps a job kind or a schedule on one queue; a job kind that is another queue's trigger
 // kind needs opts to be seen.
 func (c Config[M]) routes(opts Options) (all, jobs map[string]string, err error) {
-	if err := c.Validate(); err != nil {
+	if err := c.validate(); err != nil {
 		return nil, nil, err
 	}
 	jobs = map[string]string{}

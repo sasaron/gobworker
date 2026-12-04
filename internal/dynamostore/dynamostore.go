@@ -39,10 +39,10 @@ func New[M worker.Message](api API, table string, codec worker.ItemCodec[M], opt
 	if api == nil || table == "" || codec == nil {
 		return nil, errors.New("dynamostore: missing API, table name or codec")
 	}
-	if err := opts.Validate(); err != nil {
+	opts, err := worker.ResolveOptions(opts)
+	if err != nil {
 		return nil, err
 	}
-	opts = opts.WithDefaults()
 	return &Table[M]{api: api, name: table, codec: codec, loc: opts.Location, retention: opts.Retention}, nil
 }
 
@@ -194,7 +194,7 @@ func (t *Table[M]) Retake(ctx context.Context, seen worker.Item[M], countFailure
 		in.ExpressionAttributeValues[":next"] = num(int64(seen.Attempt + 1))
 		in.ExpressionAttributeValues[":leaseUntil"] = str(t.formatTime(now.Add(lease)))
 	}
-	c := seen.Claim()
+	c := worker.ClaimOf(seen)
 	out, err := t.update(ctx, c.Partition, c.JobID, in)
 	if err != nil {
 		return worker.Item[M]{}, err

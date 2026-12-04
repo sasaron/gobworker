@@ -4,8 +4,16 @@ Go library for long-running jobs and event handlers on a message queue, with job
 
 ## Rules
 
-- Subpackages import only the root `gobworker` package, the standard library and external modules. Never a sibling package.
-- The root package does not import AWS modules. Queue limits (delay, visibility, receive wait) and protection limits come from the drivers through `Queue.Limits` and `Protector.Limits`, not from constants in the root package.
+- Code lives under `internal/`; `pkg/` is what callers import. The module root has no package.
+- `internal/worker` imports only the standard library and external modules other than AWS.
+- `internal/<driver>` (`dynamostore`, `sqsqueue`, `ecsprotect`, `memqueue`, `memstore`) imports only `internal/worker`, the standard library and external modules. Never another driver.
+- `internal/storetest` imports only `internal/worker`, the standard library and external modules. Only driver tests import it.
+- `pkg/gobworker` imports only `internal/worker` and the standard library.
+- `pkg/<driver>` imports only `internal/<driver>` of the same name, `pkg/gobworker`, the standard library and external modules. Tests under `pkg/` may also import other `pkg/` packages.
+- Nothing under `internal/` imports `pkg/`.
+- `pkg/` holds only type aliases, constants, variables and functions that call `internal/` in one statement: no logic. Export there only what callers need, plus the types that appear in those declarations.
+- An alias exposes every exported method and field of its type, so methods callers don't need stay unexported in `internal/`. Drivers reach such behavior through package functions of `internal/worker` that `pkg/` does not forward.
+- `internal/worker` and `pkg/gobworker` do not import AWS modules. Queue limits (delay, visibility, receive wait) and protection limits come from the drivers through `Queue.Limits` and `Protector.Limits`, not from constants in `internal/worker`.
 - What users and their dashboards read is fixed by tests with literal values: DynamoDB attribute names and time strings, telemetry names and values, log keys. Changing one is a breaking change.
 - Tests follow https://github.com/mavka-ai/unit-tests-skills: one behavior per test, names `TestUnit_Condition_Outcome`, literal expected values, public API first.
 - Tests do not call `time.Sleep`. Use `testing/synctest` or a fake clock. No tests that race goroutines against each other.

@@ -117,11 +117,11 @@ func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
 		return nil, errors.New("gobworker: missing dependencies")
 	}
 	clock, logger := orClock(d.Clock), orLogger(d.Logger)
-	opts := d.Options.WithDefaults()
-	if err := opts.Validate(); err != nil {
+	opts := d.Options.withDefaults()
+	if err := opts.validate(); err != nil {
 		return nil, err
 	}
-	if err := d.Config.Validate(); err != nil {
+	if err := d.Config.validate(); err != nil {
 		return nil, err
 	}
 	n := newNames(opts.Prefix)
@@ -611,7 +611,7 @@ func (l *Loop[M]) claim(ctx context.Context, d *delivery[M], m M, spec Spec[M]) 
 		d.retry(ctx, "can't read the job item", "error", err)
 		return Item[M]{}, false
 	}
-	if it.Status.Terminal() {
+	if it.Status.terminal() {
 		d.ack(ctx)
 		return it, false
 	}
@@ -624,7 +624,7 @@ func (l *Loop[M]) claim(ctx context.Context, d *delivery[M], m M, spec Spec[M]) 
 		return l.retake(ctx, d, it, spec.MaxErrors, lease, now)
 	}
 	cctx, cancel := context.WithTimeout(ctx, l.opts.CallTimeout)
-	err = l.store.CancelExpired(cctx, it.Claim(), now)
+	err = l.store.CancelExpired(cctx, it.claim(), now)
 	cancel()
 	if err != nil {
 		d.retry(ctx, "can't finish the cancellation", "error", err)
@@ -648,7 +648,7 @@ func (l *Loop[M]) retake(ctx context.Context, d *delivery[M], seen Item[M], maxE
 		// The job span is sent only when the handler returns, which a job that keeps dying never does.
 		l.markJob(ctx, "worker.job.lease_expired", l.names.leaseExpired, seen.Message)
 	}
-	if it.Status.Terminal() {
+	if it.Status.terminal() {
 		d.terminated(it.Status)
 		d.logger.WarnContext(ctx, "failures reached the limit", "failures", it.Failures, "partition", seen.Message.JobRef().Partition)
 		d.ack(ctx)
@@ -674,7 +674,7 @@ type jobRun[M Message] struct {
 
 func (l *Loop[M]) run(ctx context.Context, d *delivery[M], spec Spec[M], it Item[M]) {
 	d.logger = d.logger.With("attempt", it.Attempt)
-	jr := &jobRun[M]{l: l, d: d, spec: spec, claim: it.Claim(), extending: true, overdueAt: it.CreatedAt.Add(spec.Timeout)}
+	jr := &jobRun[M]{l: l, d: d, spec: spec, claim: it.claim(), extending: true, overdueAt: it.CreatedAt.Add(spec.Timeout)}
 	hctx := l.codec.Context(context.WithoutCancel(ctx), it.Message)
 	d.extend(hctx, it.LeaseUntil)
 	l.protect(hctx, jr)
@@ -717,7 +717,7 @@ func (jr *jobRun[M]) tick(ctx context.Context) {
 		return
 	}
 	switch {
-	case cur.Status.Terminal():
+	case cur.Status.terminal():
 		if cur.Attempt == jr.claim.Attempt {
 			jr.d.terminated(cur.Status)
 		}
@@ -773,7 +773,7 @@ func (jr *jobRun[M]) finished(ctx context.Context) {
 		jr.d.retry(ctx, "can't read the job item", "error", err)
 		return
 	}
-	if !cur.Status.Terminal() {
+	if !cur.Status.terminal() {
 		jr.d.keep(ctx, "handler returned without a terminal item", "status", cur.Status)
 		return
 	}
@@ -803,7 +803,7 @@ func (jr *jobRun[M]) failed(ctx context.Context, cause error) {
 	}
 	jr.d.logger.WarnContext(ctx, "job handler failed", "failures", cur.Failures, "error", cause)
 	switch {
-	case cur.Status.Terminal():
+	case cur.Status.terminal():
 		jr.d.terminated(cur.Status)
 		jr.d.ack(ctx)
 	case cur.Status == StatusCanceling:

@@ -35,7 +35,7 @@ func Rerun[M Message](ctx context.Context, e RerunEnv[M], partition, jobID strin
 	if e.Service == "" || len(e.Config.Queues) == 0 || e.RunCodec == nil || e.IDs == nil || e.Store == nil || e.Dispatcher == nil {
 		return errors.New("gobworker: missing rerun dependencies")
 	}
-	if err := e.Config.Validate(); err != nil {
+	if err := e.Config.validate(); err != nil {
 		return err
 	}
 	if err := ValidateKey(partition, jobID); err != nil {

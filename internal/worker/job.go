@@ -87,7 +87,7 @@ const (
 )
 
 // Terminal reports whether the job has ended.
-func (s Status) Terminal() bool {
+func (s Status) terminal() bool {
 	switch s {
 	case StatusSucceeded, StatusFailed, StatusCanceled:
 		return true
@@ -140,7 +140,7 @@ type Claim struct {
 }
 
 // Claim is the claim of the item's current attempt.
-func (it Item[M]) Claim() Claim {
+func (it Item[M]) claim() Claim {
 	ref := it.Message.JobRef()
 	return Claim{Partition: ref.Partition, JobID: ref.ID, Attempt: it.Attempt}
 }
@@ -190,3 +190,6 @@ var (
 	// ErrFinished is returned by Trigger for a scheduled run that already reached a terminal status.
 	ErrFinished = errors.New("gobworker: scheduled run already finished")
 )
+
+// ClaimOf is the claim of the item's current attempt, for the stores.
+func ClaimOf[M Message](it Item[M]) Claim { return it.claim() }
