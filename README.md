@@ -138,7 +138,7 @@ status, err := store.Cancel(ctx, "t-1", "import-42", time.Now())
 
 ### Configuration
 
-`Deps.Queues` says which queues a loop reads. Each `QueueConfig` has a name, a concurrency (zero means 1) and the registries that handle the queue's messages. `Run` and `Once` open every queue through `Deps.OpenQueue`, refuse to start if any can't be opened, and check each queue's job kinds against that queue's limits. A missing queue is found only when the opener checks that it exists: `sqsqueue.Resolve` does, `sqsqueue.New` with a URL does not. A job kind or a schedule is on one queue only, so the jobs the library sends have one destination; a registry with only event subscriptions may serve several queues. A job sent to a queue whose registries lack its kind is kept until the dead-letter queue takes it. Units of a long scheduled task go to the queue that handles their kind. Spans and metrics keep the one `Options.Prefix`.
+`Deps.Queues` says which queues a loop reads. Each `QueueConfig` has a name, a concurrency (zero means 1) and the registries, or parts of registries, that handle the queue's messages. `Run` and `Once` open every queue through `Deps.OpenQueue`, refuse to start if any can't be opened, and check each queue's job kinds against that queue's limits. A missing queue is found only when the opener checks that it exists: `sqsqueue.Resolve` does, `sqsqueue.New` with a URL does not. A job kind or a schedule is on one queue only, so the jobs the library sends have one destination; a registry with only event subscriptions may serve several queues. A job sent to a queue whose registries lack its kind is kept until the dead-letter queue takes it. Units of a long scheduled task go to the queue that handles their kind. Spans and metrics keep the one `Options.Prefix`.
 
 ```go
 queues := []gobworker.QueueConfig[Job]{
@@ -149,6 +149,17 @@ queues := []gobworker.QueueConfig[Job]{
 ```
 
 Here `events` holds only event subscriptions; `imports` and `reports` hold the job kinds and schedules of their queue.
+
+A queue may take part of a registry through `Parts`, so one registry can be split over several queues:
+
+```go
+queues := []gobworker.QueueConfig[Job]{
+	{Name: "job-long", Concurrency: 4, Parts: []gobworker.Part[Job]{{Registry: reg, Jobs: []string{"import"}}}},
+	{Name: "event", Concurrency: 16, Parts: []gobworker.Part[Job]{{Registry: reg, Jobs: []string{"plan"}, Schedules: []string{"daily"}, Events: true}}},
+}
+```
+
+Every job kind and schedule of a registry listed in `Parts` must be on some queue. Its event subscriptions may be on several queues or on none.
 
 `Run` starts as many workers on a queue as its concurrency. Each worker receives one message and handles it to the end, so a queue never handles more than its concurrency, and a queue whose workers are busy with long jobs does not hold up the others. Handlers, subscribers, the codecs, `Now` and `Rand` are then called from several goroutines at once. `Once` handles one message and refuses a loop of several queues.
 
@@ -280,6 +291,7 @@ Rejected by `New`, which knows the options but opens nothing:
 
 - `Options` with a negative duration or count, or with a `Location` whose offset changes between 1970 and 2100
 - A `Deps.Queues` with no queue, a queue without a name or a registry, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes, or a job kind or a schedule on two queues
+- A part with no registry, one that takes nothing, or one that names a job kind or schedule its registry lacks or names one twice; a registry listed twice for a queue, whole or as a part; a job kind or schedule of a registry listed in `Parts` that no queue takes
 - A job kind that is the trigger kind of a schedule, on its own queue or on another
 - Without `Deps.Dispatch`, a long scheduled task whose unit kind no queue handles
 - Missing dependencies

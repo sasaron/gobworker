@@ -175,13 +175,13 @@ func runItem[M Message](ctx context.Context, e triggerEnv[M], opts Options, p Pe
 	return e.Store.Get(gctx, ref.Partition, ref.ID)
 }
 
-// periods are the periods of every registry the loop reads, in configuration order.
+// periods are the periods of every schedule the loop's queues handle, in configuration order.
 func (l *Loop[M]) periods() []Period {
 	var ps []Period
 	for _, q := range l.deps.Queues {
-		for _, r := range q.Registries {
-			for _, name := range slices.Sorted(maps.Keys(r.periods)) {
-				ps = append(ps, r.periods[name])
+		for _, s := range q.selections() {
+			for _, name := range slices.Sorted(maps.Keys(s.periods)) {
+				ps = append(ps, s.periods[name])
 			}
 		}
 	}
