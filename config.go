@@ -19,8 +19,7 @@ type Config[M Message] struct {
 type QueueConfig[M Message] struct {
 	// Name is passed to Deps.OpenQueue.
 	Name string
-	// Concurrency is how many of the queue's messages are handled at once; zero means 1. With a
-	// Deps.Protector, the queues together may handle only one.
+	// Concurrency is how many of the queue's messages are handled at once; zero means 1.
 	Concurrency int
 	// Registries handle the queue's messages. A registry may serve several queues. A job whose kind
 	// none of them has is kept until the dead-letter queue takes it.
@@ -95,15 +94,6 @@ func (q QueueConfig[M]) validate() error {
 		}
 	}
 	return nil
-}
-
-// slots is how many messages the queues allow in handling at once.
-func (c Config[M]) slots() int {
-	n := 0
-	for _, q := range c.Queues {
-		n += max(q.Concurrency, 1)
-	}
-	return n
 }
 
 // lane is one configured queue as the loop reads it.

@@ -146,7 +146,7 @@ config := gobworker.Config[Job]{Queues: []gobworker.QueueConfig[Job]{
 }}
 ```
 
-`Run` starts as many workers on a queue as its concurrency. Each worker receives one message and handles it to the end, so a queue never handles more than its concurrency, and a queue whose workers are busy with long jobs does not hold up the others. Handlers, subscribers, the codecs, `Clock` and `Rand` are then called from several goroutines at once. `Once` handles one message and refuses a loop of several queues. With a `Deps.Protector`, the queues together may handle only one message at a time for now; `New` rejects more.
+`Run` starts as many workers on a queue as its concurrency. Each worker receives one message and handles it to the end, so a queue never handles more than its concurrency, and a queue whose workers are busy with long jobs does not hold up the others. Handlers, subscribers, the codecs, `Clock` and `Rand` are then called from several goroutines at once. `Once` handles one message and refuses a loop of several queues.
 
 ### Options
 
@@ -211,7 +211,7 @@ The queue needs:
 
 ### ecsprotect
 
-Sets ECS task scale-in protection while a job runs. Protection does not stop Fargate task retirement or Spot interruption; see [ecsprotect/README.md](ecsprotect/README.md).
+Sets ECS task scale-in protection while any job runs, and removes it when the last one ends. Protection does not stop Fargate task retirement or Spot interruption; see [ecsprotect/README.md](ecsprotect/README.md).
 
 ## Stopping
 
@@ -248,7 +248,6 @@ What the library promises and requires, whatever the drivers:
 
 - Delivery is at least once. A message can be handled twice, so handlers must be idempotent
 - `Options.Location` must have a fixed offset. A location whose offset changes between 1970 and 2100 is rejected, including one that has since dropped daylight saving time. Stores compare lease times as strings
-- With a `Deps.Protector`, the queues together may handle only one message at a time; `New` rejects more. One protection can't yet tell when the last of several running jobs ends
 - With a concurrency above 1 or several queues, handlers, subscribers, the codecs, `Clock` and `Rand` must be safe for concurrent use
 - A job handler must checkpoint more often than its lease. Past the lease another worker takes the job over, and both run at the same time. A short scheduled task writes no checkpoint, so it must end within `ScheduledFunc.Lease` (`Options.Lease` when zero)
 - The queue needs a redrive policy and a visibility timeout longer than the longest subscriber, as under [sqsqueue](#sqsqueue)
@@ -284,7 +283,6 @@ Rejected by `New`, which knows the options and the drivers:
 - Periods without a `RunCodec`, and long scheduled tasks without `IDs`
 - A `Config` with no queue, a queue without a name or a registry, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, or registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes. `Config.Validate` checks these alone
 - A queue that `Deps.OpenQueue` can't open
-- A `Protector` with queues that together handle more than one message at a time
 - Missing dependencies
 
 `Trigger` and `Rerun` reject missing dependencies and wrong arguments before they touch the store or the queue. `Trigger` and `dynamostore.New` also reject `Options` that `New` would reject.

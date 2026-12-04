@@ -34,8 +34,7 @@ type Deps[M Message] struct {
 	RunCodec RunCodec[M]
 	// IDs is needed when a registry has long scheduled tasks.
 	IDs IDs
-	// Protector may be nil: then nothing is protected. With a Protector, the queues together may
-	// handle only one message at a time.
+	// Protector may be nil: then nothing is protected. It protects while any job runs.
 	Protector Protector
 	// Clock is the system clock when nil. Workers call it concurrently.
 	Clock Clock
@@ -65,8 +64,17 @@ type Loop[M Message] struct {
 	discarded   metric.Int64Counter
 	redelivered metric.Int64Counter
 
-	// protected stays true when unprotecting failed, so the loop unprotects again before the next receive.
-	protected bool
+	protection protection[M]
+}
+
+// protection is shared by the workers. Each running job that asks for protection holds a deadline,
+// its start plus Spec.Protect, and the process stays protected until the latest of them.
+type protection[M Message] struct {
+	mu    sync.Mutex
+	holds map[*jobRun[M]]time.Time
+	// until is the end of the protection last set, zero when unprotected. It stays set when
+	// unprotecting failed, so a worker unprotects again before its next receive.
+	until time.Time
 }
 
 const instrumentationName = "github.com/sasaron/gobworker"
@@ -95,8 +103,7 @@ func newNames(prefix string) names {
 }
 
 // New opens every configured queue and checks the job kinds of each, including the trigger kinds
-// of scheduled tasks, against that queue's and the protector's limits. With a Protector, it rejects
-// queues that together handle more than one message at a time.
+// of scheduled tasks, against that queue's and the protector's limits.
 func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
 	if d.Service == "" || d.OpenQueue == nil || d.Store == nil || d.Codec == nil {
 		return nil, errors.New("gobworker: missing dependencies")
@@ -138,10 +145,6 @@ func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
 	var protect ProtectLimits
 	if d.Protector != nil {
 		protect = d.Protector.Limits()
-		// One protected flag can't tell when the last of several running jobs ends.
-		if slots := d.Config.slots(); slots > 1 {
-			return nil, fmt.Errorf("gobworker: a Protector allows one message at a time in all, and the queues allow %d", slots)
-		}
 	}
 	lanes := make([]*lane[M], 0, len(d.Config.Queues))
 	for _, qc := range d.Config.Queues {
@@ -157,6 +160,7 @@ func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
 		store:       d.Store,
 		codec:       d.Codec,
 		protector:   d.Protector,
+		protection:  protection[M]{holds: map[*jobRun[M]]time.Time{}},
 		clock:       clock,
 		logger:      logger,
 		rand:        r,
@@ -598,7 +602,7 @@ func (l *Loop[M]) run(ctx context.Context, d *delivery[M], spec Spec[M], it Item
 	jr := &jobRun[M]{l: l, d: d, spec: spec, claim: it.Claim(), extending: true, overdueAt: it.CreatedAt.Add(spec.Timeout)}
 	hctx := l.codec.Context(context.WithoutCancel(ctx), it.Message)
 	d.extend(hctx, it.LeaseUntil)
-	l.protect(hctx, d.logger, spec)
+	l.protect(hctx, jr)
 
 	stop := make(chan struct{})
 	task := NewTask(it, spec.Lease, l.store, stop, l.clock)
@@ -650,13 +654,13 @@ func (jr *jobRun[M]) tick(ctx context.Context) {
 	case cur.LeaseUntil.Before(jr.l.clock.Now()):
 		jr.d.logger.ErrorContext(ctx, "lease expired and is not extended; stopping visibility extension")
 		jr.extending = false
-		jr.l.unprotect(ctx)
+		jr.l.release(ctx, jr)
 	default:
 		jr.d.extend(ctx, cur.LeaseUntil)
 		jr.overdue(ctx, cur)
 		// Not after the stop signal.
 		if !jr.stopping {
-			jr.l.protect(ctx, jr.d.logger, jr.spec)
+			jr.l.protect(ctx, jr)
 		}
 	}
 }
@@ -672,7 +676,7 @@ func (jr *jobRun[M]) overdue(ctx context.Context, cur Item[M]) {
 }
 
 func (jr *jobRun[M]) finish(ctx context.Context, err error) {
-	defer jr.l.unprotect(ctx)
+	defer jr.l.release(ctx, jr)
 	if jr.deleted {
 		return
 	}
@@ -767,25 +771,65 @@ func (l *Loop[M]) backoff(spec Spec[M], failures int) time.Duration {
 	return time.Duration(float64(spec.backoffAfter(failures)) * (0.9 + 0.2*l.rand()))
 }
 
-// protect does nothing when already protected. When refused, the job runs unprotected and the next tick retries.
-func (l *Loop[M]) protect(ctx context.Context, logger *slog.Logger, spec Spec[M]) {
-	if l.protected || spec.Protect == 0 || l.protector == nil {
+// protect adds jr's deadline on its first call and protects up to the latest deadline of the running
+// jobs, calling the protector only when that goes past the current protection. When refused, the
+// jobs run unprotected and the next heartbeat retries.
+func (l *Loop[M]) protect(ctx context.Context, jr *jobRun[M]) {
+	if jr.spec.Protect == 0 || l.protector == nil {
 		return
 	}
-	if err := l.protector.Protect(ctx, spec.Protect); err != nil {
-		logger.WarnContext(ctx, "can't set task protection; running unprotected", "error", err)
+	p := &l.protection
+	// The protector is called under the lock so that its state follows the order of the changes.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := l.clock.Now()
+	if _, ok := p.holds[jr]; !ok {
+		p.holds[jr] = now.Add(jr.spec.Protect)
+	}
+	var target time.Time
+	for _, t := range p.holds {
+		if t.After(target) {
+			target = t
+		}
+	}
+	if !target.After(p.until) {
 		return
 	}
-	l.protected = true
+	if err := l.protector.Protect(ctx, target.Sub(now)); err != nil {
+		jr.d.logger.WarnContext(ctx, "can't set task protection; running unprotected", "error", err)
+		return
+	}
+	p.until = target
 }
 
+// release drops jr's deadline and unprotects when no running job holds one.
+func (l *Loop[M]) release(ctx context.Context, jr *jobRun[M]) {
+	p := &l.protection
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.holds[jr]; !ok {
+		return
+	}
+	delete(p.holds, jr)
+	l.unprotectLocked(ctx)
+}
+
+// unprotect retries a failed unprotect once no job holds protection.
 func (l *Loop[M]) unprotect(ctx context.Context) {
-	if !l.protected {
+	p := &l.protection
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l.unprotectLocked(ctx)
+}
+
+func (l *Loop[M]) unprotectLocked(ctx context.Context) {
+	p := &l.protection
+	if len(p.holds) > 0 || p.until.IsZero() {
 		return
 	}
 	if err := l.protector.Unprotect(ctx); err != nil {
 		l.logger.WarnContext(ctx, "can't remove task protection; retrying later", "error", err)
 		return
 	}
-	l.protected = false
+	p.until = time.Time{}
 }

@@ -60,31 +60,6 @@ func TestOnce_SeveralQueues_Refused(t *testing.T) {
 	}
 }
 
-// Until running jobs are counted for task protection, a protector allows one message at a time in all.
-func TestNew_ProtectorWithSeveralSlots_Rejected(t *testing.T) {
-	f := newFixture(t)
-	f.deps.Config.Queues[0].Concurrency = 2
-	f.deps.Protector = &protector{}
-	_, err := gobworker.New(t.Context(), f.deps)
-	want := "gobworker: a Protector allows one message at a time in all, and the queues allow 2"
-	if err == nil || err.Error() != want {
-		t.Errorf("New() error = %v, want %s", err, want)
-	}
-}
-
-// The limit counts every queue: two queues of concurrency 1 are two messages at a time.
-func TestNew_ProtectorWithTwoQueues_Rejected(t *testing.T) {
-	f := newFixture(t)
-	regs := []*gobworker.Registry[msg]{f.reg}
-	f.deps.Config = gobworker.Config[msg]{Queues: []gobworker.QueueConfig[msg]{{Name: "a", Registries: regs}, {Name: "b", Registries: regs}}}
-	f.deps.Protector = &protector{}
-	_, err := gobworker.New(t.Context(), f.deps)
-	want := "gobworker: a Protector allows one message at a time in all, and the queues allow 2"
-	if err == nil || err.Error() != want {
-		t.Errorf("New() error = %v, want %s", err, want)
-	}
-}
-
 // A queue's events go to whichever of its registries subscribes to the key.
 func TestLoop_EventOfSecondRegistry_Handled(t *testing.T) {
 	f := newFixture(t, eventBody(t, "item.created", "a"))

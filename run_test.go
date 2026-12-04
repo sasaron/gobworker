@@ -314,3 +314,104 @@ func TestRun_ReceiveFails_EachWorkerWaitsOthersGoOn(t *testing.T) {
 		}
 	})
 }
+
+// Two overlapping jobs, the second started later: protection is extended to cover the second, held
+// when the first ends, and removed once when the second ends.
+func TestRun_OverlappingJobs_ProtectedUntilLastEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.deps.Config.Queues[0].Concurrency = 2
+		p := &protector{}
+		f.deps.Protector = p
+		ends := map[string]chan struct{}{"job-1": make(chan struct{}), "job-2": make(chan struct{})}
+		if err := f.reg.AddJob("import", gobworker.Spec[msg]{Protect: time.Hour, Timeout: time.Hour, Handler: func(ctx context.Context, task *gobworker.Task[msg]) error {
+			<-ends[task.Message.ID]
+			return complete(ctx, task)
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		send := func(id string) {
+			m := message()
+			m.ID = id
+			if err := f.queue.Send(t.Context(), []byte(jobBody(t, m)), 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		l := f.loop()
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- l.Run(ctx) }()
+
+		send("job-1")
+		synctest.Wait()
+		f.clock.set(t0.Add(time.Minute))
+		send("job-2")
+		synctest.Wait()
+		if got, want := p.list(), []string{"protect 1h0m0s", "protect 1h0m0s"}; !slices.Equal(got, want) {
+			t.Errorf("after both started: protector calls = %v, want %v", got, want)
+		}
+
+		close(ends["job-1"])
+		synctest.Wait()
+		if got, want := p.list(), []string{"protect 1h0m0s", "protect 1h0m0s"}; !slices.Equal(got, want) {
+			t.Errorf("after the first ended: protector calls = %v, want %v", got, want)
+		}
+
+		close(ends["job-2"])
+		synctest.Wait()
+		if got, want := p.list(), []string{"protect 1h0m0s", "protect 1h0m0s", "unprotect"}; !slices.Equal(got, want) {
+			t.Errorf("after the last ended: protector calls = %v, want %v", got, want)
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run() error = %v, want nil", err)
+		}
+	})
+}
+
+// A job whose deadline falls within the protection already set does not call the protector again.
+func TestRun_JobWithinProtection_NoSecondProtect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.deps.Config.Queues[0].Concurrency = 2
+		p := &protector{}
+		f.deps.Protector = p
+		end := make(chan struct{})
+		for kind, d := range map[string]time.Duration{"long": 2 * time.Hour, "short": time.Hour} {
+			if err := f.reg.AddJob(kind, gobworker.Spec[msg]{Protect: d, Timeout: d, Handler: func(ctx context.Context, task *gobworker.Task[msg]) error {
+				<-end
+				return complete(ctx, task)
+			}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		send := func(kind string) {
+			m := message()
+			m.ID, m.Kind = "job-"+kind, kind
+			if err := f.queue.Send(t.Context(), []byte(jobBody(t, m)), 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		l := f.loop()
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- l.Run(ctx) }()
+
+		send("long")
+		synctest.Wait()
+		send("short")
+		synctest.Wait()
+		if got, want := p.list(), []string{"protect 2h0m0s"}; !slices.Equal(got, want) {
+			t.Errorf("protector calls = %v, want %v", got, want)
+		}
+		close(end)
+		synctest.Wait()
+		if got, want := p.list(), []string{"protect 2h0m0s", "unprotect"}; !slices.Equal(got, want) {
+			t.Errorf("protector calls = %v, want %v", got, want)
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run() error = %v, want nil", err)
+		}
+	})
+}
