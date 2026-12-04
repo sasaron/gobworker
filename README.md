@@ -108,7 +108,7 @@ return loop.Run(ctx)
 
 A scheduler (for example a cron task) starts the same binary with `schedule <name> [<scheduled time> [--attempt <n>]]`, and `Loop.Trigger` sends the job that runs the task once. `Loop.Rerun(ctx, partition, jobID)` sends a failed job of a kind marked `Rerunnable` again under a new job ID. `New` opens nothing: `Run` and `Once` open the queues, and `Trigger` and `Rerun` open a queue only for the job they send, after every check has passed, so a command refused by its checks touches no queue. A scheduler process may build its registries with the periods alone, without handlers, so that it opens nothing the handlers need.
 
-By default `Trigger`, `Rerun` and the units of long scheduled tasks go to the queue whose registries handle the job's kind. Set `Deps.Dispatch` to route them yourself, for example through your own outbox.
+By default `Trigger`, `Rerun` and the units of long scheduled tasks go to the queue that takes the job's kind, through a whole registry or a part. Set `Deps.Dispatch` to route them yourself, for example through your own outbox.
 
 ### Sending jobs
 
@@ -138,7 +138,7 @@ status, err := store.Cancel(ctx, "t-1", "import-42", time.Now())
 
 ### Configuration
 
-`Deps.Queues` says which queues a loop reads. Each `QueueConfig` has a name, a concurrency (zero means 1) and the registries, or parts of registries, that handle the queue's messages. `Run` and `Once` open every queue through `Deps.OpenQueue`, refuse to start if any can't be opened, and check each queue's job kinds against that queue's limits. A missing queue is found only when the opener checks that it exists: `sqsqueue.Resolve` does, `sqsqueue.New` with a URL does not. A job kind or a schedule is on one queue only, so the jobs the library sends have one destination; a registry with only event subscriptions may serve several queues. A job sent to a queue whose registries lack its kind is kept until the dead-letter queue takes it. Units of a long scheduled task go to the queue that handles their kind. Spans and metrics keep the one `Options.Prefix`.
+`Deps.Queues` says which queues a loop reads. Each `QueueConfig` has a name, a concurrency (zero means 1) and the registries, or parts of registries, that handle the queue's messages. `Run` and `Once` open every queue through `Deps.OpenQueue`, refuse to start if any can't be opened, and check each queue's job kinds against that queue's limits. A missing queue is found only when the opener checks that it exists: `sqsqueue.Resolve` does, `sqsqueue.New` with a URL does not. A job kind or a schedule is on one queue only, so the jobs the library sends have one destination; a registry with only event subscriptions may serve several queues. A job sent to a queue that does not take its kind is kept until the dead-letter queue takes it. Units of a long scheduled task go to the queue that handles their kind. Spans and metrics keep the one `Options.Prefix`.
 
 ```go
 queues := []gobworker.QueueConfig[Job]{
@@ -165,7 +165,7 @@ Every job kind and schedule of a registry listed in `Parts` must be on some queu
 
 ### Options
 
-Build one `Options` value and pass the same one to the loop (`Deps.Options`) and the store driver (`dynamostore.New`). Zero fields take these defaults, and negative durations and counts are rejected. `New` fills the `Spec` fields left zero from `Deps.Options`.
+Build one `Options` value and pass the same one to the loop (`Deps.Options`) and the store driver (`dynamostore.New`). Zero fields take these defaults, and negative durations and counts are rejected. `Run` and `Once` fill the `Spec` fields left zero from `Deps.Options`; `Registry.Spec` still returns them as registered.
 
 | Field | Default |
 | --- | --- |
@@ -186,7 +186,7 @@ Build one `Options` value and pass the same one to the loop (`Deps.Options`) and
 | `Prefix` | `gobworker` |
 | `TriggerPrefix` | `schedule:` |
 
-`ReceiveWait` is the long-polling wait of one receive; zero takes the default, so short polling cannot be chosen, and `sqsqueue` rounds a wait under a second up to one. `ReceiveRetry` is the wait after a failed receive. `RedeliveryBase` doubles per receive up to `RedeliveryMax` for a message kept after a transient failure. `CallTimeout` bounds each store and queue call the loop makes itself, the `Finalize` and `Finish` of the scheduled-task handlers, each `Dispatch` of a unit, each `OpenQueue` call, and the calls of `Trigger` and `Rerun`; calls a handler makes through `Task` use the handler's context.
+`ReceiveWait` is the long-polling wait of one receive; zero takes the default, so short polling cannot be chosen, and `sqsqueue` rounds a wait up to whole seconds, so a wait under a second becomes one. `ReceiveRetry` is the wait after a failed receive. `RedeliveryBase` doubles per receive up to `RedeliveryMax` for a message kept after a transient failure. `CallTimeout` bounds each store and queue call the loop makes itself, the `Finalize` and `Finish` of the scheduled-task handlers, each `Dispatch` of a unit, each `OpenQueue` call, and the calls of `Trigger` and `Rerun`; calls a handler makes through `Task` use the handler's context.
 
 ### Telemetry
 
