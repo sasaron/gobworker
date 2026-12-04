@@ -12,22 +12,21 @@ import (
 // TriggerEnv is what Trigger needs. Trigger runs in the scheduler process, which opens only the
 // store and the queue.
 type TriggerEnv[M Message] struct {
-	// Service is passed to IDs and Codec.Encode.
+	// Service is passed to IDs. Dispatcher encodes the job under its own service.
 	Service string
 	// Periods is the same list the service's registry takes.
 	Periods []Period
 	// Options must be the value passed to the loop's Deps.Options.
 	Options Options
-	// Codec writes the trigger job.
-	Codec Codec[M]
 	// RunCodec builds the trigger job.
 	RunCodec RunCodec[M]
 	// IDs derives the trigger job's ID.
 	IDs IDs
 	// Store is read to refuse finished runs, after the arguments are checked.
 	Store Getter[M]
-	// Queue opens the queue, only after every check passes, so wrong arguments touch no queue.
-	Queue func(ctx context.Context) (Sender, error)
+	// Dispatcher sends the trigger job, only after every check passes, so wrong arguments touch no
+	// queue. NewDispatcher on the loop's Config sends it to the queue of the schedule's registry.
+	Dispatcher Dispatcher[M]
 	// Clock is the system clock when nil.
 	Clock Clock
 	// Logger is slog.Default() when nil.
@@ -44,7 +43,7 @@ func IsTrigger(args []string) bool {
 // come and must not be terminal (a failed run may be retried with --attempt); otherwise a manual run
 // would be silently dropped, or a future run would drop the regular one under the same job ID.
 func Trigger[M Message](ctx context.Context, args []string, e TriggerEnv[M]) error {
-	if e.Service == "" || e.Codec == nil || e.RunCodec == nil || e.IDs == nil || e.Store == nil || e.Queue == nil {
+	if e.Service == "" || e.RunCodec == nil || e.IDs == nil || e.Store == nil || e.Dispatcher == nil {
 		return errors.New("gobworker: missing trigger dependencies")
 	}
 	e.Clock, e.Logger = orClock(e.Clock), orLogger(e.Logger)
@@ -89,17 +88,7 @@ func Trigger[M Message](ctx context.Context, args []string, e TriggerEnv[M]) err
 		return err
 	}
 	ref := m.JobRef()
-	body, err := e.Codec.Encode(e.Service, m)
-	if err != nil {
-		return err
-	}
-	sctx, cancel := context.WithTimeout(ctx, opts.CallTimeout)
-	defer cancel()
-	q, err := e.Queue(sctx)
-	if err != nil {
-		return fmt.Errorf("gobworker: can't open the queue for schedule %s: %w", p.Name, err)
-	}
-	if err := q.Send(sctx, body, 0); err != nil {
+	if err := call(ctx, opts.CallTimeout, func(ctx context.Context) error { return e.Dispatcher.Dispatch(ctx, m) }); err != nil {
 		return fmt.Errorf("gobworker: can't send schedule %s: %w", p.Name, err)
 	}
 	e.Logger.InfoContext(ctx, "sent scheduled task", "schedule", p.Name, "scheduled_at", opts.format(at),

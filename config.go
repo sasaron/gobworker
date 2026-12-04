@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -21,14 +22,16 @@ type QueueConfig[M Message] struct {
 	Name string
 	// Concurrency is how many of the queue's messages are handled at once; zero means 1.
 	Concurrency int
-	// Registries handle the queue's messages. A registry may serve several queues. A job whose kind
-	// none of them has is kept until the dead-letter queue takes it.
+	// Registries handle the queue's messages. A job kind or a schedule is on one queue only, so a
+	// registry serves several queues only when it has neither. A job whose kind none of the
+	// registries has is kept until the dead-letter queue takes it.
 	Registries []*Registry[M]
 }
 
 // Validate requires at least one queue, each with a unique name, a concurrency that is not negative
 // and at least one registry. Registries of one queue must not share a job kind, a period name, an
-// event key or overlapping event key prefixes, since either could take the message.
+// event key or overlapping event key prefixes, since either could take the message. A job kind or a
+// schedule must not be on two queues, since the jobs the library sends would have two destinations.
 func (c Config[M]) Validate() error {
 	if len(c.Queues) == 0 {
 		return errors.New("gobworker: no queues configured")
@@ -44,6 +47,29 @@ func (c Config[M]) Validate() error {
 		seen[q.Name] = true
 		if err := q.validate(); err != nil {
 			return fmt.Errorf("gobworker: queue %s: %w", q.Name, err)
+		}
+	}
+	return c.validateDestinations()
+}
+
+// validateDestinations gives every job kind and schedule one queue, so that the jobs the library
+// sends itself have one destination.
+func (c Config[M]) validateDestinations() error {
+	kinds, periods := map[string]string{}, map[string]string{}
+	for _, q := range c.Queues {
+		for _, r := range q.Registries {
+			for _, kind := range slices.Sorted(maps.Keys(r.jobs)) {
+				if other, ok := kinds[kind]; ok && other != q.Name {
+					return fmt.Errorf("gobworker: job kind %s is on queues %s and %s", kind, other, q.Name)
+				}
+				kinds[kind] = q.Name
+			}
+			for _, name := range slices.Sorted(maps.Keys(r.periods)) {
+				if other, ok := periods[name]; ok && other != q.Name {
+					return fmt.Errorf("gobworker: schedule %s is on queues %s and %s", name, other, q.Name)
+				}
+				periods[name] = q.Name
+			}
 		}
 	}
 	return nil
@@ -96,6 +122,18 @@ func (q QueueConfig[M]) validate() error {
 	return nil
 }
 
+// spec finds the job kind in the registries of any queue.
+func (c Config[M]) spec(kind string) (Spec[M], bool) {
+	for _, q := range c.Queues {
+		for _, r := range q.Registries {
+			if s, ok := r.jobs[kind]; ok {
+				return s, true
+			}
+		}
+	}
+	return Spec[M]{}, false
+}
+
 // lane is one configured queue as the loop reads it.
 type lane[M Message] struct {
 	name        string
@@ -106,12 +144,12 @@ type lane[M Message] struct {
 	concurrency int
 }
 
-// laneJobs merges the job kinds of the lane's registries. Units of long scheduled tasks are sent to
-// the queue their trigger job came from.
-func laneJobs[M Message](q QueueConfig[M], queue Queue, opts Options, service string, c Codec[M], rc RunCodec[M], ids IDs, logger *slog.Logger) (map[string]Spec[M], error) {
+// laneJobs merges the job kinds of the lane's registries. Units of long scheduled tasks go through
+// dispatch.
+func laneJobs[M Message](q QueueConfig[M], dispatch Dispatcher[M], opts Options, service string, rc RunCodec[M], ids IDs, logger *slog.Logger) (map[string]Spec[M], error) {
 	jobs := map[string]Spec[M]{}
 	for _, r := range q.Registries {
-		rj, err := r.loopJobs(opts, service, queue, c, rc, ids, logger)
+		rj, err := r.loopJobs(opts, service, dispatch, rc, ids, logger)
 		if err != nil {
 			return nil, err
 		}

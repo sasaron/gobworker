@@ -93,32 +93,33 @@ if err != nil {
 return loop.Run(ctx)
 ```
 
-A scheduler (for example a cron task) starts the same binary with `schedule <name> [<scheduled time> [--attempt <n>]]`, and `gobworker.Trigger` sends the job that runs the task once. `gobworker.Rerun` sends a failed job of a kind marked `Rerunnable` again under a new job ID. Both check their arguments before they read the store, and open the queue through a function only after every check passes, so a wrong command touches no queue:
+A scheduler (for example a cron task) starts the same binary with `schedule <name> [<scheduled time> [--attempt <n>]]`, and `gobworker.Trigger` sends the job that runs the task once. `gobworker.Rerun` sends a failed job of a kind marked `Rerunnable` again under a new job ID. Both send through a `Dispatcher`. `gobworker.NewDispatcher` on the loop's `Config` sends each job to the queue that handles its kind, and opens that queue on the first job, so a command refused by its checks touches no queue:
 
 ```go
-err := gobworker.Trigger(ctx, os.Args[1:], gobworker.TriggerEnv[Job]{
-	Service: "reports", Periods: periods, Options: opts, Codec: codec{}, RunCodec: runCodec{}, IDs: ids{}, Store: store,
-	Queue: func(ctx context.Context) (gobworker.Sender, error) {
-		return sqsqueue.Resolve(ctx, sqs.NewFromConfig(cfg), "jobs")
-	},
+dispatch, err := gobworker.NewDispatcher("reports", d.Config, opts, codec{},
+	func(ctx context.Context, name string) (gobworker.Sender, error) {
+		return sqsqueue.Resolve(ctx, sqsClient, name)
+	})
+if err != nil {
+	return err
+}
+err = gobworker.Trigger(ctx, os.Args[1:], gobworker.TriggerEnv[Job]{
+	Service: "reports", Periods: periods, Options: opts, RunCodec: runCodec{}, IDs: ids{}, Store: store,
+	Dispatcher: dispatch,
 })
 ```
 
+A `Dispatcher` is an interface with one method, `Dispatch(ctx, m)`, so a caller can write jobs through its own outbox instead. Set `Deps.Dispatcher` to send the units of long scheduled tasks the same way; when it is nil, the loop sends each unit to the queue that handles its kind.
+
 ### Sending jobs
 
-There is no enqueue call. Build the message, write the body with your `Codec.Encode`, and send it on the queue the worker reads:
+Build the message and send it through the dispatcher, which picks the queue that handles its kind:
 
 ```go
-queue, err := sqsqueue.Resolve(ctx, sqs.NewFromConfig(cfg), "jobs")
-if err != nil {
-    return err
-}
-body, err := codec{}.Encode("reports", Job{Tenant: "t-1", ID: "import-42", Kind: "import", Payload: p})
-if err != nil {
-    return err
-}
-return queue.Send(ctx, body, 0)
+return dispatch.Dispatch(ctx, Job{Tenant: "t-1", ID: "import-42", Kind: "import", Payload: p})
 ```
+
+A service that writes jobs through its own outbox instead writes the body with `Codec.Encode` and sends it on that queue.
 
 The job ID is the unit of deduplication: a second request with the same ID finds the item and is dropped. This holds while the item exists, until the job ends and for `Retention` after.
 
@@ -136,21 +137,23 @@ status, err := store.Cancel(ctx, "t-1", "import-42", time.Now())
 
 ### Configuration
 
-`Deps.Config` says which queues a loop reads. Each `QueueConfig` has a name, a concurrency (zero means 1) and the registries that handle the queue's messages. `New` opens every queue through `Deps.OpenQueue`, refuses to start if any can't be opened, and checks each queue's job kinds against that queue's limits. A missing queue is found only when the opener checks that it exists: `sqsqueue.Resolve` does, `sqsqueue.New` with a URL does not. A registry may serve several queues. A job sent to a queue whose registries lack its kind is kept until the dead-letter queue takes it. Units of a long scheduled task go to the queue its trigger job came from. Spans and metrics keep the one `Options.Prefix`.
+`Deps.Config` says which queues a loop reads. Each `QueueConfig` has a name, a concurrency (zero means 1) and the registries that handle the queue's messages. `New` opens every queue through `Deps.OpenQueue`, refuses to start if any can't be opened, and checks each queue's job kinds against that queue's limits. A missing queue is found only when the opener checks that it exists: `sqsqueue.Resolve` does, `sqsqueue.New` with a URL does not. A job kind or a schedule is on one queue only, so the jobs the library sends have one destination; a registry with only event subscriptions may serve several queues. A job sent to a queue whose registries lack its kind is kept until the dead-letter queue takes it. Units of a long scheduled task go to the queue that handles their kind. Spans and metrics keep the one `Options.Prefix`.
 
 ```go
 config := gobworker.Config[Job]{Queues: []gobworker.QueueConfig[Job]{
 	{Name: "imports", Concurrency: 4, Registries: []*gobworker.Registry[Job]{imports}},
 	{Name: "reports", Concurrency: 1, Registries: []*gobworker.Registry[Job]{reports}},
-	{Name: "events", Concurrency: 8, Registries: []*gobworker.Registry[Job]{imports, reports}},
+	{Name: "events", Concurrency: 8, Registries: []*gobworker.Registry[Job]{events}},
 }}
 ```
+
+Here `events` holds only event subscriptions; `imports` and `reports` hold the job kinds and schedules of their queue.
 
 `Run` starts as many workers on a queue as its concurrency. Each worker receives one message and handles it to the end, so a queue never handles more than its concurrency, and a queue whose workers are busy with long jobs does not hold up the others. Handlers, subscribers, the codecs, `Clock` and `Rand` are then called from several goroutines at once. `Once` handles one message and refuses a loop of several queues.
 
 ### Options
 
-Build one `Options` value and pass the same one to the loop (`Deps.Options`), the store driver (`dynamostore.New`) and `Trigger` (`TriggerEnv.Options`). Zero fields take these defaults, and negative durations and counts are rejected. `New` fills the `Spec` fields left zero from `Deps.Options`.
+Build one `Options` value and pass the same one to the loop (`Deps.Options`), the store driver (`dynamostore.New`), `Trigger` (`TriggerEnv.Options`) and `NewDispatcher`. Zero fields take these defaults, and negative durations and counts are rejected. `New` fills the `Spec` fields left zero from `Deps.Options`.
 
 | Field | Default |
 | --- | --- |
@@ -171,7 +174,7 @@ Build one `Options` value and pass the same one to the loop (`Deps.Options`), th
 | `Prefix` | `gobworker` |
 | `TriggerPrefix` | `schedule:` |
 
-`ReceiveWait` is the long-polling wait of one receive; zero takes the default, so short polling cannot be chosen, and `sqsqueue` rounds a wait under a second up to one. `ReceiveRetry` is the wait after a failed receive. `RedeliveryBase` doubles per receive up to `RedeliveryMax` for a message kept after a transient failure. `CallTimeout` bounds each store and queue call the loop makes itself, the `Finalize`, `Finish` and unit sends of the scheduled-task handlers, each `OpenQueue` call of `New`, and the calls of `Trigger`; calls a handler makes through `Task` use the handler's context.
+`ReceiveWait` is the long-polling wait of one receive; zero takes the default, so short polling cannot be chosen, and `sqsqueue` rounds a wait under a second up to one. `ReceiveRetry` is the wait after a failed receive. `RedeliveryBase` doubles per receive up to `RedeliveryMax` for a message kept after a transient failure. `CallTimeout` bounds each store and queue call the loop makes itself, the `Finalize` and `Finish` of the scheduled-task handlers, each `Dispatch` of a unit, each `OpenQueue` call of `New`, and the calls of `Trigger`; calls a handler makes through `Task` use the handler's context.
 
 ### Telemetry
 
@@ -281,7 +284,9 @@ Rejected by `New`, which knows the options and the drivers:
 - `Spec.Protect` outside the protector's limits (ECS: 1 minute to 48 hours), trigger kinds included. Without a protector the limits are not checked
 - A listed schedule without a handler, and a job kind equal to the trigger kind of a scheduled task
 - Periods without a `RunCodec`, and long scheduled tasks without `IDs`
-- A `Config` with no queue, a queue without a name or a registry, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, or registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes. `Config.Validate` checks these alone
+- A `Config` with no queue, a queue without a name or a registry, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes, or a job kind or a schedule on two queues. `Config.Validate` checks these alone
+- A job kind on one queue that is the trigger kind of a schedule on another
+- Without `Deps.Dispatcher`, a long scheduled task whose unit kind no queue handles
 - Queues that `Deps.OpenQueue` can't open, such as missing ones when the opener checks that they exist (`sqsqueue.Resolve` does). `New` tries every configured queue, each within `Options.CallTimeout`, and names all that failed in one error
 - Missing dependencies
 

@@ -231,9 +231,15 @@ func (f *fixture) once(ctx context.Context, times int) {
 	}
 }
 
-// opened is a queue opener for Trigger and Rerun that counts nothing and never fails.
-func opened(q gobworker.Sender) func(context.Context) (gobworker.Sender, error) {
-	return func(context.Context) (gobworker.Sender, error) { return q, nil }
+// dispatcher sends every job to one queue, whatever its kind.
+type dispatcher struct{ q gobworker.Sender }
+
+func (d dispatcher) Dispatch(ctx context.Context, m msg) error {
+	body, err := codec{service: service}.Encode(service, m)
+	if err != nil {
+		return err
+	}
+	return d.q.Send(ctx, body, 0)
 }
 
 // deleted lists the IDs of deleted messages.

@@ -38,7 +38,8 @@ type Unit[M Message] struct {
 	Message M
 }
 
-// ScheduledJobs is a long scheduled task: per run, it sends one job of Kind per unit to its own queue.
+// ScheduledJobs is a long scheduled task: per run, it sends one job of Kind per unit through the
+// loop's Dispatcher, by default to the queue Config names for Kind.
 // Units that come back with an error are still sent, and then the error is returned. How often it
 // runs is in the Period of the same name.
 type ScheduledJobs[M Message] struct {
@@ -62,7 +63,7 @@ func (s ScheduledJobs[M]) Validate() error {
 // spec sends every unit. Sent units are not recorded: a rerun of the run sends them again with the
 // same job IDs, and the loop drops those on their terminal items. When one unit can't be sent the
 // rest are still sent, and the error makes the run retry.
-func (s ScheduledJobs[M]) spec(service, name string, q Sender, c Codec[M], rc RunCodec[M], ids IDs, timeout time.Duration) ScheduledFunc {
+func (s ScheduledJobs[M]) spec(service, name string, dispatch Dispatcher[M], rc RunCodec[M], ids IDs, timeout time.Duration) ScheduledFunc {
 	return ScheduledFunc{
 		Handler: func(ctx context.Context, at time.Time) error {
 			units, err := s.Units(ctx, at)
@@ -72,12 +73,8 @@ func (s ScheduledJobs[M]) spec(service, name string, q Sender, c Codec[M], rc Ru
 			}
 			for _, u := range units {
 				jobID := ids.Scheduled(service, s.Kind, name, at, u.Key)
-				body, err := c.Encode(service, rc.Scheduled(u.Message, jobID, s.Kind, name))
-				if err != nil {
-					errs = append(errs, fmt.Errorf("gobworker: can't encode unit %q: %w", u.Key, err))
-					continue
-				}
-				if err := call(ctx, timeout, func(ctx context.Context) error { return q.Send(ctx, body, 0) }); err != nil {
+				m := rc.Scheduled(u.Message, jobID, s.Kind, name)
+				if err := call(ctx, timeout, func(ctx context.Context) error { return dispatch.Dispatch(ctx, m) }); err != nil {
 					errs = append(errs, fmt.Errorf("gobworker: can't send unit %q: %w", u.Key, err))
 				}
 			}

@@ -205,7 +205,7 @@ func (r *Registry[M]) HandleEvent(ctx context.Context, c Codec[M], body []byte) 
 }
 
 // loopJobs returns the job kinds filled from opts, plus one trigger kind per scheduled task.
-func (r *Registry[M]) loopJobs(opts Options, service string, q Sender, c Codec[M], rc RunCodec[M], ids IDs, logger *slog.Logger) (map[string]Spec[M], error) {
+func (r *Registry[M]) loopJobs(opts Options, service string, dispatch Dispatcher[M], rc RunCodec[M], ids IDs, logger *slog.Logger) (map[string]Spec[M], error) {
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
@@ -230,7 +230,7 @@ func (r *Registry[M]) loopJobs(opts Options, service string, q Sender, c Codec[M
 		}
 		s, ok := r.scheduledFuncs[name]
 		if !ok {
-			s = r.scheduledJobs[name].spec(service, name, q, c, rc, ids, opts.CallTimeout)
+			s = r.scheduledJobs[name].spec(service, name, dispatch, rc, ids, opts.CallTimeout)
 		}
 		jobs[kind] = triggerSpec(p, s, opts, rc, logger)
 	}

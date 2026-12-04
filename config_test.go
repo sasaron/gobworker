@@ -166,6 +166,18 @@ func TestConfig_Validate_Rejects(t *testing.T) {
 			}
 			return []gobworker.QueueConfig[msg]{{Name: "jobs", Registries: []*gobworker.Registry[msg]{a, b}}}
 		}, "gobworker: queue jobs: event key prefix item. overlaps item.created in another registry"},
+		{"job kind on two queues", func(t *testing.T) []gobworker.QueueConfig[msg] {
+			t.Helper()
+			regs := clashing(t, func(r *gobworker.Registry[msg]) error {
+				return r.AddJob("import", gobworker.Spec[msg]{Handler: complete})
+			})
+			return []gobworker.QueueConfig[msg]{{Name: "a", Registries: regs[:1]}, {Name: "b", Registries: regs[1:]}}
+		}, "gobworker: job kind import is on queues a and b"},
+		{"schedule on two queues", func(t *testing.T) []gobworker.QueueConfig[msg] {
+			t.Helper()
+			regs := clashing(t, func(*gobworker.Registry[msg]) error { return nil }, hourly)
+			return []gobworker.QueueConfig[msg]{{Name: "a", Registries: regs[:1]}, {Name: "b", Registries: regs[1:]}}
+		}, "gobworker: schedule hourly is on queues a and b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := gobworker.Config[msg]{Queues: tc.queues(t)}.Validate()
@@ -176,8 +188,8 @@ func TestConfig_Validate_Rejects(t *testing.T) {
 	}
 }
 
-// One registry may serve several queues.
-func TestConfig_RegistryOnSeveralQueues_Accepted(t *testing.T) {
+// A registry with only event subscriptions may serve several queues.
+func TestConfig_EventRegistryOnSeveralQueues_Accepted(t *testing.T) {
 	one := []*gobworker.Registry[msg]{gobworker.NewRegistry[msg]()}
 	c := gobworker.Config[msg]{Queues: []gobworker.QueueConfig[msg]{{Name: "a", Registries: one}, {Name: "b", Registries: one}}}
 	if err := c.Validate(); err != nil {
