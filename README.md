@@ -109,6 +109,10 @@ err := gobworker.Trigger(ctx, os.Args[1:], gobworker.TriggerEnv[Job]{
 There is no enqueue call. Build the message, write the body with your `Codec.Encode`, and send it on the queue the worker reads:
 
 ```go
+queue, err := sqsqueue.Resolve(ctx, sqs.NewFromConfig(cfg), "jobs")
+if err != nil {
+    return err
+}
 body, err := codec{}.Encode("reports", Job{Tenant: "t-1", ID: "import-42", Kind: "import", Payload: p})
 if err != nil {
     return err
@@ -277,7 +281,7 @@ Rejected by `New`, which knows the options and the drivers:
 - `Spec.Protect` outside the protector's limits (ECS: 1 minute to 48 hours), trigger kinds included. Without a protector the limits are not checked
 - A listed schedule without a handler, and a job kind equal to the trigger kind of a scheduled task
 - Periods without a `RunCodec`, and long scheduled tasks without `IDs`
-- A `Config` with no queue, a queue without a name or a registry, a repeated queue name, a negative concurrency, or registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes. `Config.Validate` checks these alone
+- A `Config` with no queue, a queue without a name or a registry, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, or registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes. `Config.Validate` checks these alone
 - A queue that `Deps.OpenQueue` can't open
 - Missing dependencies
 

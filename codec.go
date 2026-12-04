@@ -27,7 +27,7 @@ type Codec[M Message] interface {
 }
 
 // RunCodec builds the jobs the library starts itself: the trigger and the units of a scheduled task,
-// and a rerun. The loop needs it when the registry lists periods; Trigger and Rerun always need it.
+// and a rerun. The loop needs it when a registry lists periods; Trigger and Rerun always need it.
 type RunCodec[M Message] interface {
 	// Scheduled returns the job of one unit of a long scheduled task, from the unit's message.
 	Scheduled(unit M, jobID, kind, schedule string) M

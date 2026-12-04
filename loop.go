@@ -19,7 +19,7 @@ import (
 type Deps[M Message] struct {
 	// Service names the service in items, logs and telemetry.
 	Service string
-	// Options fill the zero fields of the registry's job kinds; zero fields take the library defaults.
+	// Options fill the zero fields of the registries' job kinds; zero fields take the library defaults.
 	Options Options
 	// Config names the queues and the registries that handle them.
 	Config Config[M]
@@ -29,9 +29,9 @@ type Deps[M Message] struct {
 	Store Store[M]
 	// Codec reads queue bodies and writes the messages the loop sends.
 	Codec Codec[M]
-	// RunCodec is needed when the registry lists periods.
+	// RunCodec is needed when a registry lists periods.
 	RunCodec RunCodec[M]
-	// IDs is needed when the registry has long scheduled tasks.
+	// IDs is needed when a registry has long scheduled tasks.
 	IDs IDs
 	// Protector may be nil: then nothing is protected.
 	Protector Protector
@@ -167,6 +167,9 @@ func newLane[M Message](ctx context.Context, d Deps[M], qc QueueConfig[M], opts 
 	q, err := d.OpenQueue(ctx, qc.Name)
 	if err != nil {
 		return nil, fmt.Errorf("gobworker: can't open queue %s: %w", qc.Name, err)
+	}
+	if q == nil {
+		return nil, fmt.Errorf("gobworker: OpenQueue returned no queue for %s", qc.Name)
 	}
 	jobs, err := laneJobs(qc, q, opts, d.Service, d.Codec, d.RunCodec, d.IDs, logger)
 	if err != nil {

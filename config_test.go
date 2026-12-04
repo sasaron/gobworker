@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sasaron/gobworker"
+	"github.com/sasaron/gobworker/memqueue"
 )
 
 // threeQueues has the fixture's registry read from three queues, each with its own concurrency.
@@ -49,11 +50,14 @@ func TestNew_ZeroConcurrency_IsOne(t *testing.T) {
 	}
 }
 
-// Until the loop reads several queues, Run refuses a configuration it would read only part of.
-func TestLoop_Run_SeveralQueues_Refused(t *testing.T) {
+// Until the loop reads several queues, Run refuses a configuration it would read only part of. The
+// context is canceled so that a Run that doesn't refuse returns at once instead of hanging.
+func TestRun_SeveralQueues_Refused(t *testing.T) {
 	f := newFixture(t)
 	f.deps.Config = threeQueues(f)
-	err := f.loop().Run(t.Context())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := f.loop().Run(ctx)
 	if err == nil || err.Error() != "gobworker: reading several queues or several messages at once is not supported yet" {
 		t.Errorf("Run() error = %v, want the not-supported error", err)
 	}
@@ -152,6 +156,17 @@ func TestConfig_Validate_Rejects(t *testing.T) {
 			}
 			return []gobworker.QueueConfig[msg]{{Name: "jobs", Registries: []*gobworker.Registry[msg]{a, b}}}
 		}, "gobworker: queue jobs: event key prefix item.created overlaps item. in another registry"},
+		{"longer prefix first", func(t *testing.T) []gobworker.QueueConfig[msg] {
+			t.Helper()
+			a, b := gobworker.NewRegistry[msg](), gobworker.NewRegistry[msg]()
+			if err := a.SubscribePrefix("item.created", handled); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.SubscribePrefix("item.", handled); err != nil {
+				t.Fatal(err)
+			}
+			return []gobworker.QueueConfig[msg]{{Name: "jobs", Registries: []*gobworker.Registry[msg]{a, b}}}
+		}, "gobworker: queue jobs: event key prefix item. overlaps item.created in another registry"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := gobworker.Config[msg]{Queues: tc.queues(t)}.Validate()
@@ -163,10 +178,123 @@ func TestConfig_Validate_Rejects(t *testing.T) {
 }
 
 // One registry may serve several queues.
-func TestConfig_Validate_RegistryOnSeveralQueues_Accepted(t *testing.T) {
+func TestConfig_RegistryOnSeveralQueues_Accepted(t *testing.T) {
 	one := []*gobworker.Registry[msg]{gobworker.NewRegistry[msg]()}
 	c := gobworker.Config[msg]{Queues: []gobworker.QueueConfig[msg]{{Name: "a", Registries: one}, {Name: "b", Registries: one}}}
 	if err := c.Validate(); err != nil {
 		t.Errorf("Validate() error = %v, want nil", err)
+	}
+}
+
+// New checks the configuration before it opens any queue.
+func TestNew_InvalidConfig_Rejected(t *testing.T) {
+	f := newFixture(t)
+	f.deps.Config = gobworker.Config[msg]{}
+	_, err := gobworker.New(t.Context(), f.deps)
+	if err == nil || err.Error() != "gobworker: no queues configured" {
+		t.Errorf("New() error = %v, want gobworker: no queues configured", err)
+	}
+}
+
+// Without an opener no queue can be read.
+func TestNew_NoOpenQueue_Rejected(t *testing.T) {
+	f := newFixture(t)
+	f.deps.OpenQueue = nil
+	_, err := gobworker.New(t.Context(), f.deps)
+	if err == nil || err.Error() != "gobworker: missing dependencies" {
+		t.Errorf("New() error = %v, want gobworker: missing dependencies", err)
+	}
+}
+
+// An opener's error is returned with the queue's name.
+func TestNew_OpenQueueFails_Rejected(t *testing.T) {
+	f := newFixture(t)
+	f.deps.OpenQueue = func(context.Context, string) (gobworker.Queue, error) { return nil, errBoom }
+	_, err := gobworker.New(t.Context(), f.deps)
+	if err == nil || err.Error() != "gobworker: can't open queue jobs: "+errBoom.Error() {
+		t.Errorf("New() error = %v, want gobworker: can't open queue jobs: %v", err, errBoom)
+	}
+}
+
+// An opener that returns no queue and no error is refused rather than used.
+func TestNew_OpenQueueReturnsNil_Rejected(t *testing.T) {
+	f := newFixture(t)
+	f.deps.OpenQueue = func(context.Context, string) (gobworker.Queue, error) { return nil, nil }
+	_, err := gobworker.New(t.Context(), f.deps)
+	if err == nil || err.Error() != "gobworker: OpenQueue returned no queue for jobs" {
+		t.Errorf("New() error = %v, want gobworker: OpenQueue returned no queue for jobs", err)
+	}
+}
+
+// Each queue's kinds are checked against that queue's own limits.
+func TestNew_ReceiveWaitBeyondOneQueue_ErrorNamesThatQueue(t *testing.T) {
+	f := newFixture(t)
+	f.deps.Config = threeQueues(f)
+	f.deps.OpenQueue = func(_ context.Context, name string) (gobworker.Queue, error) {
+		if name == "reports" {
+			return memqueue.New(memqueue.Options{Limits: gobworker.QueueLimits{MaxReceiveWait: time.Second}}), nil
+		}
+		return f.queue, nil
+	}
+	_, err := gobworker.New(t.Context(), f.deps)
+	want := "gobworker: queue reports: receive wait 20s is longer than the queue's maximum 1s"
+	if err == nil || err.Error() != want {
+		t.Errorf("New() error = %v, want %s", err, want)
+	}
+}
+
+// A trigger kind of one registry and the same job kind in another can't share a queue.
+func TestNew_TriggerKindInAnotherRegistry_Rejected(t *testing.T) {
+	f := newFixtureWith(t, gobworker.Options{}, []gobworker.Period{{Name: "hourly", Every: time.Hour}})
+	if err := f.reg.AddScheduledFunc("hourly", gobworker.ScheduledFunc{Handler: func(context.Context, time.Time) error { return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	other := gobworker.NewRegistry[msg]()
+	if err := other.AddJob("schedule:hourly", gobworker.Spec[msg]{Handler: complete}); err != nil {
+		t.Fatal(err)
+	}
+	f.deps.Config.Queues[0].Registries = append(f.deps.Config.Queues[0].Registries, other)
+	_, err := gobworker.New(t.Context(), f.deps)
+	want := "gobworker: queue jobs: job kind schedule:hourly is in two registries, as a job kind or a trigger kind"
+	if err == nil || err.Error() != want {
+		t.Errorf("New() error = %v, want %s", err, want)
+	}
+}
+
+// A job whose kind is in a queue's second registry is run by that registry's handler.
+func TestLoop_JobOfSecondRegistry_Handled(t *testing.T) {
+	f := newFixture(t, jobBody(t, message()))
+	second := gobworker.NewRegistry[msg]()
+	if err := second.AddJob("import", gobworker.Spec[msg]{Handler: complete}); err != nil {
+		t.Fatal(err)
+	}
+	f.deps.Config.Queues[0].Registries = append(f.deps.Config.Queues[0].Registries, second)
+	f.once(t.Context(), 1)
+	if got := f.store.item(message()).Status; got != gobworker.StatusSucceeded {
+		t.Errorf("status = %s, want %s", got, gobworker.StatusSucceeded)
+	}
+}
+
+// An exact subscription in a later registry takes the event before a matching prefix in an earlier one.
+func TestLoop_ExactKeyInLaterRegistry_BeatsPrefix(t *testing.T) {
+	f := newFixture(t, eventBody(t, "item.created", "a"))
+	var got []string
+	if err := f.reg.SubscribePrefix("item.", func(context.Context, any) (gobworker.Result, error) {
+		got = append(got, "prefix")
+		return gobworker.Result{}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	second := gobworker.NewRegistry[msg]()
+	if err := second.Subscribe("item.created", func(context.Context, any) (gobworker.Result, error) {
+		got = append(got, "exact")
+		return gobworker.Result{}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.deps.Config.Queues[0].Registries = append(f.deps.Config.Queues[0].Registries, second)
+	f.once(t.Context(), 1)
+	if !slices.Equal(got, []string{"exact"}) {
+		t.Errorf("handled by %v, want [exact]", got)
 	}
 }

@@ -117,7 +117,7 @@ func laneJobs[M Message](q QueueConfig[M], queue Queue, opts Options, service st
 		}
 		for kind, s := range rj {
 			if _, ok := jobs[kind]; ok {
-				return nil, fmt.Errorf("gobworker: queue %s: job kind %s is in two registries", q.Name, kind)
+				return nil, fmt.Errorf("gobworker: queue %s: job kind %s is in two registries, as a job kind or a trigger kind", q.Name, kind)
 			}
 			jobs[kind] = s
 		}
