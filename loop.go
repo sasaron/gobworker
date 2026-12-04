@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +38,9 @@ type Deps[M Message] struct {
 	RunCodec RunCodec[M]
 	// IDs is needed when a registry has long scheduled tasks.
 	IDs IDs
+	// Dispatcher sends the units of long scheduled tasks. When nil, each unit goes to the queue Config
+	// names for its kind, and New rejects a unit kind that no queue handles.
+	Dispatcher Dispatcher[M]
 	// Protector may be nil: then nothing is protected. It protects while any job runs.
 	Protector Protector
 	// Clock is the system clock when nil. Workers call it concurrently.
@@ -149,17 +154,27 @@ func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
 	if d.Protector != nil {
 		protect = d.Protector.Limits()
 	}
+	routes, err := d.Config.routes(opts)
+	if err != nil {
+		return nil, err
+	}
 	queues, err := openQueues(ctx, d, opts.CallTimeout)
 	if err != nil {
 		return nil, err
 	}
+	dispatch := loopDispatcher(d, routes, queues)
 	lanes := make([]*lane[M], 0, len(d.Config.Queues))
 	for i, qc := range d.Config.Queues {
-		ln, err := newLane(d, qc, queues[i], opts, protect, logger)
+		ln, err := newLane(d, qc, queues[i], dispatch, opts, protect, logger)
 		if err != nil {
 			return nil, err
 		}
 		lanes = append(lanes, ln)
+	}
+	if d.Dispatcher == nil {
+		if err := checkUnitKinds(d.Config, routes); err != nil {
+			return nil, err
+		}
 	}
 	return &Loop[M]{
 		service:     d.Service,
@@ -212,8 +227,35 @@ func openQueue[M Message](ctx context.Context, d Deps[M], name string, timeout t
 	return q, err
 }
 
-func newLane[M Message](d Deps[M], qc QueueConfig[M], q Queue, opts Options, protect ProtectLimits, logger *slog.Logger) (*lane[M], error) {
-	jobs, err := laneJobs(qc, q, opts, d.Service, d.Codec, d.RunCodec, d.IDs, logger)
+// loopDispatcher is Deps.Dispatcher, or one that sends to the queues New opened.
+func loopDispatcher[M Message](d Deps[M], routes map[string]string, queues []Queue) Dispatcher[M] {
+	if d.Dispatcher != nil {
+		return d.Dispatcher
+	}
+	byName := make(map[string]Sender, len(queues))
+	for i, qc := range d.Config.Queues {
+		byName[qc.Name] = queues[i]
+	}
+	open := func(_ context.Context, name string) (Sender, error) { return byName[name], nil }
+	return newQueueDispatcher(d.Service, d.Codec, open, routes)
+}
+
+// checkUnitKinds is for the default dispatcher only: a caller's dispatcher may route a kind elsewhere.
+func checkUnitKinds[M Message](c Config[M], routes map[string]string) error {
+	for _, qc := range c.Queues {
+		for _, r := range qc.Registries {
+			for _, name := range slices.Sorted(maps.Keys(r.scheduledJobs)) {
+				if kind := r.scheduledJobs[name].Kind; routes[kind] == "" {
+					return fmt.Errorf("gobworker: schedule %s sends units of job kind %s, which no queue handles", name, kind)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func newLane[M Message](d Deps[M], qc QueueConfig[M], q Queue, dispatch Dispatcher[M], opts Options, protect ProtectLimits, logger *slog.Logger) (*lane[M], error) {
+	jobs, err := laneJobs(qc, dispatch, opts, d.Service, d.RunCodec, d.IDs, logger)
 	if err != nil {
 		return nil, err
 	}

@@ -15,7 +15,7 @@ import (
 )
 
 // lanes is a loop of three queues: imports with the given concurrency and import jobs, reports and
-// events with concurrency 1 and an event subscriber each.
+// events with concurrency 1 and one event-only registry shared between them.
 type lanes struct {
 	f       *fixture
 	queues  map[string]*memqueue.Queue
@@ -32,11 +32,11 @@ func newLanes(t *testing.T, concurrency int) *lanes {
 	for _, name := range []string{"imports", "reports", "events"} {
 		ls.queues[name] = memqueue.New(memqueue.Options{})
 	}
-	reg := []*gobworker.Registry[msg]{ls.f.reg}
+	events := gobworker.NewRegistry[msg]()
 	ls.f.deps.Config = gobworker.Config[msg]{Queues: []gobworker.QueueConfig[msg]{
-		{Name: "imports", Concurrency: concurrency, Registries: reg},
-		{Name: "reports", Registries: reg},
-		{Name: "events", Registries: reg},
+		{Name: "imports", Concurrency: concurrency, Registries: []*gobworker.Registry[msg]{ls.f.reg}},
+		{Name: "reports", Registries: []*gobworker.Registry[msg]{events}},
+		{Name: "events", Registries: []*gobworker.Registry[msg]{events}},
 	}}
 	ls.f.deps.OpenQueue = func(_ context.Context, name string) (gobworker.Queue, error) { return ls.queues[name], nil }
 	// A job holds its slot until release, then steps once, so it sees the stop signal there.
@@ -55,7 +55,7 @@ func newLanes(t *testing.T, concurrency int) *lanes {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := ls.f.reg.Subscribe("item.created", func(_ context.Context, v any) (gobworker.Result, error) {
+	if err := events.Subscribe("item.created", func(_ context.Context, v any) (gobworker.Result, error) {
 		_, name, err := itemName(v)
 		ls.mu.Lock()
 		ls.events = append(ls.events, name)

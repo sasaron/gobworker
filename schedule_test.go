@@ -34,16 +34,15 @@ func newTrigger(now time.Time, periods ...gobworker.Period) *triggerFixture {
 	clk := &clock{now: now}
 	tf := &triggerFixture{store: memstore.New[msg](itemCodec{}), queue: memqueue.New(memqueue.Options{Clock: clk})}
 	tf.env = gobworker.TriggerEnv[msg]{
-		Service:  service,
-		Periods:  periods,
-		Options:  schedOpts,
-		Codec:    codec{service: service},
-		RunCodec: runCodec{},
-		IDs:      ids{},
-		Store:    tf.store,
-		Queue:    opened(tf.queue),
-		Clock:    clk,
-		Logger:   slog.New(slog.DiscardHandler),
+		Service:    service,
+		Periods:    periods,
+		Options:    schedOpts,
+		RunCodec:   runCodec{},
+		IDs:        ids{},
+		Store:      tf.store,
+		Dispatcher: dispatcher{tf.queue},
+		Clock:      clk,
+		Logger:     slog.New(slog.DiscardHandler),
 	}
 	return tf
 }
@@ -198,8 +197,8 @@ func scheduledFuncFixture(t *testing.T, s gobworker.ScheduledFunc) *fixture {
 func (f *fixture) trigger(t *testing.T, now time.Time) {
 	t.Helper()
 	e := gobworker.TriggerEnv[msg]{
-		Service: service, Periods: []gobworker.Period{hourly}, Options: schedOpts, Codec: codec{service: service}, RunCodec: runCodec{}, IDs: ids{},
-		Store: f.store.Store, Queue: opened(f.queue), Clock: &clock{now: now}, Logger: slog.New(slog.DiscardHandler),
+		Service: service, Periods: []gobworker.Period{hourly}, Options: schedOpts, RunCodec: runCodec{}, IDs: ids{},
+		Store: f.store.Store, Dispatcher: dispatcher{f.queue}, Clock: &clock{now: now}, Logger: slog.New(slog.DiscardHandler),
 	}
 	if err := gobworker.Trigger(t.Context(), []string{"schedule", "hourly"}, e); err != nil {
 		t.Fatal(err)
@@ -250,6 +249,9 @@ func TestLoop_ScheduledJobs_SendsUnits(t *testing.T) {
 			{Key: "t-2", Message: msg{Tenant: "TENANT#t-2"}},
 		}, nil
 	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.reg.AddJob("import", gobworker.Spec[msg]{Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
 	f.trigger(t, t0.Add(time.Minute))
@@ -321,7 +323,8 @@ func rerunEnv(t *testing.T, s *memstore.Store[msg], q *memqueue.Queue) gobworker
 	if err := reg.AddJob("import", gobworker.Spec[msg]{Rerunnable: true, Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
-	return gobworker.RerunEnv[msg]{Service: service, Registry: reg, Codec: codec{service: service}, RunCodec: runCodec{}, IDs: ids{}, Store: s, Queue: opened(q), Logger: slog.New(slog.DiscardHandler)}
+	cfg := gobworker.Config[msg]{Queues: []gobworker.QueueConfig[msg]{{Name: "jobs", Registries: []*gobworker.Registry[msg]{reg}}}}
+	return gobworker.RerunEnv[msg]{Service: service, Config: cfg, RunCodec: runCodec{}, IDs: ids{}, Store: s, Dispatcher: dispatcher{q}, Logger: slog.New(slog.DiscardHandler)}
 }
 
 // A failed job is sent again as a new job whose ID derives from it, with the same message otherwise.
