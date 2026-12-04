@@ -1,0 +1,24 @@
+// Package sqsqueue sends and receives on one Amazon SQS standard queue. It doesn't read bodies.
+//
+// The driver calls SendMessage, ReceiveMessage, DeleteMessage and ChangeMessageVisibility, and
+// GetQueueUrl in Resolve. Queue is an alias of the type in internal/sqsqueue, which documents its
+// methods.
+package sqsqueue
+
+import (
+	"context"
+
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	"github.com/sasaron/gobworker/internal/sqsqueue"
+)
+
+// Queue is a gobworker.Queue on one SQS standard queue. Its Limits are the SQS maximums.
+type Queue = sqsqueue.Queue
+
+// New uses the queue at url.
+func New(c *sqs.Client, url string) *Queue { return sqsqueue.New(c, url) }
+
+// Resolve looks up the URL of the queue named name.
+func Resolve(ctx context.Context, c *sqs.Client, name string) (*Queue, error) {
+	return sqsqueue.Resolve(ctx, c, name)
+}

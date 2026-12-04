@@ -20,9 +20,19 @@ A job message creates a job item, which the worker holds with a lease while the 
 go get github.com/sasaron/gobworker
 ```
 
+The packages to import are under `pkg/`:
+
+- `github.com/sasaron/gobworker/pkg/gobworker`: the loop, the registry and the interfaces
+- `github.com/sasaron/gobworker/pkg/dynamostore`: job items in Amazon DynamoDB
+- `github.com/sasaron/gobworker/pkg/sqsqueue`: Amazon SQS queues
+- `github.com/sasaron/gobworker/pkg/ecsprotect`: Amazon ECS task scale-in protection
+- `github.com/sasaron/gobworker/pkg/memstore` and `github.com/sasaron/gobworker/pkg/memqueue`: in-memory drivers for tests
+
+Their types are aliases of the implementation under `internal/`, whose doc comments describe the fields and methods.
+
 ## Usage
 
-The library is generic over your job message type. The type tells the library its partition (for example a tenant), job ID and kind; a `Codec` turns queue bodies into messages and back, and an `ItemCodec` turns messages into stored fields. A service with scheduled tasks or reruns also gives a `RunCodec`, which builds the jobs the library starts itself: triggers, units of long scheduled tasks and reruns.
+The library is generic over your job message type. The type tells the library its partition (for example a tenant), job ID and kind; a `Codec` turns queue bodies into messages and back, and an `ItemCodec` turns messages into stored fields. A service with scheduled tasks or reruns also gives a `RunCodec`, which builds the jobs the library starts itself, triggers, units of long scheduled tasks and reruns, and derives their job IDs.
 
 ```go
 type Job struct {
@@ -65,8 +75,8 @@ _ = reg.AddJob("import", gobworker.Spec[Job]{
 })
 _ = reg.Subscribe("item.changed", onItemChanged)
 // A short task runs inside its trigger job; a long one sends one job per unit, here one per tenant.
-_ = reg.AddScheduledFunc("cleanup", gobworker.ScheduledFunc{Handler: cleanup})
-_ = reg.AddScheduledJobs("nightly-import", gobworker.ScheduledJobs[Job]{Kind: "import", Units: importUnits})
+_ = reg.AddScheduledFunc("cleanup", 0, cleanup)
+_ = reg.AddScheduledJobs("nightly-import", "import", importUnits)
 
 store, err := dynamostore.New[Job](dynamodb.NewFromConfig(cfg), "jobs", itemCodec{}, opts)
 if err != nil {
@@ -75,51 +85,42 @@ if err != nil {
 sqsClient := sqs.NewFromConfig(cfg)
 d := gobworker.Deps[Job]{
 	Service: "reports", Options: opts, Store: store,
-	Config: gobworker.Config[Job]{Queues: []gobworker.QueueConfig[Job]{
+	Queues: []gobworker.QueueConfig[Job]{
 		{Name: "jobs", Registries: []*gobworker.Registry[Job]{reg}},
-	}},
+	},
 	OpenQueue: func(ctx context.Context, name string) (gobworker.Queue, error) {
 		return sqsqueue.Resolve(ctx, sqsClient, name)
 	},
-	Codec: codec{}, RunCodec: runCodec{}, IDs: ids{},
+	Codec: codec{}, RunCodec: runCodec{},
 }
 if p, ok := ecsprotect.FromEnv(); ok {
 	d.Protector = p
 }
-loop, err := gobworker.New(ctx, d)
+loop, err := gobworker.New(d)
 if err != nil {
 	return err
+}
+if len(os.Args) > 1 && os.Args[1] == "schedule" {
+	return loop.Trigger(ctx, os.Args[1:])
 }
 return loop.Run(ctx)
 ```
 
-A scheduler (for example a cron task) starts the same binary with `schedule <name> [<scheduled time> [--attempt <n>]]`, and `gobworker.Trigger` sends the job that runs the task once. `gobworker.Rerun` sends a failed job of a kind marked `Rerunnable` again under a new job ID. Both send through a `Dispatcher`. `gobworker.NewDispatcher` on the loop's `Config` sends each job to the queue that handles its kind, and opens that queue on the first job, so a command refused by its checks touches no queue:
+A scheduler (for example a cron task) starts the same binary with `schedule <name> [<scheduled time> [--attempt <n>]]`, and `Loop.Trigger` sends the job that runs the task once. `Loop.Rerun(ctx, partition, jobID)` sends a failed job of a kind marked `Rerunnable` again under a new job ID. `New` opens nothing: `Run` and `Once` open the queues, and `Trigger` and `Rerun` open a queue only for the job they send, after every check has passed, so a command refused by its checks touches no queue. A scheduler process may build its registries with the periods alone, without handlers, so that it opens nothing the handlers need.
 
-```go
-dispatch, err := gobworker.NewDispatcher("reports", d.Config, opts, codec{},
-	func(ctx context.Context, name string) (gobworker.Sender, error) {
-		return sqsqueue.Resolve(ctx, sqsClient, name)
-	})
-if err != nil {
-	return err
-}
-err = gobworker.Trigger(ctx, os.Args[1:], gobworker.TriggerEnv[Job]{
-	Service: "reports", Periods: periods, Options: opts, RunCodec: runCodec{}, IDs: ids{}, Store: store,
-	Dispatcher: dispatch,
-})
-```
-
-A `Dispatcher` is an interface with one method, `Dispatch(ctx, m)`, so a caller can write jobs through its own outbox instead. Set `Deps.Dispatcher` to send the units of long scheduled tasks the same way; when it is nil, the loop sends each unit to the queue that handles its kind.
+By default `Trigger`, `Rerun` and the units of long scheduled tasks go to the queue whose registries handle the job's kind. Set `Deps.Dispatch` to route them yourself, for example through your own outbox.
 
 ### Sending jobs
 
-Build the message and send it through the dispatcher, which picks the queue that handles its kind:
+Write the body with `Codec.Encode` and send it on the queue that handles the kind, or through your own outbox:
 
 ```go
-return dispatch.Dispatch(ctx, Job{Tenant: "t-1", ID: "import-42", Kind: "import", Payload: p})
+body, err := codec{}.Encode("reports", Job{Tenant: "t-1", ID: "import-42", Kind: "import", Payload: p})
+if err != nil {
+	return err
+}
+return queue.Send(ctx, body, 0)
 ```
-
-A service that writes jobs through its own outbox instead writes the body with `Codec.Encode` and sends it on that queue.
 
 The job ID is the unit of deduplication: a second request with the same ID finds the item and is dropped. This holds while the item exists, until the job ends and for `Retention` after.
 
@@ -133,27 +134,27 @@ status, err := store.Cancel(ctx, "t-1", "import-42", time.Now())
 
 `Loop.Once` handles one message, as one turn of a `Run` worker does, on a loop of one queue; tests step a loop with it. `Registry.Spec` returns a kind as registered, for example to read `Rerunnable`.
 
-`Clock` and `Logger` default to the system clock and `slog.Default()`, and `TracerProvider` and `MeterProvider` to the global ones. Tests can run the loop on `memqueue` and `memstore` with a fake clock.
+`Deps.Now` and `Deps.Logger` default to `time.Now` and `slog.Default()`, and `TracerProvider` and `MeterProvider` to the global ones. Tests can run the loop on `memqueue` and `memstore` with a fake clock.
 
 ### Configuration
 
-`Deps.Config` says which queues a loop reads. Each `QueueConfig` has a name, a concurrency (zero means 1) and the registries that handle the queue's messages. `New` opens every queue through `Deps.OpenQueue`, refuses to start if any can't be opened, and checks each queue's job kinds against that queue's limits. A missing queue is found only when the opener checks that it exists: `sqsqueue.Resolve` does, `sqsqueue.New` with a URL does not. A job kind or a schedule is on one queue only, so the jobs the library sends have one destination; a registry with only event subscriptions may serve several queues. A job sent to a queue whose registries lack its kind is kept until the dead-letter queue takes it. Units of a long scheduled task go to the queue that handles their kind. Spans and metrics keep the one `Options.Prefix`.
+`Deps.Queues` says which queues a loop reads. Each `QueueConfig` has a name, a concurrency (zero means 1) and the registries that handle the queue's messages. `Run` and `Once` open every queue through `Deps.OpenQueue`, refuse to start if any can't be opened, and check each queue's job kinds against that queue's limits. A missing queue is found only when the opener checks that it exists: `sqsqueue.Resolve` does, `sqsqueue.New` with a URL does not. A job kind or a schedule is on one queue only, so the jobs the library sends have one destination; a registry with only event subscriptions may serve several queues. A job sent to a queue whose registries lack its kind is kept until the dead-letter queue takes it. Units of a long scheduled task go to the queue that handles their kind. Spans and metrics keep the one `Options.Prefix`.
 
 ```go
-config := gobworker.Config[Job]{Queues: []gobworker.QueueConfig[Job]{
+queues := []gobworker.QueueConfig[Job]{
 	{Name: "imports", Concurrency: 4, Registries: []*gobworker.Registry[Job]{imports}},
 	{Name: "reports", Concurrency: 1, Registries: []*gobworker.Registry[Job]{reports}},
 	{Name: "events", Concurrency: 8, Registries: []*gobworker.Registry[Job]{events}},
-}}
+}
 ```
 
 Here `events` holds only event subscriptions; `imports` and `reports` hold the job kinds and schedules of their queue.
 
-`Run` starts as many workers on a queue as its concurrency. Each worker receives one message and handles it to the end, so a queue never handles more than its concurrency, and a queue whose workers are busy with long jobs does not hold up the others. Handlers, subscribers, the codecs, `Clock` and `Rand` are then called from several goroutines at once. `Once` handles one message and refuses a loop of several queues.
+`Run` starts as many workers on a queue as its concurrency. Each worker receives one message and handles it to the end, so a queue never handles more than its concurrency, and a queue whose workers are busy with long jobs does not hold up the others. Handlers, subscribers, the codecs, `Now` and `Rand` are then called from several goroutines at once. `Once` handles one message and refuses a loop of several queues.
 
 ### Options
 
-Build one `Options` value and pass the same one to the loop (`Deps.Options`), the store driver (`dynamostore.New`), `Trigger` (`TriggerEnv.Options`) and `NewDispatcher`. Zero fields take these defaults, and negative durations and counts are rejected. `New` fills the `Spec` fields left zero from `Deps.Options`.
+Build one `Options` value and pass the same one to the loop (`Deps.Options`) and the store driver (`dynamostore.New`). Zero fields take these defaults, and negative durations and counts are rejected. `New` fills the `Spec` fields left zero from `Deps.Options`.
 
 | Field | Default |
 | --- | --- |
@@ -174,7 +175,7 @@ Build one `Options` value and pass the same one to the loop (`Deps.Options`), th
 | `Prefix` | `gobworker` |
 | `TriggerPrefix` | `schedule:` |
 
-`ReceiveWait` is the long-polling wait of one receive; zero takes the default, so short polling cannot be chosen, and `sqsqueue` rounds a wait under a second up to one. `ReceiveRetry` is the wait after a failed receive. `RedeliveryBase` doubles per receive up to `RedeliveryMax` for a message kept after a transient failure. `CallTimeout` bounds each store and queue call the loop makes itself, the `Finalize` and `Finish` of the scheduled-task handlers, each `Dispatch` of a unit, each `OpenQueue` call of `New`, and the calls of `Trigger`; calls a handler makes through `Task` use the handler's context.
+`ReceiveWait` is the long-polling wait of one receive; zero takes the default, so short polling cannot be chosen, and `sqsqueue` rounds a wait under a second up to one. `ReceiveRetry` is the wait after a failed receive. `RedeliveryBase` doubles per receive up to `RedeliveryMax` for a message kept after a transient failure. `CallTimeout` bounds each store and queue call the loop makes itself, the `Finalize` and `Finish` of the scheduled-task handlers, each `Dispatch` of a unit, each `OpenQueue` call, and the calls of `Trigger` and `Rerun`; calls a handler makes through `Task` use the handler's context.
 
 ### Telemetry
 
@@ -198,7 +199,7 @@ The table needs these keys. The item key is `pk = <partition>#JOB#<job ID>` and 
 | `sk` | S | sort key |
 | `expires_at` | N | TTL attribute, set on terminal items to the end time plus `Retention` |
 
-Other attributes are written by the driver: `service`, `kind`, `status`, `payload`, `created_at`, `finished_at`, `lease_until`, `attempt`, `failures`, `released_attempt`, `failure_attempt`, `failure_reason`, `result`, `total`, `succeeded` and `failed`. `ItemCodec` may add string attributes through `Fields.Meta`; a key that collides with these is rejected. Times are written as `2006-01-02T15:04:05.000000Z07:00` in `Options.Location`.
+Other attributes are written by the driver: `service`, `kind`, `status`, `payload`, `created_at`, `finished_at`, `lease_until`, `attempt`, `failures`, `released_attempt`, `failure_attempt`, `failure_reason`, `result`, `total`, `succeeded` and `failed`. `ItemCodec` may add string attributes through the meta that `Fields` returns; a key that collides with these is rejected. Times are written as `2006-01-02T15:04:05.000000Z07:00` in `Options.Location`.
 
 Enable TTL on `expires_at` to delete finished items. IAM actions on the table: `dynamodb:PutItem`, `dynamodb:GetItem` and `dynamodb:UpdateItem`.
 
@@ -210,11 +211,11 @@ The queue needs:
 
 - A redrive policy to a dead-letter queue. Messages the loop keeps, such as an unreadable body or a kind without a handler, leave the queue only through it, or when the queue's retention period ends and the message is deleted. A job that fails is not one of them: it ends as a `failed` item and its message is deleted
 - A visibility timeout longer than the longest subscriber. Nothing extends the visibility while a subscriber runs; for jobs the loop sets it from the lease
-- A receive wait (`Options.ReceiveWait`) of at most 20 seconds, which `New` checks
+- A receive wait (`Options.ReceiveWait`) of at most 20 seconds, which `Run` checks
 
 ### ecsprotect
 
-Sets ECS task scale-in protection while any job runs, and removes it when the last one ends. Protection does not stop Fargate task retirement or Spot interruption; see [ecsprotect/README.md](ecsprotect/README.md).
+Sets ECS task scale-in protection while any job runs, and removes it when the last one ends. Protection does not stop Fargate task retirement or Spot interruption; see [internal/ecsprotect/README.md](internal/ecsprotect/README.md).
 
 ## Stopping
 
@@ -251,8 +252,8 @@ What the library promises and requires, whatever the drivers:
 
 - Delivery is at least once. A message can be handled twice, so handlers must be idempotent
 - `Options.Location` must have a fixed offset. A location whose offset changes between 1970 and 2100 is rejected, including one that has since dropped daylight saving time. Stores compare lease times as strings
-- With a concurrency above 1 or several queues, handlers, subscribers, the codecs, `Clock` and `Rand` must be safe for concurrent use
-- A job handler must checkpoint more often than its lease. Past the lease another worker takes the job over, and both run at the same time. A short scheduled task writes no checkpoint, so it must end within `ScheduledFunc.Lease` (`Options.Lease` when zero)
+- With a concurrency above 1 or several queues, handlers, subscribers, the codecs, `Now` and `Rand` must be safe for concurrent use
+- A job handler must checkpoint more often than its lease. Past the lease another worker takes the job over, and both run at the same time. A short scheduled task writes no checkpoint, so it must end within the lease given to `AddScheduledFunc` (`Options.Lease` when zero)
 - The queue needs a redrive policy and a visibility timeout longer than the longest subscriber, as under [sqsqueue](#sqsqueue)
 - A handler that runs past `Timeout` is not stopped; the job is marked overdue in telemetry
 - A store that fails uses up the message's receives, and the message can move to the dead-letter queue
@@ -262,7 +263,7 @@ Limits of the current drivers. Each of these widens with another driver:
 
 - The only queue driver is for SQS standard queues, which give no ordering. Jobs and events may arrive in any order
 - The only persistent store is DynamoDB
-- Waits and leases stay within SQS limits. A lease and `RedeliveryMax` are at most 12 hours, a backoff step at most 15 minutes, and `ReceiveWait` at most 20 seconds. A subscriber's `RequeueAfter` and the wait for another worker's lease are cut to 15 minutes
+- Waits and leases stay within SQS limits. A lease and `RedeliveryMax` are at most 12 hours, a backoff step at most 15 minutes, and `ReceiveWait` at most 20 seconds. A subscriber's `requeueAfter` and the wait for another worker's lease are cut to 15 minutes
 - SQS keeps a message hidden for at most 12 hours from its first receive, and extending does not reset that. For a job that runs longer, extending fails with a warning on every heartbeat, and each time another worker receives the message it sends it again for later. The item's lease still keeps the job with its worker, so it runs to the end
 - `ecsprotect` protects only tasks started by an ECS service
 - The DynamoDB and SQS drivers have been run against LocalStack 4.4.0 only, not against AWS
@@ -270,32 +271,36 @@ Limits of the current drivers. Each of these widens with another driver:
 Rejected on registration (`AddJob`, `Subscribe`, `SubscribePrefix`, `AddScheduledFunc`, `AddScheduledJobs`), by rules that need neither options nor drivers:
 
 - A `Spec` without a handler, with a negative lease, timeout, protection, max errors or backoff step, or with `Protect` shorter than its own `Timeout`
-- A `ScheduledFunc` without a handler or with a negative lease
-- A `ScheduledJobs` without a kind or a unit lister
+- A short scheduled task without a function or with a negative lease
+- A long scheduled task without a kind or a unit lister
 - An empty or repeated job kind, overlapping event prefixes, and a key subscribed twice
 - A schedule not in the list given to `NewRegistry`, and periods that are not whole minutes dividing a day
 
-Rejected by `New`, which knows the options and the drivers:
+Rejected by `New`, which knows the options but opens nothing:
 
 - `Options` with a negative duration or count, or with a `Location` whose offset changes between 1970 and 2100
+- A `Deps.Queues` with no queue, a queue without a name or a registry, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes, or a job kind or a schedule on two queues
+- A job kind that is the trigger kind of a schedule, on its own queue or on another
+- Without `Deps.Dispatch`, a long scheduled task whose unit kind no queue handles
+- Missing dependencies
+
+Rejected by `Run` and `Once` before they handle a message, once the queues are open:
+
+- Queues that `Deps.OpenQueue` can't open, such as missing ones when the opener checks that they exist (`sqsqueue.Resolve` does). Every configured queue is tried, each within `Options.CallTimeout`, and all that failed are named in one error
 - `Spec.Protect` shorter than the timeout taken from `Options`
 - A job kind or short scheduled task whose lease, or a backoff step, is longer than the queue driver allows
 - `ReceiveWait` or `RedeliveryMax` beyond the queue driver's limits
 - `Spec.Protect` outside the protector's limits (ECS: 1 minute to 48 hours), trigger kinds included. Without a protector the limits are not checked
-- A listed schedule without a handler, and a job kind equal to the trigger kind of a scheduled task
-- Periods without a `RunCodec`, and long scheduled tasks without `IDs`
-- A `Config` with no queue, a queue without a name or a registry, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes, or a job kind or a schedule on two queues. `Config.Validate` checks these alone
-- A job kind on one queue that is the trigger kind of a schedule on another
-- Without `Deps.Dispatcher`, a long scheduled task whose unit kind no queue handles
-- Queues that `Deps.OpenQueue` can't open, such as missing ones when the opener checks that they exist (`sqsqueue.Resolve` does). `New` tries every configured queue, each within `Options.CallTimeout`, and names all that failed in one error
-- Missing dependencies
+- A listed schedule without a handler
+- Periods without a `RunCodec`
+- Job kinds or schedules registered after `New`, which the routes of `Trigger` and `Rerun` would miss. `New` keeps its own copy of `Deps.Queues`; event subscriptions may still be added
 
-`Trigger` and `Rerun` reject missing dependencies and wrong arguments before they touch the store or the queue. `Trigger` and `dynamostore.New` also reject `Options` that `New` would reject.
+`Trigger` and `Rerun` reject a missing `RunCodec` and wrong arguments before they touch the store or the queue. `dynamostore.New` also rejects `Options` that `New` would reject.
 
 Rejected at run time, on each message:
 
 - A decoded job whose ID is empty or contains `#`, or whose kind is empty. The loop counts it in `<prefix>.worker.discarded` and deletes it
-- A job without a partition, or with `Fields.Meta` keys that collide with the store's own attributes. The take fails, the message is retried, and it ends in the dead-letter queue
+- A job without a partition, or with meta keys that collide with the store's own attributes. The take fails, the message is retried, and it ends in the dead-letter queue
 
 ## Development
 
@@ -303,7 +308,7 @@ Rejected at run time, on each message:
 go vet ./...
 go test ./...
 go test -race -short ./...
-GOBWORKER_AWS_ENDPOINT=http://localhost:4566 go test ./dynamostore ./sqsqueue
+GOBWORKER_AWS_ENDPOINT=http://localhost:4566 go test ./internal/dynamostore ./internal/sqsqueue
 golangci-lint run
 ```
 
