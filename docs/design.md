@@ -15,9 +15,8 @@ Goals:
 - Keep the stored item and telemetry names stable, so that other programs and dashboards can read them
 - Keep the library free of any one application's message format, tenancy or ID scheme
 
-Out of scope for v0.1.0:
+Out of scope:
 
-- More than one queue per loop, and handling more than one message at a time in one loop
 - Ordering of messages
 - Stores other than DynamoDB, and queues other than SQS, beyond the in-memory drivers
 - Stopping a handler that runs past its timeout
@@ -28,7 +27,7 @@ Out of scope for v0.1.0:
 - Priorities, rate limits, batch completion and workflows
 - Delays over the queue's maximum, and cron expressions for schedules
 - `Options` in `RerunEnv`; `Rerun` uses `DefaultCallTimeout`
-- A lease per long scheduled task (`Schedule`); its trigger job takes `Options.Lease`
+- A lease per long scheduled task (`ScheduledJobs`); its trigger job takes `Options.Lease`
 
 ## Assumptions and constraints
 
@@ -58,13 +57,23 @@ The loop's own timings are `Options` fields too: `ReceiveWait`, `ReceiveRetry`, 
 
 The registry keeps what the user registered as given. `New` takes the options from `Deps.Options`, fills the zero fields of every kind, and checks every kind against the options and the drivers. Registration returns only the errors that need neither, so one registry can be checked early and run under different options, and `Registry.Spec` reads back what was registered. The same `Options` value also goes to `dynamostore.New` and `TriggerEnv.Options`. Only zero takes a default; a negative value is rejected rather than treated as unset.
 
-The user's message type `M` is a type parameter everywhere a message appears. The library reads only `M.JobRef()`: the partition, the job ID and the kind. Everything else about a message goes through two codecs. `Codec` reads queue bodies and builds the messages the library sends itself (scheduled units, triggers, reruns). `ItemCodec` turns a message into string metadata and a byte payload for the store and back.
+The user's message type `M` is a type parameter everywhere a message appears. The library reads only `M.JobRef()`: the partition, the job ID and the kind. Everything else about a message goes through codecs. `Codec` reads and writes queue bodies and gives a job its context and span attributes. `RunCodec` builds the messages the library starts itself (scheduled units, triggers, reruns); it is a separate interface so that a service with jobs and events alone does not implement it, and `New` refuses a registry with periods but no `RunCodec`. `ItemCodec` turns a message into string metadata and a byte payload for the store and back.
 
 ## Detailed design
 
+### Configuration
+
+`Deps.Config` lists the queues a loop reads. Each `QueueConfig` names a queue, gives its concurrency and lists the registries that handle its messages. The configuration is a Go value with no file format, and it names queues rather than holding drivers: `New` opens every queue through `Deps.OpenQueue`, each within `Options.CallTimeout`, before it builds any lane. If any can't be opened, it refuses to start and names all of them in one single-line error that wraps each cause, so one deploy shows every missing queue. A missing queue is found this way only when the opener checks that the queue exists (`sqsqueue.Resolve` does; `sqsqueue.New` with a URL does not). Concurrency is per queue; nothing is shared across queues and no queue is read before another. Zero concurrency means 1, as zero `Options` fields take a default, and a negative one is rejected.
+
+The registries are listed per queue, so the configuration says which queues handle a kind. A registry may serve several queues, so a kind may be handled by more than one. The registries of one queue must not share a job kind, a schedule, an event key or overlapping event key prefixes, since either could take the message; an event key is looked up as an exact subscription in every registry before any prefix. `New` merges the job kinds of a queue's registries, checks them against that queue's limits, and sends the units of a long scheduled task to the queue its trigger job came from. Spans and metrics keep one `Options.Prefix` for every queue.
+
+`Run` starts one worker per slot: as many on a queue as its concurrency. Each worker receives one message and handles it to the end before it receives again. A queue therefore never has more messages in handling than its concurrency, a queue whose workers hold long jobs does not keep the others from receiving, and no received message waits behind another while its visibility runs out. The stop signal reaches every running job, and `Run` returns after the last handler returns. `Once` handles one message, so it refuses a loop of several queues rather than pick one.
+
+Task protection is shared by the workers, since the protector protects the whole process. Each running job with a `Spec.Protect` holds a deadline, its start plus `Spec.Protect`, and the process is protected up to the latest deadline among running jobs. Starting a job or a heartbeat calls the protector only when that deadline goes past the current protection, so a job started later extends it and one ending sooner does not shorten it. Protection is removed when the last job that holds a deadline ends, once.
+
 ### Receiving
 
-The loop receives one message at a time, decodes it, and ends it in one of four ways:
+Each worker receives one message, decodes it, and ends it in one of four ways:
 
 | Outcome | Queue call | When |
 | --- | --- | --- |
@@ -91,9 +100,9 @@ The registry routes an event by its key: exact subscriptions first, then prefix 
 
 ### Scheduled tasks
 
-A `ScheduleDef` gives a name and a period that divides a day into whole minutes. The scheduler process calls `Trigger` with the schedule name and, optionally, a scheduled time and an attempt. `Trigger` sends a job whose ID comes from `IDs.Trigger(service, schedule, at, attempt)`, so a second trigger for the same period finds the item and is dropped. It refuses a time in the future, a time older than `Retention`, and a terminal run unless `--attempt` asks for a retry within `RetryWindow`. The arguments are checked before the store is read, and the queue is opened through `TriggerEnv.Queue` only after every check passes, so a wrong command touches no queue. `Rerun` does the same: it checks the key, reads the store for the status and the kind, and opens the queue last.
+A `Period` names a scheduled task and gives its period, which divides a day into whole minutes. The same list of periods goes to `NewRegistry` and to `TriggerEnv.Periods`. The scheduler process calls `Trigger` with the schedule name and, optionally, a scheduled time and an attempt. `Trigger` sends a job whose ID comes from `IDs.Trigger(service, schedule, at, attempt)`, so a second trigger for the same period finds the item and is dropped. It refuses a time in the future, a time older than `Retention`, and a terminal run unless `--attempt` asks for a retry within `RetryWindow`. The arguments are checked before the store is read, and the queue is opened through `TriggerEnv.Queue` only after every check passes, so a wrong command touches no queue. `Rerun` does the same: it checks the key, reads the store for the status and the kind, and opens the queue last.
 
-A short task (`ScheduleSpec`) runs inside the trigger job. It writes no checkpoint, so its lease is not extended: the trigger job takes `ScheduleSpec.Lease`, or `Options.Lease` when zero, and the run must end within it. Past it, another worker that receives the message takes the same period over and runs it alongside. The heartbeat keeps the message hidden for the rest of the lease, as for any job. A long task (`Schedule`) lists units for the period and sends one job per unit, with IDs from `IDs.Scheduled`, so that each unit is retried and reported on its own.
+A short task (`ScheduledFunc`, registered with `AddScheduledFunc`) runs inside the trigger job. It writes no checkpoint, so its lease is not extended: the trigger job takes `ScheduledFunc.Lease`, or `Options.Lease` when zero, and the run must end within it. Past it, another worker that receives the message takes the same period over and runs it alongside. The heartbeat keeps the message hidden for the rest of the lease, as for any job. A long task (`ScheduledJobs`, registered with `AddScheduledJobs`) lists units for the period and sends one job per unit, with IDs from `IDs.Scheduled`, so that each unit is retried and reported on its own.
 
 ### Stored item
 
@@ -101,7 +110,7 @@ A short task (`ScheduleSpec`) runs inside the trigger job. It writes no checkpoi
 
 ### Telemetry
 
-Names start with `Options.Prefix`. `<prefix>.job.lease_expired` and `<prefix>.job.overdue` are booleans set to `true`, `<prefix>.job.status` is the terminal status, `<prefix>.worker.outcome` is one of the four outcomes, and `<prefix>.worker.receive_count` is an integer. Log filters and alarms read these values, so tests fix them.
+Names start with `Options.Prefix`. `<prefix>.worker.queue` and the `queue` log key carry the configured queue name. `<prefix>.job.lease_expired` and `<prefix>.job.overdue` are booleans set to `true`, `<prefix>.job.status` is the terminal status, `<prefix>.worker.outcome` is one of the four outcomes, and `<prefix>.worker.receive_count` is an integer. Log filters and alarms read these values, so tests fix them.
 
 ## Alternatives considered
 
@@ -115,18 +124,22 @@ Names start with `Options.Prefix`. `<prefix>.job.lease_expired` and `<prefix>.jo
 - Extending a short scheduled task's lease on each heartbeat while it runs. Rejected because a hung task would then hold its period forever; a lease set per task keeps the bound explicit, as checkpoints do for jobs.
 - Canceling a subscriber's context on the stop signal. Rejected because the message then used up a receive and ran again, while a job handler on the same signal finishes its step.
 - A `Sender` in `TriggerEnv` and `RerunEnv`. Rejected because building one may already call the queue service, before a wrong argument is refused.
+- One list of registries shared by every queue in `Config`. Rejected because every queue would then handle every kind; listing registries per queue keeps a kind on the queues meant for it.
+- Queue drivers in `Config` instead of names. Rejected because opening the queues then happens before the loop can check them, and a missing queue could not be reported by its configured name.
+- Registrations checked across registries as they are made. Rejected because a registry does not know which queues it will serve; `Config.Validate` checks the registries of each queue together.
 
 ## Risks and open questions
 
-- The API may change before v1, in particular the split between `Codec` and `ItemCodec` and the fields of `Options`.
-- The DynamoDB and SQS drivers have been run only against an emulator (LocalStack 4.4.0), not against AWS. The wire tests fix the requests the drivers send.
+- The API may change before v1, in particular the split between `Codec`, `RunCodec` and `ItemCodec` and the fields of `Options`.
+- The DynamoDB and SQS drivers have been run only against an emulator (LocalStack 4.4.0), not against AWS. The `dynamostore` wire tests fix the requests `Take` and `Get` send; `sqsqueue` has no wire tests.
 - SQS hides a message for at most 12 hours from its first receive. A job longer than that keeps its item lease, but its message is received and sent again by other workers every few minutes, with a warning on every heartbeat.
-- The scheduled-task parts of `Codec`, and the names `ScheduleDef`, `ScheduleSpec` and `Schedule`, are to be reorganized in v0.2.0.
+- Event subscriptions added after `New` are not checked across the registries of a queue, and they must not be added while `Run` reads them.
+- A kind handled by several queues has no single destination yet for the jobs the library sends itself (scheduled units, triggers, reruns). Undecided until the dispatcher (#8) picks a rule: the first queue in `Config` order, a refusal when such a kind is on two queues, or an explicit field. Units of a long scheduled task go to the queue of their trigger job, and `ScheduledJobs.Kind` is not checked against that queue's kinds, so units of a kind the queue lacks are kept until the dead-letter queue takes them.
 - A failed `Protect` is logged and tried again at the next heartbeat; the job runs unprotected in between. A failed `Unprotect` is tried again before the next receive.
 
 ## Verification
 
-- Unit tests on the root package run the loop on `memqueue` and `memstore` with a fake clock, and use `testing/synctest` for the heartbeat. They follow the common uses: a job run to the end, retries and the failure limit, a duplicate delivery, heartbeat, stop and protection, events, scheduled tasks and reruns.
+- Unit tests on the root package run the loop on `memqueue` and `memstore` with a fake clock, and use `testing/synctest` for the heartbeat. They follow the common uses: a job run to the end, retries and the failure limit, a duplicate delivery, heartbeat, stop and protection, events, scheduled tasks and reruns. Configuration tests build a loop from three queues with their own concurrency through a recording `OpenQueue`, and check every rejection of `Config.Validate` by its literal error. Other tests show that `New` tries every queue, names every one it can't open with each cause, opens all of them before checking any queue's limits, and gives each `OpenQueue` call its own `CallTimeout`. An `sqsqueue` unit test shows that `Resolve` fails on a missing queue. With three in-memory queues under `testing/synctest`, `Run` tests show that a queue holds at most its concurrency in handling, that a full queue does not keep the others from receiving, and that stopping releases every running job. A protection test with overlapping jobs shows protection held until the last one ends and removed once.
 - `internal/storetest` is one conformance suite run against `memstore` and, when `GOBWORKER_AWS_ENDPOINT` is set, against `dynamostore` on a fresh table. The `dynamostore` and `sqsqueue` integration tests run only on a local emulator, not in CI.
 - Wire tests fix, with literal values, the DynamoDB keys, attribute names, time strings and expressions that `Take` and `Get` send. Observe tests fix the span names, metric names, attribute names and their values.
 - `go vet`, `go test`, `go test -race -short` and `golangci-lint` run in CI.

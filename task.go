@@ -20,7 +20,7 @@ type Recorder interface {
 }
 
 // Handler runs a job. When it returns nil, the item must be terminal. When Stopping closes, it
-// finishes the current step and returns ErrReleased.
+// finishes the current step and returns ErrReleased. The loop's workers call handlers concurrently.
 type Handler[M Message] func(ctx context.Context, t *Task[M]) error
 
 // Spec describes a job kind. New fills zero Lease, MaxErrors, Backoff and Timeout from Deps.Options.

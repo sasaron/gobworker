@@ -25,7 +25,7 @@ type API interface {
 	UpdateItem(context.Context, *dynamodb.UpdateItemInput, ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error)
 }
 
-// Table is a gobworker.Store on one DynamoDB table.
+// Table is a gobworker.Store on one DynamoDB table. It is safe for concurrent use.
 type Table[M gobworker.Message] struct {
 	api       API
 	name      string

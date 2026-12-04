@@ -9,7 +9,8 @@ import (
 )
 
 // Codec translates between queue bodies and the user's messages, and adds the user's context and
-// span attributes. One codec serves one service.
+// span attributes. One codec serves one service, and the loop's workers call it concurrently. A service with scheduled tasks or reruns also needs
+// a RunCodec.
 type Codec[M Message] interface {
 	// Decode reads one queue body. It returns an error wrapping ErrUnreadable for a body it can't read
 	// (the loop keeps it) and ErrInvalid for a readable but wrong one (the loop counts and deletes it).
@@ -23,9 +24,14 @@ type Codec[M Message] interface {
 	Context(ctx context.Context, m M) context.Context
 	// Attributes are span attributes for a job, as with its tenant.
 	Attributes(m M) []attribute.KeyValue
+}
+
+// RunCodec builds the jobs the library starts itself: the trigger and the units of a scheduled task,
+// and a rerun. The loop needs it when a registry lists periods; Trigger and Rerun always need it.
+type RunCodec[M Message] interface {
 	// Scheduled returns the job of one unit of a long scheduled task, from the unit's message.
 	Scheduled(unit M, jobID, kind, schedule string) M
-	// Trigger returns the job that runs a scheduled task once, carrying the scheduled time as formatted by the loop.
+	// Trigger returns the job that runs a scheduled task once, carrying the scheduled time as Trigger formats it with Options.
 	Trigger(jobID, kind, schedule, scheduledAt string) (M, error)
 	// ScheduledAt reads back the scheduled time that Trigger put in the message.
 	ScheduledAt(m M) (string, error)

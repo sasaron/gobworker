@@ -38,7 +38,7 @@ type Client interface {
 	GetQueueUrl(context.Context, *sqs.GetQueueUrlInput, ...func(*sqs.Options)) (*sqs.GetQueueUrlOutput, error)
 }
 
-// Queue is a gobworker.Queue on one SQS standard queue.
+// Queue is a gobworker.Queue on one SQS standard queue. It is safe for concurrent use.
 type Queue struct {
 	api API
 	url string

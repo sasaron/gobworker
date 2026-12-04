@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"runtime/debug"
+	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -19,25 +21,28 @@ import (
 type Deps[M Message] struct {
 	// Service names the service in items, logs and telemetry.
 	Service string
-	// Options fill the zero fields of the registry's job kinds; zero fields take the library defaults.
+	// Options fill the zero fields of the registries' job kinds; zero fields take the library defaults.
 	Options Options
-	// Queue is the one queue the loop reads.
-	Queue Queue
+	// Config names the queues and the registries that handle them.
+	Config Config[M]
+	// OpenQueue opens a queue Config names. New calls it once per queue; the context has a CallTimeout
+	// deadline and ends when OpenQueue returns.
+	OpenQueue func(ctx context.Context, name string) (Queue, error)
 	// Store keeps the job items.
 	Store Store[M]
-	// Registry holds the job kinds, subscriptions and scheduled tasks.
-	Registry *Registry[M]
 	// Codec reads queue bodies and writes the messages the loop sends.
 	Codec Codec[M]
-	// IDs is needed when the registry has long scheduled tasks.
+	// RunCodec is needed when a registry lists periods.
+	RunCodec RunCodec[M]
+	// IDs is needed when a registry has long scheduled tasks.
 	IDs IDs
-	// Protector may be nil: then nothing is protected.
+	// Protector may be nil: then nothing is protected. It protects while any job runs.
 	Protector Protector
-	// Clock is the system clock when nil.
+	// Clock is the system clock when nil. Workers call it concurrently.
 	Clock Clock
 	// Logger is slog.Default() when nil.
 	Logger *slog.Logger
-	// Rand is math/rand/v2's Float64 when nil.
+	// Rand is math/rand/v2's Float64 when nil. Workers call it concurrently.
 	Rand func() float64
 	// TracerProvider is the global one when nil.
 	TracerProvider trace.TracerProvider
@@ -45,15 +50,12 @@ type Deps[M Message] struct {
 	MeterProvider metric.MeterProvider
 }
 
-// Loop receives one message at a time from one queue and handles it.
+// Loop receives messages from the queues its Config names and handles them.
 type Loop[M Message] struct {
 	service     string
-	queue       Queue
-	limits      QueueLimits
+	lanes       []*lane[M]
 	store       Store[M]
-	registry    *Registry[M]
 	codec       Codec[M]
-	jobs        map[string]Spec[M]
 	protector   Protector
 	clock       Clock
 	logger      *slog.Logger
@@ -64,16 +66,25 @@ type Loop[M Message] struct {
 	discarded   metric.Int64Counter
 	redelivered metric.Int64Counter
 
-	// protected stays true when unprotecting failed, so the loop unprotects again before the next receive.
-	protected bool
+	protection protection[M]
+}
+
+// protection is shared by the workers. Each running job that asks for protection holds a deadline,
+// its start plus Spec.Protect, and the process stays protected until the latest of them.
+type protection[M Message] struct {
+	mu    sync.Mutex
+	holds map[*jobRun[M]]time.Time
+	// until is the end of the protection last set, zero when unprotected. It stays set when
+	// unprotecting failed, so a worker unprotects again before its next receive.
+	until time.Time
 }
 
 const instrumentationName = "github.com/sasaron/gobworker"
 
 // names are the metric and span attribute names under the configured prefix.
 type names struct {
-	discarded, redelivered, service, eventType, receiveCount, outcome string
-	jobKind, jobID, jobStatus, leaseExpired, overdue                  string
+	discarded, redelivered, service, queue, eventType, receiveCount, outcome string
+	jobKind, jobID, jobStatus, leaseExpired, overdue                         string
 }
 
 func newNames(prefix string) names {
@@ -81,6 +92,7 @@ func newNames(prefix string) names {
 		discarded:    prefix + ".worker.discarded",
 		redelivered:  prefix + ".worker.redelivered",
 		service:      prefix + ".worker.service",
+		queue:        prefix + ".worker.queue",
 		eventType:    prefix + ".worker.event_type",
 		receiveCount: prefix + ".worker.receive_count",
 		outcome:      prefix + ".worker.outcome",
@@ -92,15 +104,19 @@ func newNames(prefix string) names {
 	}
 }
 
-// New checks every job kind, including the trigger kinds of scheduled tasks, against the queue's
-// and the protector's limits.
-func New[M Message](d Deps[M]) (*Loop[M], error) {
-	if d.Service == "" || d.Queue == nil || d.Store == nil || d.Registry == nil || d.Codec == nil {
+// New opens every configured queue and checks the job kinds of each, including the trigger kinds
+// of scheduled tasks, against that queue's and the protector's limits. It refuses to start if any
+// queue can't be opened, and names every such queue in its error.
+func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
+	if d.Service == "" || d.OpenQueue == nil || d.Store == nil || d.Codec == nil {
 		return nil, errors.New("gobworker: missing dependencies")
 	}
 	clock, logger := orClock(d.Clock), orLogger(d.Logger)
 	opts := d.Options.WithDefaults()
 	if err := opts.Validate(); err != nil {
+		return nil, err
+	}
+	if err := d.Config.Validate(); err != nil {
 		return nil, err
 	}
 	n := newNames(opts.Prefix)
@@ -129,35 +145,29 @@ func New[M Message](d Deps[M]) (*Loop[M], error) {
 	if r == nil {
 		r = rand.Float64
 	}
-	jobs, err := d.Registry.loopJobs(opts, d.Service, d.Queue, d.Codec, d.IDs, logger)
-	if err != nil {
-		return nil, err
-	}
-	limits := d.Queue.Limits()
-	if err := checkLoopLimits(opts, limits); err != nil {
-		return nil, err
-	}
 	var protect ProtectLimits
 	if d.Protector != nil {
 		protect = d.Protector.Limits()
 	}
-	for kind, s := range jobs {
-		if err := checkLimits(s, limits); err != nil {
-			return nil, fmt.Errorf("gobworker: job kind %s: %w", kind, err)
+	queues, err := openQueues(ctx, d, opts.CallTimeout)
+	if err != nil {
+		return nil, err
+	}
+	lanes := make([]*lane[M], 0, len(d.Config.Queues))
+	for i, qc := range d.Config.Queues {
+		ln, err := newLane(d, qc, queues[i], opts, protect, logger)
+		if err != nil {
+			return nil, err
 		}
-		if err := checkProtect(s, d.Protector != nil, protect); err != nil {
-			return nil, fmt.Errorf("gobworker: job kind %s: %w", kind, err)
-		}
+		lanes = append(lanes, ln)
 	}
 	return &Loop[M]{
 		service:     d.Service,
-		queue:       d.Queue,
-		limits:      limits,
+		lanes:       lanes,
 		store:       d.Store,
-		registry:    d.Registry,
 		codec:       d.Codec,
-		jobs:        jobs,
 		protector:   d.Protector,
+		protection:  protection[M]{holds: map[*jobRun[M]]time.Time{}},
 		clock:       clock,
 		logger:      logger,
 		rand:        r,
@@ -167,6 +177,59 @@ func New[M Message](d Deps[M]) (*Loop[M], error) {
 		discarded:   discarded,
 		redelivered: redelivered,
 	}, nil
+}
+
+// openQueues tries every queue so that one deploy reports all the missing ones, not just the first.
+func openQueues[M Message](ctx context.Context, d Deps[M], timeout time.Duration) ([]Queue, error) {
+	queues := make([]Queue, len(d.Config.Queues))
+	var parts []string
+	var errs []any
+	for i, qc := range d.Config.Queues {
+		q, err := openQueue(ctx, d, qc.Name, timeout)
+		if err != nil {
+			parts = append(parts, "queue "+strings.ReplaceAll(qc.Name, "%", "%%")+": %w")
+			errs = append(errs, err)
+			continue
+		}
+		queues[i] = q
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("gobworker: stopped while opening queues: %w", err)
+	}
+	if len(errs) > 0 {
+		return nil, fmt.Errorf("gobworker: can't open "+strings.Join(parts, "; "), errs...)
+	}
+	return queues, nil
+}
+
+func openQueue[M Message](ctx context.Context, d Deps[M], name string, timeout time.Duration) (Queue, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	q, err := d.OpenQueue(ctx, name)
+	if err == nil && q == nil {
+		err = errors.New("OpenQueue returned no queue")
+	}
+	return q, err
+}
+
+func newLane[M Message](d Deps[M], qc QueueConfig[M], q Queue, opts Options, protect ProtectLimits, logger *slog.Logger) (*lane[M], error) {
+	jobs, err := laneJobs(qc, q, opts, d.Service, d.Codec, d.RunCodec, d.IDs, logger)
+	if err != nil {
+		return nil, err
+	}
+	limits := q.Limits()
+	if err := checkLoopLimits(opts, limits); err != nil {
+		return nil, fmt.Errorf("gobworker: queue %s: %w", qc.Name, err)
+	}
+	for kind, s := range jobs {
+		if err := checkLimits(s, limits); err != nil {
+			return nil, fmt.Errorf("gobworker: queue %s: job kind %s: %w", qc.Name, kind, err)
+		}
+		if err := checkProtect(s, d.Protector != nil, protect); err != nil {
+			return nil, fmt.Errorf("gobworker: queue %s: job kind %s: %w", qc.Name, kind, err)
+		}
+	}
+	return &lane[M]{name: qc.Name, queue: q, limits: limits, registries: qc.Registries, jobs: jobs, concurrency: max(qc.Concurrency, 1)}, nil
 }
 
 func checkLimits[M Message](s Spec[M], l QueueLimits) error {
@@ -185,10 +248,10 @@ func checkLimits[M Message](s Spec[M], l QueueLimits) error {
 
 func checkLoopLimits(o Options, l QueueLimits) error {
 	if l.MaxReceiveWait > 0 && o.ReceiveWait > l.MaxReceiveWait {
-		return fmt.Errorf("gobworker: receive wait %v is longer than the queue's maximum %v", o.ReceiveWait, l.MaxReceiveWait)
+		return fmt.Errorf("receive wait %v is longer than the queue's maximum %v", o.ReceiveWait, l.MaxReceiveWait)
 	}
 	if l.MaxVisibility > 0 && o.RedeliveryMax > l.MaxVisibility {
-		return fmt.Errorf("gobworker: redelivery max %v is longer than the queue's maximum visibility %v", o.RedeliveryMax, l.MaxVisibility)
+		return fmt.Errorf("redelivery max %v is longer than the queue's maximum visibility %v", o.RedeliveryMax, l.MaxVisibility)
 	}
 	return nil
 }
@@ -221,18 +284,44 @@ func orLogger(l *slog.Logger) *slog.Logger {
 	return l
 }
 
-// Run receives until ctx is canceled. A job running when ctx is canceled gets the stop signal, and a
-// subscriber keeps an uncanceled context; Run returns after the handler returns, with no time limit.
+// Run receives until ctx is canceled. Each queue has as many workers as its concurrency, and each
+// worker receives one message and handles it to the end before it receives again, so a queue full
+// of long jobs does not hold up the others. A job running when ctx is canceled gets the stop signal,
+// and a subscriber keeps an uncanceled context; Run returns after every handler returns, with no
+// time limit.
 func (l *Loop[M]) Run(ctx context.Context) error {
+	var wg sync.WaitGroup
+	for _, ln := range l.lanes {
+		for range ln.concurrency {
+			wg.Go(func() { l.work(ctx, ln) })
+		}
+	}
+	wg.Wait()
+	return nil
+}
+
+func (l *Loop[M]) work(ctx context.Context, ln *lane[M]) {
 	for ctx.Err() == nil {
-		err := l.Once(ctx)
+		l.unprotect(ctx)
+		err := l.safeOnce(ctx, ln)
 		if err == nil || ctx.Err() != nil {
 			continue
 		}
-		l.logger.ErrorContext(ctx, "can't receive from the queue", "error", err)
+		l.logger.ErrorContext(ctx, "can't receive from the queue", "queue", ln.name, "error", err)
 		l.wait(ctx, l.opts.ReceiveRetry)
 	}
-	return nil
+}
+
+// safeOnce keeps a panic outside the handler, as in a codec or a driver, from ending the process
+// and with it every other worker's job. The message is left to redelivery.
+func (l *Loop[M]) safeOnce(ctx context.Context, ln *lane[M]) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			l.logger.ErrorContext(ctx, "worker panicked", "queue", ln.name, "cause_type", fmt.Sprintf("%T", p), "stack", string(debug.Stack()))
+			err = nil
+		}
+	}()
+	return l.once(ctx, ln)
 }
 
 func (l *Loop[M]) wait(ctx context.Context, d time.Duration) {
@@ -244,24 +333,28 @@ func (l *Loop[M]) wait(ctx context.Context, d time.Duration) {
 	}
 }
 
-// Once waits up to Options.ReceiveWait for one message and handles it to the end, as one turn of Run does.
+// Once waits up to Options.ReceiveWait for one message and handles it to the end, as one turn of a
+// Run worker does. It reads a loop of one queue only, since it can't tell which queue to wait on.
 // It returns only an error from receiving; how the message ended is in the logs and telemetry. Use
 // it to step a loop in tests, or to handle a fixed number of messages from a one-off task. Do not call
 // it concurrently with Run or with another Once on the same Loop.
 func (l *Loop[M]) Once(ctx context.Context) error {
+	if len(l.lanes) > 1 {
+		return errors.New("gobworker: Once reads one queue, and the loop has several")
+	}
 	l.unprotect(ctx)
-	return l.once(ctx)
+	return l.once(ctx, l.lanes[0])
 }
 
-func (l *Loop[M]) once(ctx context.Context) error {
+func (l *Loop[M]) once(ctx context.Context, ln *lane[M]) error {
 	rctx, cancel := context.WithTimeout(ctx, l.opts.ReceiveWait+l.opts.CallTimeout)
 	defer cancel()
-	r, ok, err := l.queue.Receive(rctx, l.opts.ReceiveWait)
+	r, ok, err := ln.queue.Receive(rctx, l.opts.ReceiveWait)
 	if err != nil {
 		return err
 	}
 	if ok {
-		l.handle(ctx, r)
+		l.handle(ctx, ln, r)
 	}
 	return nil
 }
@@ -270,6 +363,7 @@ func (l *Loop[M]) once(ctx context.Context) error {
 // retry (extend visibility and keep), or keep (leave as is).
 type delivery[M Message] struct {
 	l      *Loop[M]
+	ln     *lane[M]
 	r      Received
 	logger *slog.Logger
 	span   trace.Span
@@ -282,7 +376,7 @@ func (d *delivery[M]) ack(ctx context.Context) {
 	d.span.SetAttributes(attribute.String(d.l.names.outcome, "ack"))
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.l.opts.CallTimeout)
 	defer cancel()
-	if err := d.l.queue.Delete(dctx, d.r); err != nil {
+	if err := d.ln.queue.Delete(dctx, d.r); err != nil {
 		d.logger.WarnContext(ctx, "can't delete the message", "error", err)
 		return
 	}
@@ -295,7 +389,7 @@ func (d *delivery[M]) requeue(ctx context.Context, delay time.Duration) {
 	d.span.SetAttributes(attribute.String(d.l.names.outcome, "requeue"))
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.l.opts.CallTimeout)
 	defer cancel()
-	if err := d.l.queue.Requeue(dctx, d.r, d.l.clampDelay(delay)); err != nil {
+	if err := d.ln.queue.Requeue(dctx, d.r, d.ln.clampDelay(delay)); err != nil {
 		d.logger.WarnContext(ctx, "can't requeue the message; waiting for redelivery", "error", err)
 	}
 }
@@ -317,7 +411,7 @@ func (d *delivery[M]) retry(ctx context.Context, why string, args ...any) {
 	d.logger.WarnContext(ctx, "extending visibility; waiting for redelivery", attrs...)
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.l.opts.CallTimeout)
 	defer cancel()
-	if err := d.l.queue.ChangeVisibility(dctx, d.r, v); err != nil {
+	if err := d.ln.queue.ChangeVisibility(dctx, d.r, v); err != nil {
 		d.logger.WarnContext(ctx, "can't extend visibility", "error", err)
 	}
 }
@@ -337,24 +431,24 @@ func (d *delivery[M]) extend(ctx context.Context, leaseUntil time.Time) {
 	}
 	dctx, cancel := context.WithTimeout(ctx, d.l.opts.CallTimeout)
 	defer cancel()
-	if err := d.l.queue.ChangeVisibility(dctx, d.r, remaining); err != nil {
+	if err := d.ln.queue.ChangeVisibility(dctx, d.r, remaining); err != nil {
 		d.logger.WarnContext(ctx, "can't extend visibility", "error", err)
 	}
 }
 
-func (l *Loop[M]) clampDelay(d time.Duration) time.Duration {
-	if l.limits.MaxDelay > 0 {
-		return min(d, l.limits.MaxDelay)
+func (ln *lane[M]) clampDelay(d time.Duration) time.Duration {
+	if ln.limits.MaxDelay > 0 {
+		return min(d, ln.limits.MaxDelay)
 	}
 	return d
 }
 
 // The decode error is not logged: it quotes the unread values.
-func (l *Loop[M]) handle(ctx context.Context, r Received) {
+func (l *Loop[M]) handle(ctx context.Context, ln *lane[M], r Received) {
 	ctx, span := l.tracer.Start(ctx, "worker.handle", trace.WithSpanKind(trace.SpanKindConsumer),
-		trace.WithAttributes(attribute.String(l.names.service, l.service), attribute.Int(l.names.receiveCount, r.ReceiveCount)))
+		trace.WithAttributes(attribute.String(l.names.service, l.service), attribute.String(l.names.queue, ln.name), attribute.Int(l.names.receiveCount, r.ReceiveCount)))
 	defer span.End()
-	d := &delivery[M]{l: l, r: r, span: span, logger: l.logger.With("message_id", r.ID, "receive_count", r.ReceiveCount)}
+	d := &delivery[M]{l: l, ln: ln, r: r, span: span, logger: l.logger.With("queue", ln.name, "message_id", r.ID, "receive_count", r.ReceiveCount)}
 	env, err := l.codec.Decode(r.Body)
 	d.describe(env)
 	switch {
@@ -409,7 +503,7 @@ func (d *delivery[M]) describe(env Envelope[M]) {
 }
 
 func (l *Loop[M]) handleEvent(ctx context.Context, d *delivery[M], env Envelope[M]) {
-	fn, ok := l.registry.subscriber(env.Key)
+	fn, ok := d.ln.subscriber(env.Key)
 	if !ok {
 		d.keep(ctx, "no subscriber")
 		return
@@ -441,7 +535,7 @@ func (l *Loop[M]) handleJob(ctx context.Context, d *delivery[M], m M) {
 	ref := m.JobRef()
 	d.logger = d.logger.With("job_id", ref.ID, "kind", ref.Kind)
 	d.span.SetAttributes(append(l.jobAttrs(ref), l.codec.Attributes(m)...)...)
-	spec, ok := l.jobs[ref.Kind]
+	spec, ok := d.ln.jobs[ref.Kind]
 	if !ok {
 		d.keep(ctx, "no handler for the kind")
 		return
@@ -521,7 +615,7 @@ func (l *Loop[M]) retake(ctx context.Context, d *delivery[M], seen Item[M], maxE
 	return it, true
 }
 
-// jobRun is the state while a handler runs. Only the loop goroutine touches it.
+// jobRun is the state while a handler runs. Only its worker's goroutine touches it.
 type jobRun[M Message] struct {
 	l     *Loop[M]
 	d     *delivery[M]
@@ -541,7 +635,7 @@ func (l *Loop[M]) run(ctx context.Context, d *delivery[M], spec Spec[M], it Item
 	jr := &jobRun[M]{l: l, d: d, spec: spec, claim: it.Claim(), extending: true, overdueAt: it.CreatedAt.Add(spec.Timeout)}
 	hctx := l.codec.Context(context.WithoutCancel(ctx), it.Message)
 	d.extend(hctx, it.LeaseUntil)
-	l.protect(hctx, d.logger, spec)
+	l.protect(hctx, jr)
 
 	stop := make(chan struct{})
 	task := NewTask(it, spec.Lease, l.store, stop, l.clock)
@@ -593,13 +687,13 @@ func (jr *jobRun[M]) tick(ctx context.Context) {
 	case cur.LeaseUntil.Before(jr.l.clock.Now()):
 		jr.d.logger.ErrorContext(ctx, "lease expired and is not extended; stopping visibility extension")
 		jr.extending = false
-		jr.l.unprotect(ctx)
+		jr.l.release(ctx, jr)
 	default:
 		jr.d.extend(ctx, cur.LeaseUntil)
 		jr.overdue(ctx, cur)
 		// Not after the stop signal.
 		if !jr.stopping {
-			jr.l.protect(ctx, jr.d.logger, jr.spec)
+			jr.l.protect(ctx, jr)
 		}
 	}
 }
@@ -615,7 +709,7 @@ func (jr *jobRun[M]) overdue(ctx context.Context, cur Item[M]) {
 }
 
 func (jr *jobRun[M]) finish(ctx context.Context, err error) {
-	defer jr.l.unprotect(ctx)
+	defer jr.l.release(ctx, jr)
 	if jr.deleted {
 		return
 	}
@@ -704,31 +798,71 @@ func (l *Loop[M]) invoke(ctx context.Context, logger *slog.Logger, fn func() err
 	return fn()
 }
 
-// backoff jitters the wait by 10% so jobs that failed together aren't requeued together.
+// backoff jitters the wait by 10% so jobs that failed together aren't requeued together. requeue
+// caps it at the queue's maximum delay.
 func (l *Loop[M]) backoff(spec Spec[M], failures int) time.Duration {
-	d := time.Duration(float64(spec.backoffAfter(failures)) * (0.9 + 0.2*l.rand()))
-	return l.clampDelay(d)
+	return time.Duration(float64(spec.backoffAfter(failures)) * (0.9 + 0.2*l.rand()))
 }
 
-// protect does nothing when already protected. When refused, the job runs unprotected and the next tick retries.
-func (l *Loop[M]) protect(ctx context.Context, logger *slog.Logger, spec Spec[M]) {
-	if l.protected || spec.Protect == 0 || l.protector == nil {
+// protect adds jr's deadline on its first call and protects up to the latest deadline of the running
+// jobs, calling the protector only when that goes past the current protection. When refused, the
+// jobs run unprotected and the next heartbeat retries.
+func (l *Loop[M]) protect(ctx context.Context, jr *jobRun[M]) {
+	if jr.spec.Protect == 0 || l.protector == nil {
 		return
 	}
-	if err := l.protector.Protect(ctx, spec.Protect); err != nil {
-		logger.WarnContext(ctx, "can't set task protection; running unprotected", "error", err)
+	p := &l.protection
+	// The protector is called under the lock so that its state follows the order of the changes.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := l.clock.Now()
+	if _, ok := p.holds[jr]; !ok {
+		p.holds[jr] = now.Add(jr.spec.Protect)
+	}
+	var target time.Time
+	for _, t := range p.holds {
+		if t.After(target) {
+			target = t
+		}
+	}
+	if !target.After(p.until) {
 		return
 	}
-	l.protected = true
+	if err := l.protector.Protect(ctx, target.Sub(now)); err != nil {
+		jr.d.logger.WarnContext(ctx, "can't set task protection; running unprotected", "error", err)
+		return
+	}
+	p.until = target
 }
 
+// release drops jr's deadline and unprotects when no running job holds one.
+func (l *Loop[M]) release(ctx context.Context, jr *jobRun[M]) {
+	p := &l.protection
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.holds[jr]; !ok {
+		return
+	}
+	delete(p.holds, jr)
+	l.unprotectLocked(ctx)
+}
+
+// unprotect retries a failed unprotect once no job holds protection.
 func (l *Loop[M]) unprotect(ctx context.Context) {
-	if !l.protected {
+	p := &l.protection
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l.unprotectLocked(ctx)
+}
+
+func (l *Loop[M]) unprotectLocked(ctx context.Context) {
+	p := &l.protection
+	if len(p.holds) > 0 || p.until.IsZero() {
 		return
 	}
 	if err := l.protector.Unprotect(ctx); err != nil {
 		l.logger.WarnContext(ctx, "can't remove task protection; retrying later", "error", err)
 		return
 	}
-	l.protected = false
+	p.until = time.Time{}
 }

@@ -177,7 +177,7 @@ func newFixture(t *testing.T, bodies ...string) *fixture {
 	return newFixtureWith(t, gobworker.Options{}, nil, bodies...)
 }
 
-func newFixtureWith(t *testing.T, opts gobworker.Options, defs []gobworker.ScheduleDef, bodies ...string) *fixture {
+func newFixtureWith(t *testing.T, opts gobworker.Options, periods []gobworker.Period, bodies ...string) *fixture {
 	t.Helper()
 	clk := &clock{now: t0}
 	f := &fixture{
@@ -185,7 +185,7 @@ func newFixtureWith(t *testing.T, opts gobworker.Options, defs []gobworker.Sched
 		clock:   clk,
 		queue:   &queue{Queue: memqueue.New(memqueue.Options{Visibility: receiveVisibility, Clock: clk}), counts: map[string]int{}},
 		store:   &store{Store: memstore.New[msg](itemCodec{}), fail: map[string]error{}},
-		reg:     gobworker.NewRegistry[msg](defs...),
+		reg:     gobworker.NewRegistry[msg](periods...),
 		log:     &bytes.Buffer{},
 		initial: len(bodies),
 	}
@@ -195,23 +195,26 @@ func newFixtureWith(t *testing.T, opts gobworker.Options, defs []gobworker.Sched
 		}
 	}
 	f.deps = gobworker.Deps[msg]{
-		Service:  service,
-		Options:  opts,
-		Queue:    f.queue,
-		Store:    f.store,
-		Registry: f.reg,
-		Codec:    codec{service: service},
-		IDs:      ids{},
-		Clock:    clk,
-		Logger:   slog.New(slog.NewTextHandler(io.MultiWriter(f.log, io.Discard), nil)),
-		Rand:     func() float64 { return 0.5 },
+		Service: service,
+		Options: opts,
+		Config: gobworker.Config[msg]{Queues: []gobworker.QueueConfig[msg]{
+			{Name: "jobs", Registries: []*gobworker.Registry[msg]{f.reg}},
+		}},
+		OpenQueue: func(context.Context, string) (gobworker.Queue, error) { return f.queue, nil },
+		Store:     f.store,
+		Codec:     codec{service: service},
+		RunCodec:  runCodec{},
+		IDs:       ids{},
+		Clock:     clk,
+		Logger:    slog.New(slog.NewTextHandler(io.MultiWriter(f.log, io.Discard), nil)),
+		Rand:      func() float64 { return 0.5 },
 	}
 	return f
 }
 
 func (f *fixture) loop() *gobworker.Loop[msg] {
 	f.t.Helper()
-	l, err := gobworker.New(f.deps)
+	l, err := gobworker.New(f.t.Context(), f.deps)
 	if err != nil {
 		f.t.Fatalf("New() error = %v", err)
 	}

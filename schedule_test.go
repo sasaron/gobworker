@@ -18,8 +18,8 @@ var (
 	zone      = time.FixedZone("UTC+9", 9*60*60)
 	layout    = "2006-01-02T15:04:05-07:00"
 	schedOpts = gobworker.Options{Location: zone, TimeLayout: layout}
-	hourly    = gobworker.ScheduleDef{Name: "hourly", Every: time.Hour}
-	daily     = gobworker.ScheduleDef{Name: "daily", Every: 24 * time.Hour}
+	hourly    = gobworker.Period{Name: "hourly", Every: time.Hour}
+	daily     = gobworker.Period{Name: "daily", Every: 24 * time.Hour}
 )
 
 func format(t time.Time) string { return t.In(zone).Format(layout) }
@@ -30,19 +30,20 @@ type triggerFixture struct {
 	env   gobworker.TriggerEnv[msg]
 }
 
-func newTrigger(now time.Time, defs ...gobworker.ScheduleDef) *triggerFixture {
+func newTrigger(now time.Time, periods ...gobworker.Period) *triggerFixture {
 	clk := &clock{now: now}
 	tf := &triggerFixture{store: memstore.New[msg](itemCodec{}), queue: memqueue.New(memqueue.Options{Clock: clk})}
 	tf.env = gobworker.TriggerEnv[msg]{
-		Service:   service,
-		Schedules: defs,
-		Options:   schedOpts,
-		Codec:     codec{service: service},
-		IDs:       ids{},
-		Store:     tf.store,
-		Queue:     opened(tf.queue),
-		Clock:     clk,
-		Logger:    slog.New(slog.DiscardHandler),
+		Service:  service,
+		Periods:  periods,
+		Options:  schedOpts,
+		Codec:    codec{service: service},
+		RunCodec: runCodec{},
+		IDs:      ids{},
+		Store:    tf.store,
+		Queue:    opened(tf.queue),
+		Clock:    clk,
+		Logger:   slog.New(slog.DiscardHandler),
 	}
 	return tf
 }
@@ -55,7 +56,7 @@ func (tf *triggerFixture) run(t *testing.T, args ...string) error {
 // put writes an item for the run of name at at with attempt.
 func (tf *triggerFixture) put(t *testing.T, name string, at time.Time, attempt int, st gobworker.Status) {
 	t.Helper()
-	m, err := codec{}.Trigger(ids{}.Trigger(service, name, at, attempt), "schedule:"+name, name, format(at))
+	m, err := runCodec{}.Trigger(ids{}.Trigger(service, name, at, attempt), "schedule:"+name, name, format(at))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,6 +127,19 @@ func TestTrigger_NoTime_SendsCurrentPeriod(t *testing.T) {
 	}
 }
 
+// Trigger needs a RunCodec to build the trigger job, and sends nothing without one.
+func TestTrigger_NoRunCodec_Rejected(t *testing.T) {
+	tf := newTrigger(t0.Add(42*time.Minute), hourly)
+	tf.env.RunCodec = nil
+	err := tf.run(t, "hourly")
+	if err == nil || err.Error() != "gobworker: missing trigger dependencies" {
+		t.Errorf("Trigger() error = %v, want gobworker: missing trigger dependencies", err)
+	}
+	if n := len(tf.queue.Messages()); n != 0 {
+		t.Errorf("sent %d, want 0", n)
+	}
+}
+
 // A numbered attempt sends a daily run whose previous attempt failed, within the retry window, with
 // a job ID by attempt. The same attempt again is sent with the same job ID for the loop to drop.
 func TestTrigger_Attempt_RetriesFailedDailyRun(t *testing.T) {
@@ -171,11 +185,11 @@ func TestTrigger_Attempt_RetriesFailedDailyRun(t *testing.T) {
 	}
 }
 
-// scheduleFixture is a loop whose registry lists hourly.
-func scheduleFixture(t *testing.T, s gobworker.ScheduleSpec) *fixture {
+// scheduledFuncFixture is a loop whose registry lists hourly.
+func scheduledFuncFixture(t *testing.T, s gobworker.ScheduledFunc) *fixture {
 	t.Helper()
-	f := newFixtureWith(t, schedOpts, []gobworker.ScheduleDef{hourly})
-	if err := f.reg.AddSchedule("hourly", s); err != nil {
+	f := newFixtureWith(t, schedOpts, []gobworker.Period{hourly})
+	if err := f.reg.AddScheduledFunc("hourly", s); err != nil {
 		t.Fatal(err)
 	}
 	return f
@@ -184,7 +198,7 @@ func scheduleFixture(t *testing.T, s gobworker.ScheduleSpec) *fixture {
 func (f *fixture) trigger(t *testing.T, now time.Time) {
 	t.Helper()
 	e := gobworker.TriggerEnv[msg]{
-		Service: service, Schedules: []gobworker.ScheduleDef{hourly}, Options: schedOpts, Codec: codec{service: service}, IDs: ids{},
+		Service: service, Periods: []gobworker.Period{hourly}, Options: schedOpts, Codec: codec{service: service}, RunCodec: runCodec{}, IDs: ids{},
 		Store: f.store.Store, Queue: opened(f.queue), Clock: &clock{now: now}, Logger: slog.New(slog.DiscardHandler),
 	}
 	if err := gobworker.Trigger(t.Context(), []string{"schedule", "hourly"}, e); err != nil {
@@ -196,11 +210,11 @@ func (f *fixture) trigger(t *testing.T, now time.Time) {
 
 // The loop runs the task at the scheduled time of the trigger job and finishes the item. A second
 // copy for the same time finds the item terminal and is dropped.
-func TestLoop_TriggerJob_RunsScheduleOnce(t *testing.T) {
+func TestLoop_ScheduledFunc_RunsOnce(t *testing.T) {
 	var got []time.Time
 	var visibility time.Duration
 	var f *fixture
-	f = scheduleFixture(t, gobworker.ScheduleSpec{Lease: 10 * time.Minute, Handler: func(_ context.Context, at time.Time) error {
+	f = scheduledFuncFixture(t, gobworker.ScheduledFunc{Lease: 10 * time.Minute, Handler: func(_ context.Context, at time.Time) error {
 		got = append(got, at)
 		visibility = f.visibility("m-0")
 		return nil
@@ -213,7 +227,7 @@ func TestLoop_TriggerJob_RunsScheduleOnce(t *testing.T) {
 		t.Errorf("handler called at %v", got)
 	}
 	if visibility != 10*time.Minute {
-		t.Errorf("visibility while running = %v, want the schedule's lease 10m", visibility)
+		t.Errorf("visibility while running = %v, want the task's lease 10m", visibility)
 	}
 	it, err := f.store.Store.Get(t.Context(), "GLOBAL", ids{}.Trigger(service, "hourly", t0, 0))
 	if err != nil || it.Status != gobworker.StatusSucceeded {
@@ -224,12 +238,12 @@ func TestLoop_TriggerJob_RunsScheduleOnce(t *testing.T) {
 	}
 }
 
-// A long scheduled task registered with AddJobSchedule sends, when its trigger job runs, one job per
+// A long scheduled task registered with AddScheduledJobs sends, when its trigger job runs, one job per
 // unit under an ID derived from the schedule, the scheduled time and the unit key.
-func TestLoop_JobSchedule_SendsUnits(t *testing.T) {
+func TestLoop_ScheduledJobs_SendsUnits(t *testing.T) {
 	var listedAt time.Time
-	f := newFixtureWith(t, schedOpts, []gobworker.ScheduleDef{hourly})
-	if err := f.reg.AddJobSchedule("hourly", gobworker.Schedule[msg]{Kind: "import", Units: func(_ context.Context, at time.Time) ([]gobworker.Unit[msg], error) {
+	f := newFixtureWith(t, schedOpts, []gobworker.Period{hourly})
+	if err := f.reg.AddScheduledJobs("hourly", gobworker.ScheduledJobs[msg]{Kind: "import", Units: func(_ context.Context, at time.Time) ([]gobworker.Unit[msg], error) {
 		listedAt = at
 		return []gobworker.Unit[msg]{
 			{Key: "t-1", Message: msg{Tenant: "TENANT#t-1", Payload: "p"}},
@@ -307,7 +321,7 @@ func rerunEnv(t *testing.T, s *memstore.Store[msg], q *memqueue.Queue) gobworker
 	if err := reg.AddJob("import", gobworker.Spec[msg]{Rerunnable: true, Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
-	return gobworker.RerunEnv[msg]{Service: service, Registry: reg, Codec: codec{service: service}, IDs: ids{}, Store: s, Queue: opened(q), Logger: slog.New(slog.DiscardHandler)}
+	return gobworker.RerunEnv[msg]{Service: service, Registry: reg, Codec: codec{service: service}, RunCodec: runCodec{}, IDs: ids{}, Store: s, Queue: opened(q), Logger: slog.New(slog.DiscardHandler)}
 }
 
 // A failed job is sent again as a new job whose ID derives from it, with the same message otherwise.
@@ -338,5 +352,21 @@ func TestRerun_FailedJob_SentAsNewJob(t *testing.T) {
 	s.Put(gobworker.Item[msg]{Message: env.Job, Service: service, Status: gobworker.StatusRunning, Attempt: 1})
 	if err := gobworker.Rerun(t.Context(), rerunEnv(t, s, q), "TENANT#t-1", "job-1"); err == nil || len(q.Messages()) != 1 {
 		t.Errorf("second Rerun() error = %v, sent %d", err, len(q.Messages()))
+	}
+}
+
+// Rerun needs a RunCodec to build the new job, and sends nothing without one.
+func TestRerun_NoRunCodec_Rejected(t *testing.T) {
+	s := memstore.New[msg](itemCodec{})
+	s.Put(gobworker.Item[msg]{Message: message(), Service: service, Status: gobworker.StatusFailed, Attempt: 3})
+	q := memqueue.New(memqueue.Options{})
+	e := rerunEnv(t, s, q)
+	e.RunCodec = nil
+	err := gobworker.Rerun(t.Context(), e, "TENANT#t-1", "job-1")
+	if err == nil || err.Error() != "gobworker: missing rerun dependencies" {
+		t.Errorf("Rerun() error = %v, want gobworker: missing rerun dependencies", err)
+	}
+	if n := len(q.Messages()); n != 0 {
+		t.Errorf("sent %d, want 0", n)
 	}
 }

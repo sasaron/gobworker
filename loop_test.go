@@ -525,10 +525,61 @@ func TestNew_SpecBeyondQueueLimits_Rejected(t *testing.T) {
 			if err := f.reg.AddJob("import", spec); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := gobworker.New(f.deps); err == nil {
+			if _, err := gobworker.New(t.Context(), f.deps); err == nil {
 				t.Error("New() error = nil, want a limit error")
 			}
 		})
+	}
+}
+
+// A limit error names the queue whose limit the job kind passes.
+func TestNew_LeaseBeyondQueueVisibility_ErrorNamesQueue(t *testing.T) {
+	f := newFixture(t)
+	if err := f.reg.AddJob("import", gobworker.Spec[msg]{Handler: complete, Lease: 13 * time.Hour, Timeout: 24 * time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := gobworker.New(t.Context(), f.deps)
+	want := "gobworker: queue jobs: job kind import: lease 13h0m0s is longer than the queue's maximum visibility 12h0m0s"
+	if err == nil || err.Error() != want {
+		t.Errorf("New() error = %v, want %s", err, want)
+	}
+}
+
+// A loop without periods needs no RunCodec, so a codec for jobs and events alone is enough.
+func TestNew_NoPeriodsNoRunCodec_Builds(t *testing.T) {
+	f := newFixture(t)
+	f.deps.RunCodec = nil
+	if err := f.reg.AddJob("import", gobworker.Spec[msg]{Handler: complete}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gobworker.New(t.Context(), f.deps); err != nil {
+		t.Errorf("New() error = %v, want nil", err)
+	}
+}
+
+// A listed period needs a RunCodec to read the scheduled time back from its trigger job.
+func TestNew_PeriodWithoutRunCodec_Rejected(t *testing.T) {
+	f := newFixtureWith(t, gobworker.Options{}, []gobworker.Period{{Name: "hourly", Every: time.Hour}})
+	f.deps.RunCodec = nil
+	if err := f.reg.AddScheduledFunc("hourly", gobworker.ScheduledFunc{Handler: func(context.Context, time.Time) error { return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := gobworker.New(t.Context(), f.deps)
+	if err == nil || err.Error() != "gobworker: scheduled tasks need a RunCodec" {
+		t.Errorf("New() error = %v, want gobworker: scheduled tasks need a RunCodec", err)
+	}
+}
+
+// A long scheduled task needs a RunCodec too: its trigger job carries the scheduled time.
+func TestNew_ScheduledJobsWithoutRunCodec_Rejected(t *testing.T) {
+	f := newFixtureWith(t, gobworker.Options{}, []gobworker.Period{{Name: "hourly", Every: time.Hour}})
+	f.deps.RunCodec = nil
+	if err := f.reg.AddScheduledJobs("hourly", gobworker.ScheduledJobs[msg]{Kind: "import", Units: func(context.Context, time.Time) ([]gobworker.Unit[msg], error) { return nil, nil }}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := gobworker.New(t.Context(), f.deps)
+	if err == nil || err.Error() != "gobworker: scheduled tasks need a RunCodec" {
+		t.Errorf("New() error = %v, want gobworker: scheduled tasks need a RunCodec", err)
 	}
 }
 
