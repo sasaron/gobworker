@@ -25,7 +25,8 @@ type Deps[M Message] struct {
 	Options Options
 	// Config names the queues and the registries that handle them.
 	Config Config[M]
-	// OpenQueue opens a queue Config names.
+	// OpenQueue opens a queue Config names. New calls it once per queue; the context has a CallTimeout
+	// deadline and ends when OpenQueue returns.
 	OpenQueue func(ctx context.Context, name string) (Queue, error)
 	// Store keeps the job items.
 	Store Store[M]
@@ -104,7 +105,8 @@ func newNames(prefix string) names {
 }
 
 // New opens every configured queue and checks the job kinds of each, including the trigger kinds
-// of scheduled tasks, against that queue's and the protector's limits.
+// of scheduled tasks, against that queue's and the protector's limits. It refuses to start if any
+// queue can't be opened, and names every such queue in its error.
 func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
 	if d.Service == "" || d.OpenQueue == nil || d.Store == nil || d.Codec == nil {
 		return nil, errors.New("gobworker: missing dependencies")
@@ -177,35 +179,37 @@ func New[M Message](ctx context.Context, d Deps[M]) (*Loop[M], error) {
 	}, nil
 }
 
-// openQueues opens every configured queue before any is used, so that a missing one stops the loop
-// from starting and every one that can't be opened is reported, not just the first.
+// openQueues tries every queue so that one deploy reports all the missing ones, not just the first.
 func openQueues[M Message](ctx context.Context, d Deps[M], timeout time.Duration) ([]Queue, error) {
 	queues := make([]Queue, len(d.Config.Queues))
-	var names []string
-	var errs []error
+	var parts []string
+	var errs []any
 	for i, qc := range d.Config.Queues {
-		q, err := callValue(ctx, timeout, func(ctx context.Context) (Queue, error) { return d.OpenQueue(ctx, qc.Name) })
-		if err == nil && q == nil {
-			err = errors.New("OpenQueue returned no queue")
-		}
+		q, err := openQueue(ctx, d, qc.Name, timeout)
 		if err != nil {
-			names = append(names, qc.Name)
-			errs = append(errs, fmt.Errorf("queue %s: %w", qc.Name, err))
+			parts = append(parts, "queue "+strings.ReplaceAll(qc.Name, "%", "%%")+": %w")
+			errs = append(errs, err)
 			continue
 		}
 		queues[i] = q
 	}
-	if len(names) > 0 {
-		head := fmt.Errorf("gobworker: can't open queues %s", strings.Join(names, ", "))
-		return nil, errors.Join(append([]error{head}, errs...)...)
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("gobworker: stopped while opening queues: %w", err)
+	}
+	if len(errs) > 0 {
+		return nil, fmt.Errorf("gobworker: can't open "+strings.Join(parts, "; "), errs...)
 	}
 	return queues, nil
 }
 
-func callValue[T any](ctx context.Context, timeout time.Duration, fn func(context.Context) (T, error)) (T, error) {
+func openQueue[M Message](ctx context.Context, d Deps[M], name string, timeout time.Duration) (Queue, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return fn(ctx)
+	q, err := d.OpenQueue(ctx, name)
+	if err == nil && q == nil {
+		err = errors.New("OpenQueue returned no queue")
+	}
+	return q, err
 }
 
 func newLane[M Message](d Deps[M], qc QueueConfig[M], q Queue, opts Options, protect ProtectLimits, logger *slog.Logger) (*lane[M], error) {

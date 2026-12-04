@@ -33,7 +33,7 @@ type Options struct {
 	// ReceiveRetry is the wait before receiving again after a receive failed.
 	ReceiveRetry time.Duration
 	// CallTimeout bounds each store and queue call the loop makes itself, the Finalize, Finish and Send
-	// of the scheduled-task handlers, and the calls of Trigger. A receive gets ReceiveWait plus
+	// of the scheduled-task handlers, each OpenQueue call of New, and the calls of Trigger. A receive gets ReceiveWait plus
 	// CallTimeout. Calls a handler makes through Task use the handler's context.
 	CallTimeout time.Duration
 	// Location must have a fixed offset: stores compare lease times as strings. Scheduled times, and the
