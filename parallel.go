@@ -29,12 +29,6 @@ func Parallel[M Message](ctx context.Context, t *Task[M], limit, n int, fn func(
 	}
 	slots := make(chan struct{}, limit)
 	for i := range n {
-		// Check the signal first so a free slot doesn't win over it.
-		select {
-		case <-t.Stopping():
-			fail(ErrReleased)
-		default:
-		}
 		if failed() {
 			break
 		}
@@ -44,6 +38,13 @@ func Parallel[M Message](ctx context.Context, t *Task[M], limit, n int, fn func(
 		case <-ctx.Done():
 			fail(ctx.Err())
 		case slots <- struct{}{}:
+			// The select may pick a slot freed after the signal closed; check the signal again.
+			select {
+			case <-t.Stopping():
+				<-slots
+				fail(ErrReleased)
+			default:
+			}
 		}
 		if failed() {
 			break
