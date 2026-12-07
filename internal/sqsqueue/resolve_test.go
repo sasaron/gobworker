@@ -30,3 +30,113 @@ func TestResolve_MissingQueue_Fails(t *testing.T) {
 		t.Errorf("Resolve() error = %v, want %s", err, want)
 	}
 }
+
+const queueURL = "https://sqs.us-east-1.amazonaws.com/123456789012/imports"
+
+// existing is a client for one queue with the given attributes.
+type existing struct {
+	sqsqueue.Client
+	attributes map[string]string
+	denied     error
+	asked      *sqs.GetQueueAttributesInput
+}
+
+func (*existing) GetQueueUrl(context.Context, *sqs.GetQueueUrlInput, ...func(*sqs.Options)) (*sqs.GetQueueUrlOutput, error) {
+	return &sqs.GetQueueUrlOutput{QueueUrl: new(queueURL)}, nil
+}
+
+func (e *existing) GetQueueAttributes(_ context.Context, in *sqs.GetQueueAttributesInput, _ ...func(*sqs.Options)) (*sqs.GetQueueAttributesOutput, error) {
+	e.asked = in
+	if e.denied != nil {
+		return nil, e.denied
+	}
+	return &sqs.GetQueueAttributesOutput{Attributes: e.attributes}, nil
+}
+
+func withPolicy(policy string) *existing {
+	return &existing{attributes: map[string]string{"RedrivePolicy": policy}}
+}
+
+func TestResolve_RedrivePolicy_ReportsItsMaxReceiveCount(t *testing.T) {
+	q, err := sqsqueue.Resolve(t.Context(), withPolicy(`{"deadLetterTargetArn":"arn:aws:sqs:us-east-1:123456789012:imports-dlq","maxReceiveCount":20}`), "imports")
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if got := q.Limits().MaxReceives; got != 20 {
+		t.Errorf("Limits().MaxReceives = %d, want 20", got)
+	}
+}
+
+// The AWS SDK examples write the count as a quoted number.
+func TestResolve_RedrivePolicyWithQuotedCount_ReportsItsMaxReceiveCount(t *testing.T) {
+	q, err := sqsqueue.Resolve(t.Context(), withPolicy(`{"maxReceiveCount":"5","deadLetterTargetArn":"arn:aws:sqs:us-east-1:123456789012:imports-dlq"}`), "imports")
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if got := q.Limits().MaxReceives; got != 5 {
+		t.Errorf("Limits().MaxReceives = %d, want 5", got)
+	}
+}
+
+func TestResolve_NoRedrivePolicy_ReportsNoReceiveLimit(t *testing.T) {
+	q, err := sqsqueue.Resolve(t.Context(), &existing{}, "imports")
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if got := q.Limits().MaxReceives; got != 0 {
+		t.Errorf("Limits().MaxReceives = %d, want 0", got)
+	}
+}
+
+// The driver then reports no limit rather than guess one, and the loop warns.
+func TestResolve_RedrivePolicyWithoutCount_ReportsNoReceiveLimit(t *testing.T) {
+	q, err := sqsqueue.Resolve(t.Context(), withPolicy(`{"deadLetterTargetArn":"arn:aws:sqs:us-east-1:123456789012:imports-dlq"}`), "imports")
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if got := q.Limits().MaxReceives; got != 0 {
+		t.Errorf("Limits().MaxReceives = %d, want 0", got)
+	}
+}
+
+func TestResolve_ResolvedQueue_AsksForItsRedrivePolicyOnly(t *testing.T) {
+	c := &existing{}
+	if _, err := sqsqueue.Resolve(t.Context(), c, "imports"); err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if c.asked == nil || *c.asked.QueueUrl != queueURL || len(c.asked.AttributeNames) != 1 || c.asked.AttributeNames[0] != "RedrivePolicy" {
+		t.Errorf("GetQueueAttributes input = %+v, want RedrivePolicy of %s", c.asked, queueURL)
+	}
+}
+
+// A role without the action fails at start, with the action named, instead of running without a limit.
+func TestResolve_RedrivePolicyDenied_FailsNamingTheAction(t *testing.T) {
+	c := &existing{denied: errors.New("AccessDenied: not authorized")}
+	q, err := sqsqueue.Resolve(t.Context(), c, "imports")
+	want := "sqsqueue: can't read the redrive policy of queue imports with GetQueueAttributes: AccessDenied: not authorized"
+	if q != nil || err == nil || err.Error() != want {
+		t.Errorf("Resolve() = %v, %v, want no queue and %s", q, err, want)
+	}
+}
+
+func TestResolve_RedrivePolicyWithZeroCount_Fails(t *testing.T) {
+	q, err := sqsqueue.Resolve(t.Context(), withPolicy(`{"maxReceiveCount":0}`), "imports")
+	want := "sqsqueue: queue imports: redrive policy has maxReceiveCount 0, want a positive whole number"
+	if q != nil || err == nil || err.Error() != want {
+		t.Errorf("Resolve() = %v, %v, want no queue and %s", q, err, want)
+	}
+}
+
+func TestResolve_UnreadableRedrivePolicy_Fails(t *testing.T) {
+	q, err := sqsqueue.Resolve(t.Context(), withPolicy(`{"maxReceiveCount":`), "imports")
+	want := "sqsqueue: queue imports: can't read the redrive policy: unexpected end of JSON input"
+	if q != nil || err == nil || err.Error() != want {
+		t.Errorf("Resolve() = %v, %v, want no queue and %s", q, err, want)
+	}
+}
+
+func TestNew_ReadsNothing_ReportsNoReceiveLimit(t *testing.T) {
+	if got := sqsqueue.New(nil, queueURL).Limits().MaxReceives; got != 0 {
+		t.Errorf("Limits().MaxReceives = %d, want 0", got)
+	}
+}

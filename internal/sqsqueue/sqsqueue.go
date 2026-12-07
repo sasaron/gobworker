@@ -1,11 +1,12 @@
 // Package sqsqueue sends and receives on one Amazon SQS standard queue. It doesn't read bodies.
 //
 // The driver calls SendMessage, ReceiveMessage, DeleteMessage and ChangeMessageVisibility, and
-// GetQueueUrl in Resolve.
+// GetQueueUrl and GetQueueAttributes in Resolve.
 package sqsqueue
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"time"
@@ -32,38 +33,75 @@ type API interface {
 	ChangeMessageVisibility(context.Context, *sqs.ChangeMessageVisibilityInput, ...func(*sqs.Options)) (*sqs.ChangeMessageVisibilityOutput, error)
 }
 
-// Client also resolves queue names.
+// Client also resolves queue names and reads the redrive policy.
 type Client interface {
 	API
 	GetQueueUrl(context.Context, *sqs.GetQueueUrlInput, ...func(*sqs.Options)) (*sqs.GetQueueUrlOutput, error)
+	GetQueueAttributes(context.Context, *sqs.GetQueueAttributesInput, ...func(*sqs.Options)) (*sqs.GetQueueAttributesOutput, error)
 }
 
 // Queue is a worker.Queue on one SQS standard queue. It is safe for concurrent use.
 type Queue struct {
-	api API
-	url string
+	api         API
+	url         string
+	maxReceives int
 }
 
-// New uses the queue at url.
+// New uses the queue at url. It reads nothing, so the queue reports no receive limit.
 func New(api API, url string) *Queue {
 	return &Queue{api: api, url: url}
 }
 
-// Resolve looks up the URL of the queue named name.
+// Resolve looks up the URL of the queue named name and reads the receive limit from its redrive
+// policy. A process that only sends resolves the same way, so it needs sqs:GetQueueAttributes too.
 func Resolve(ctx context.Context, api Client, name string) (*Queue, error) {
 	out, err := api.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: &name})
 	if err != nil {
 		return nil, fmt.Errorf("sqsqueue: can't resolve queue %s: %w", name, err)
 	}
-	return New(api, aws.ToString(out.QueueUrl)), nil
+	attrs, err := api.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{
+		QueueUrl:       out.QueueUrl,
+		AttributeNames: []types.QueueAttributeName{types.QueueAttributeNameRedrivePolicy},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("sqsqueue: can't read the redrive policy of queue %s with GetQueueAttributes: %w", name, err)
+	}
+	q := New(api, aws.ToString(out.QueueUrl))
+	if q.maxReceives, err = maxReceives(attrs.Attributes[string(types.QueueAttributeNameRedrivePolicy)]); err != nil {
+		return nil, fmt.Errorf("sqsqueue: queue %s: %w", name, err)
+	}
+	return q, nil
+}
+
+// maxReceives is zero without a policy. Policies are written with the count as a number or as a
+// quoted number, and json.Number reads both.
+func maxReceives(policy string) (int, error) {
+	if policy == "" {
+		return 0, nil
+	}
+	var p struct {
+		MaxReceiveCount json.Number `json:"maxReceiveCount"`
+	}
+	if err := json.Unmarshal([]byte(policy), &p); err != nil {
+		return 0, fmt.Errorf("can't read the redrive policy: %w", err)
+	}
+	if p.MaxReceiveCount == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(p.MaxReceiveCount.String())
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("redrive policy has maxReceiveCount %s, want a positive whole number", p.MaxReceiveCount)
+	}
+	return n, nil
 }
 
 // URL is the queue URL.
 func (q *Queue) URL() string { return q.url }
 
-// Limits are the SQS maximum delay, visibility and receive wait.
+// Limits are the SQS maximum delay, visibility and receive wait, and the redrive policy's
+// maxReceiveCount: SQS moves a message whose receive count would pass it to the dead-letter queue.
 func (q *Queue) Limits() worker.QueueLimits {
-	return worker.QueueLimits{MaxDelay: MaxDelay, MaxVisibility: MaxVisibility, MaxReceiveWait: MaxReceiveWait}
+	return worker.QueueLimits{MaxDelay: MaxDelay, MaxVisibility: MaxVisibility, MaxReceiveWait: MaxReceiveWait, MaxReceives: q.maxReceives}
 }
 
 // Send rejects a delay over MaxDelay before calling SQS.

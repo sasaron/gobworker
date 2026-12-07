@@ -10,13 +10,22 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 
+	"github.com/sasaron/gobworker/internal/queuetest"
 	"github.com/sasaron/gobworker/internal/sqsqueue"
 	"github.com/sasaron/gobworker/internal/worker"
 )
 
 // newQueue creates a queue per test at GOBWORKER_AWS_ENDPOINT and skips the test without one.
 func newQueue(t *testing.T) *sqsqueue.Queue {
+	t.Helper()
+	q, _ := newQueueWithLimit(t, 0)
+	return q
+}
+
+// newQueueWithLimit also creates a dead-letter queue when maxReceives is above zero, and returns it.
+func newQueueWithLimit(t *testing.T, maxReceives int) (q, dead *sqsqueue.Queue) {
 	t.Helper()
 	ep := os.Getenv("GOBWORKER_AWS_ENDPOINT")
 	if ep == "" || testing.Short() {
@@ -29,25 +38,38 @@ func newQueue(t *testing.T) *sqsqueue.Queue {
 			return aws.Credentials{AccessKeyID: "test", SecretAccessKey: "test"}, nil
 		}),
 	})
-	name := fmt.Sprintf("gobworker-test-%016x", rand.Uint64()) //nolint:gosec // names only need to differ between tests
-	out, err := api.CreateQueue(t.Context(), &sqs.CreateQueueInput{
-		QueueName:  &name,
-		Attributes: map[string]string{"VisibilityTimeout": "30"},
-	})
-	if err != nil {
-		t.Fatalf("CreateQueue() error = %v", err)
+	create := func(name string, attributes map[string]string) string {
+		out, err := api.CreateQueue(t.Context(), &sqs.CreateQueueInput{QueueName: &name, Attributes: attributes})
+		if err != nil {
+			t.Fatalf("CreateQueue() error = %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = api.DeleteQueue(context.Background(), &sqs.DeleteQueueInput{QueueUrl: out.QueueUrl})
+		})
+		return *out.QueueUrl
 	}
-	t.Cleanup(func() {
-		_, _ = api.DeleteQueue(context.Background(), &sqs.DeleteQueueInput{QueueUrl: out.QueueUrl})
-	})
+	name := fmt.Sprintf("gobworker-test-%016x", rand.Uint64()) //nolint:gosec // names only need to differ between tests
+	attributes := map[string]string{"VisibilityTimeout": "30"}
+	if maxReceives > 0 {
+		deadURL := create(name+"-dead", nil)
+		out, err := api.GetQueueAttributes(t.Context(), &sqs.GetQueueAttributesInput{
+			QueueUrl: &deadURL, AttributeNames: []types.QueueAttributeName{types.QueueAttributeNameQueueArn},
+		})
+		if err != nil {
+			t.Fatalf("GetQueueAttributes() error = %v", err)
+		}
+		attributes["RedrivePolicy"] = fmt.Sprintf(`{"deadLetterTargetArn":%q,"maxReceiveCount":%d}`, out.Attributes["QueueArn"], maxReceives)
+		dead = sqsqueue.New(api, deadURL)
+	}
+	url := create(name, attributes)
 	q, err := sqsqueue.Resolve(t.Context(), api, name)
 	if err != nil {
 		t.Fatalf("Resolve() error = %v", err)
 	}
-	if q.URL() != *out.QueueUrl {
-		t.Fatalf("resolved URL = %s, want %s", q.URL(), *out.QueueUrl)
+	if q.URL() != url {
+		t.Fatalf("resolved URL = %s, want %s", q.URL(), url)
 	}
-	return q
+	return q, dead
 }
 
 func receive(t *testing.T, q *sqsqueue.Queue, wait time.Duration) (worker.Received, bool) {
@@ -124,5 +146,37 @@ func TestQueue_Requeue_Integration(t *testing.T) {
 	}
 	if _, ok := receive(t, q, 0); ok {
 		t.Error("the original message is still there")
+	}
+}
+
+func TestQueue_Conformance_Integration(t *testing.T) {
+	queuetest.Run(t, func(t *testing.T, maxReceives int) worker.Queue {
+		t.Helper()
+		q, _ := newQueueWithLimit(t, maxReceives)
+		return q
+	})
+}
+
+// The conformance cases see only that the message stops coming; this sees where it went.
+func TestQueue_ReceivedMaxReceiveCountTimes_MovedToDeadLetterQueue_Integration(t *testing.T) {
+	q, dead := newQueueWithLimit(t, 2)
+	if err := q.Send(t.Context(), []byte("body"), 0); err != nil {
+		t.Fatal(err)
+	}
+	for want := 1; want <= 2; want++ {
+		r, ok := receive(t, q, time.Second)
+		if !ok || r.ReceiveCount != want {
+			t.Fatalf("received = %v, count %d, want count %d", ok, r.ReceiveCount, want)
+		}
+		if err := q.ChangeVisibility(t.Context(), r, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if r, ok := receive(t, q, time.Second); ok {
+		t.Fatalf("received a third time, count %d", r.ReceiveCount)
+	}
+	if r, ok := receive(t, dead, 5*time.Second); !ok || string(r.Body) != "body" {
+		t.Errorf("dead-letter queue gave %+v, %v, want the body", r, ok)
 	}
 }
