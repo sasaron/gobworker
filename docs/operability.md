@@ -22,6 +22,8 @@ A failure that can be written to the job item stays in the item. A failure that 
 
 An event has no item, so an event whose subscriber keeps failing is found only in the dead-letter queue.
 
+Whether the receives are ever used up depends on the queue. `Run` logs a warning at start for a queue that reports no receive limit, such as an SQS queue without a redrive policy; there, a message the loop keeps comes back until the queue's retention ends.
+
 With the defaults, a job fails for good at its fifth failure, after backoffs of 1, 2, 4 and 8 minutes: about 15 minutes after the first one. An outage of something the handler calls that lasts longer leaves `failed` items, which someone then has to run again.
 
 ### How a received message ends
@@ -120,6 +122,7 @@ Log messages and keys are not a contract, apart from the few that tests fix. The
 
 | Message | Level | Meaning |
 | --- | --- | --- |
+| `queue reports no receive limit; a kept message returns for as long as the queue retains it` | Warn | At start: nothing bounds a kept message on this queue |
 | `discarded an invalid message` | Error | A message was deleted unhandled |
 | `waiting for redelivery` | Warn | `keep`, with the reason |
 | `extending visibility; waiting for redelivery` | Warn | `retry`, with the reason and the visibility |
@@ -190,7 +193,7 @@ Three attributes are new, on the span as well. Their values are closed lists.
 - The two counters exist because a job that never returns records no histogram
 - `<prefix>.job.duration` is recorded by the receive that ends the job, and only when the attempt is its own. The canceling item past its lease gets `job.status` too. A job canceled before it was taken records nothing
 - No metric carries the job ID or the tenant
-- `last_receive` needs the queue driver to report how many receives it allows, through a new field of `QueueLimits`. Without that the attribute is never set
+- `last_receive` reads the queue's receive limit, `QueueLimits.MaxReceives`, which the drivers report now. On a queue that reports none it is never set
 
 ### Semantic conventions
 
@@ -220,7 +223,7 @@ In `dynamostore` the three writes that fail a job also copy the service name int
 ## Not verified
 
 - The alarm thresholds have not been tried on a running service
-- Which receive is the last one under a `maxReceiveCount` has not been measured on SQS; `last_receive` depends on it
+- The last receive is the one whose count equals `maxReceiveCount`: the SQS API reference says a message is moved when its count exceeds it, and LocalStack behaves so. It has not been measured on SQS itself
 - The charts were rendered with mermaid-cli and read; how GitHub renders them was not checked
 
 ## Versions
@@ -229,4 +232,5 @@ Versions `go.mod` holds are not listed.
 
 | Subject | Version | Note |
 | --- | --- | --- |
+| LocalStack | 4.4.0 | The emulator the queue cases ran on |
 | OpenTelemetry semantic conventions | v1.45.0 | The release the planned names follow. `messaging.system.name` was `messaging.system` up to v1.44.0 |

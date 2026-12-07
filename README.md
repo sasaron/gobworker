@@ -220,11 +220,11 @@ Enable TTL on `expires_at` to delete finished items. IAM actions on the table: `
 
 ### sqsqueue
 
-IAM actions on the queue: `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility`, plus `sqs:GetQueueUrl` for `Resolve`.
+IAM actions on the queue: `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility`, plus `sqs:GetQueueUrl` and `sqs:GetQueueAttributes` for `Resolve`. A process that only sends, such as a scheduler, needs `sqs:SendMessage` and the two actions of `Resolve`.
 
 The queue needs:
 
-- A redrive policy to a dead-letter queue. Messages the loop keeps, such as an unreadable body or a kind without a handler, leave the queue only through it, or when the queue's retention period ends and the message is deleted. A job that fails is not one of them: it ends as a `failed` item and its message is deleted
+- A redrive policy to a dead-letter queue. Messages the loop keeps, such as an unreadable body or a kind without a handler, leave the queue only through it, or when the queue's retention period ends and the message is deleted. A job that fails is not one of them: it ends as a `failed` item and its message is deleted. `Resolve` reads the policy's `maxReceiveCount`, and `Run` logs a warning for a queue that reports no receive limit: one without a policy, or one built with `New`
 - A visibility timeout longer than the longest subscriber. Nothing extends the visibility while a subscriber runs; for jobs the loop sets it from the lease
 - A receive wait (`Options.ReceiveWait`) of at most 20 seconds, which `Run` checks
 

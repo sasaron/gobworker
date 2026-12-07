@@ -239,6 +239,11 @@ func (l *Loop[M]) start(ctx context.Context) error {
 		}
 		lanes = append(lanes, ln)
 	}
+	for _, ln := range lanes {
+		if ln.limits.MaxReceives == 0 {
+			l.logger.WarnContext(ctx, "queue reports no receive limit; a kept message returns for as long as the queue retains it", "queue", ln.name)
+		}
+	}
 	l.lanes = lanes
 	return nil
 }
@@ -352,6 +357,9 @@ func checkLoopLimits(o Options, l QueueLimits) error {
 	}
 	if l.MaxVisibility > 0 && o.RedeliveryMax > l.MaxVisibility {
 		return fmt.Errorf("redelivery max %v is longer than the queue's maximum visibility %v", o.RedeliveryMax, l.MaxVisibility)
+	}
+	if l.MaxReceives < 0 {
+		return fmt.Errorf("the queue's maximum receives %d is negative", l.MaxReceives)
 	}
 	return nil
 }

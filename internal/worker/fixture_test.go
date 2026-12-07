@@ -20,6 +20,11 @@ const service = "reports"
 
 var t0 = time.Date(2026, 9, 27, 10, 0, 0, 0, time.UTC)
 
+// limits are those of an SQS queue with a redrive policy.
+var limits = worker.QueueLimits{
+	MaxDelay: memqueue.DefaultMaxDelay, MaxVisibility: memqueue.DefaultMaxVisibility, MaxReceiveWait: memqueue.DefaultMaxReceiveWait, MaxReceives: 5,
+}
+
 // receiveVisibility is the queue's visibility on receive, apart from every value the loop sets.
 const receiveVisibility = 17 * time.Second
 
@@ -183,7 +188,7 @@ func newFixtureWith(t *testing.T, opts worker.Options, periods []worker.Period, 
 	f := &fixture{
 		t:       t,
 		clock:   clk,
-		queue:   &queue{Queue: memqueue.New(memqueue.Options{Visibility: receiveVisibility, Now: clk.Now}), counts: map[string]int{}},
+		queue:   &queue{Queue: memqueue.New(memqueue.Options{Visibility: receiveVisibility, Limits: limits, Now: clk.Now}), counts: map[string]int{}},
 		store:   &store{Store: memstore.New[msg](itemCodec{}), fail: map[string]error{}},
 		reg:     worker.NewRegistry[msg](periods...),
 		log:     &bytes.Buffer{},

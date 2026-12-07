@@ -19,8 +19,7 @@ type Options struct {
 	Retention time.Duration
 	// RetryWindow is how long after its scheduled time a failed daily run may be retried with --attempt.
 	RetryWindow time.Duration
-	// Heartbeat is how often the loop reads the item of a running job. It must be shorter than Lease:
-	// the message's visibility is set from the lease and extended only on a heartbeat.
+	// Heartbeat is how often the loop reads the item of a running job. It must be shorter than Lease.
 	Heartbeat time.Duration
 	// RedeliveryBase is the visibility of a message kept after a transient failure on its first receive.
 	// It doubles with each receive, up to RedeliveryMax, and is jittered by 10% below that cap.

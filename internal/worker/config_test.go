@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -543,5 +544,45 @@ func TestRun_StartRetried_OpensOnlyFailedQueues(t *testing.T) {
 	}
 	if want := []string{"imports", "reports", "events", "reports"}; !slices.Equal(opened, want) {
 		t.Errorf("opened %v, want %v", opened, want)
+	}
+}
+
+const noReceiveLimit = `level=WARN msg="queue reports no receive limit; a kept message returns for as long as the queue retains it" queue=jobs`
+
+func TestRun_QueueWithoutReceiveLimit_LogsWarning(t *testing.T) {
+	f := newFixture(t)
+	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) {
+		return memqueue.New(memqueue.Options{}), nil
+	}
+
+	if _, err := build(t.Context(), f.deps); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if log := f.log.String(); !strings.Contains(log, noReceiveLimit) {
+		t.Errorf("log = %s, want %s", log, noReceiveLimit)
+	}
+}
+
+func TestRun_QueueWithReceiveLimit_LogsNoWarning(t *testing.T) {
+	f := newFixture(t)
+
+	if _, err := build(t.Context(), f.deps); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if log := f.log.String(); strings.Contains(log, "no receive limit") {
+		t.Errorf("log = %s, want no warning", log)
+	}
+}
+
+func TestRun_NegativeReceiveLimit_Rejected(t *testing.T) {
+	f := newFixture(t)
+	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) {
+		return memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxReceives: -1}}), nil
+	}
+
+	_, err := build(t.Context(), f.deps)
+	want := "gobworker: queue jobs: the queue's maximum receives -1 is negative"
+	if err == nil || err.Error() != want {
+		t.Errorf("Run() error = %v, want %s", err, want)
 	}
 }

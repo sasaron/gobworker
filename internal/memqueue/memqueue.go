@@ -44,6 +44,8 @@ type Message struct {
 	VisibleAt time.Time
 	// Deleted is set once the message is deleted.
 	Deleted bool
+	// Dead is set once the message was received Limits.MaxReceives times.
+	Dead bool
 }
 
 // Queue is a worker.Queue in memory. It is safe for concurrent use.
@@ -123,7 +125,11 @@ func (q *Queue) take() (worker.Received, bool, <-chan struct{}) {
 	defer q.mu.Unlock()
 	now := q.opts.Now()
 	for _, m := range q.messages {
-		if m.Deleted || m.VisibleAt.After(now) {
+		if m.Deleted || m.Dead || m.VisibleAt.After(now) {
+			continue
+		}
+		if limit := q.opts.Limits.MaxReceives; limit > 0 && m.ReceiveCount >= limit {
+			m.Dead = true
 			continue
 		}
 		m.ReceiveCount++
