@@ -24,7 +24,9 @@ type Options struct {
 	// Visibility is how long a received message stays hidden. At or below zero it is DefaultVisibility.
 	Visibility time.Duration
 	// Limits are returned by Queue.Limits. Zero is DefaultMaxDelay, DefaultMaxVisibility and
-	// DefaultMaxReceiveWait.
+	// DefaultMaxReceiveWait, with no bound on receives, as an SQS queue without a redrive policy.
+	// With any field set, the zero fields mean no bound. A message received MaxReceives times is
+	// not received again and is marked Dead.
 	Limits worker.QueueLimits
 	// Now decides when messages are visible; nil is time.Now. Waiting in Receive uses real timers.
 	Now func() time.Time
@@ -44,6 +46,8 @@ type Message struct {
 	VisibleAt time.Time
 	// Deleted is set once the message is deleted.
 	Deleted bool
+	// Dead is set once the queue gave the message up at Limits.MaxReceives.
+	Dead bool
 }
 
 // Queue is a worker.Queue in memory. It is safe for concurrent use.
@@ -123,7 +127,11 @@ func (q *Queue) take() (worker.Received, bool, <-chan struct{}) {
 	defer q.mu.Unlock()
 	now := q.opts.Now()
 	for _, m := range q.messages {
-		if m.Deleted || m.VisibleAt.After(now) {
+		if m.Deleted || m.Dead || m.VisibleAt.After(now) {
+			continue
+		}
+		if limit := q.opts.Limits.MaxReceives; limit > 0 && m.ReceiveCount >= limit {
+			m.Dead = true
 			continue
 		}
 		m.ReceiveCount++
