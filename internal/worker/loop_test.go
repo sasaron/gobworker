@@ -679,3 +679,88 @@ func TestLoop_StoreFails_ExtendsVisibility(t *testing.T) {
 		})
 	}
 }
+
+// hung is a protector whose chosen call returns only when its context ends.
+type hung struct {
+	protector
+	op string
+}
+
+func (h *hung) Protect(ctx context.Context, d time.Duration) error {
+	if h.op == "protect" {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return h.protector.Protect(ctx, d)
+}
+
+func (h *hung) Unprotect(ctx context.Context) error {
+	if h.op == "unprotect" {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return h.protector.Unprotect(ctx)
+}
+
+// The handler's context has no deadline, so the loop bounds the protector's calls itself.
+func TestLoop_ProtectHangs_EndsAtCallTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixtureWith(t, worker.Options{CallTimeout: 3 * time.Second}, nil, jobBody(t, message()))
+		f.deps.Protector = &hung{op: "protect"}
+		_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: complete, Protect: 2 * time.Hour, Timeout: time.Hour})
+
+		start := time.Now()
+		f.once(t.Context(), 1)
+		if got := time.Since(start); got != 3*time.Second {
+			t.Errorf("Once() took %v, want 3s", got)
+		}
+		if log := f.log.String(); !strings.Contains(log, `msg="can't set task protection; running unprotected"`) {
+			t.Errorf("log = %s", log)
+		}
+		if got := f.deleted(); !slices.Equal(got, []string{"m-0"}) {
+			t.Errorf("deleted = %v, want [m-0]", got)
+		}
+	})
+}
+
+func TestLoop_UnprotectHangs_EndsAtCallTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixtureWith(t, worker.Options{CallTimeout: 3 * time.Second}, nil, jobBody(t, message()))
+		f.deps.Protector = &hung{op: "unprotect"}
+		_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: complete, Protect: 2 * time.Hour, Timeout: time.Hour})
+
+		start := time.Now()
+		f.once(t.Context(), 1)
+		if got := time.Since(start); got != 3*time.Second {
+			t.Errorf("Once() took %v, want 3s", got)
+		}
+		if log := f.log.String(); !strings.Contains(log, `msg="can't remove task protection; retrying later"`) {
+			t.Errorf("log = %s", log)
+		}
+	})
+}
+
+// Messages that failed together would otherwise come back together.
+func TestLoop_RetryWithLowestRand_VisibilityTenPercentShorter(t *testing.T) {
+	f := newFixture(t, eventBody(t, "item.created", "fail"))
+	f.deps.Rand = func() float64 { return 0 }
+	_ = f.reg.Subscribe("item.created", func(context.Context, any) (time.Duration, error) { return 0, errBoom })
+
+	f.once(t.Context(), 1)
+	if got := f.visibility("m-0"); got != 27*time.Second {
+		t.Errorf("visibility = %v, want 27s", got)
+	}
+}
+
+// Run checks RedeliveryMax against the queue's maximum visibility, so the jitter must not pass it.
+func TestLoop_RetryJitterAboveRedeliveryMax_Capped(t *testing.T) {
+	f := newFixture(t, eventBody(t, "item.created", "fail"))
+	f.deps.Rand = func() float64 { return 0.99 }
+	f.queue.counts["m-0"] = 10
+	_ = f.reg.Subscribe("item.created", func(context.Context, any) (time.Duration, error) { return 0, errBoom })
+
+	f.once(t.Context(), 1)
+	if got := f.visibility("m-0"); got != 15*time.Minute {
+		t.Errorf("visibility = %v, want 15m0s", got)
+	}
+}

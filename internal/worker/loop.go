@@ -510,7 +510,8 @@ func (d *delivery[M]) keep(ctx context.Context, why string, args ...any) {
 // that fails, the current visibility stands.
 func (d *delivery[M]) retry(ctx context.Context, why string, args ...any) {
 	d.span.SetAttributes(attribute.String(d.l.names.outcome, "retry"))
-	v := redeliveryVisibility(d.l.opts.RedeliveryBase, d.l.opts.RedeliveryMax, d.r.ReceiveCount)
+	// Jittered like a backoff, and capped again: Run checked RedeliveryMax against the queue's limit.
+	v := min(d.l.jitter(redeliveryVisibility(d.l.opts.RedeliveryBase, d.l.opts.RedeliveryMax, d.r.ReceiveCount)), d.l.opts.RedeliveryMax)
 	attrs := append([]any{"reason", why, "visibility", v}, args...)
 	d.logger.WarnContext(ctx, "extending visibility; waiting for redelivery", attrs...)
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.l.opts.CallTimeout)
@@ -905,7 +906,11 @@ func (l *Loop[M]) invoke(ctx context.Context, logger *slog.Logger, fn func() err
 // backoff jitters the wait by 10% so jobs that failed together aren't requeued together. requeue
 // caps it at the queue's maximum delay.
 func (l *Loop[M]) backoff(spec Spec[M], failures int) time.Duration {
-	return time.Duration(float64(spec.backoffAfter(failures)) * (0.9 + 0.2*l.rand()))
+	return l.jitter(spec.backoffAfter(failures))
+}
+
+func (l *Loop[M]) jitter(d time.Duration) time.Duration {
+	return time.Duration(float64(d) * (0.9 + 0.2*l.rand()))
 }
 
 // protect adds jr's deadline on its first call and protects up to the latest deadline of the running
@@ -932,7 +937,10 @@ func (l *Loop[M]) protect(ctx context.Context, jr *jobRun[M]) {
 	if !target.After(p.until) {
 		return
 	}
-	if err := l.protector.Protect(ctx, target.Sub(now)); err != nil {
+	// The handler's context, which this is, has no deadline.
+	pctx, cancel := context.WithTimeout(ctx, l.opts.CallTimeout)
+	defer cancel()
+	if err := l.protector.Protect(pctx, target.Sub(now)); err != nil {
 		jr.d.logger.WarnContext(ctx, "can't set task protection; running unprotected", "error", err)
 		return
 	}
@@ -964,7 +972,9 @@ func (l *Loop[M]) unprotectLocked(ctx context.Context) {
 	if len(p.holds) > 0 || p.until.IsZero() {
 		return
 	}
-	if err := l.protector.Unprotect(ctx); err != nil {
+	uctx, cancel := context.WithTimeout(ctx, l.opts.CallTimeout)
+	defer cancel()
+	if err := l.protector.Unprotect(uctx); err != nil {
 		l.logger.WarnContext(ctx, "can't remove task protection; retrying later", "error", err)
 		return
 	}
