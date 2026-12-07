@@ -22,7 +22,7 @@ var t0 = time.Date(2026, 9, 27, 10, 0, 0, 0, time.UTC)
 
 // limits are those of an SQS queue with a redrive policy.
 var limits = worker.QueueLimits{
-	MaxDelay: memqueue.DefaultMaxDelay, MaxVisibility: memqueue.DefaultMaxVisibility, MaxReceiveWait: memqueue.DefaultMaxReceiveWait, MaxReceives: 5,
+	MaxDelay: memqueue.DefaultMaxDelay, MaxVisibility: memqueue.DefaultMaxVisibility, MaxReceiveWait: memqueue.DefaultMaxReceiveWait, MaxReceives: 5, System: "aws.sqs",
 }
 
 // receiveVisibility is the queue's visibility on receive, apart from every value the loop sets.

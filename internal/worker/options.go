@@ -46,6 +46,8 @@ type Options struct {
 	Prefix string
 	// TriggerPrefix starts the kind of the job that runs a scheduled task, as in "schedule:<name>".
 	TriggerPrefix string
+	// Semconv also emits the OpenTelemetry messaging conventions, which rename the handle span.
+	Semconv bool
 }
 
 // withDefaults fills zero fields with the library defaults.

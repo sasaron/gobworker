@@ -15,6 +15,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -85,6 +86,9 @@ type Loop[M Message] struct {
 
 	handleDuration, jobDuration metric.Float64Histogram
 	leaseExpired, overdue       metric.Int64Counter
+	// processDuration and consumed are nil without Options.Semconv.
+	processDuration metric.Float64Histogram
+	consumed        metric.Int64Counter
 
 	protection protection[M]
 }
@@ -128,6 +132,22 @@ const (
 	requeueBackoff   = "backoff"
 	requeueCanceling = "canceling"
 )
+
+// The OpenTelemetry messaging conventions of v1.45.0. They are in development and have renamed
+// attributes between releases, so the names are written out here and fixed by tests.
+const (
+	semSystem          = "messaging.system.name"
+	semOperationName   = "messaging.operation.name"
+	semOperationType   = "messaging.operation.type"
+	semDestination     = "messaging.destination.name"
+	semMessageID       = "messaging.message.id"
+	semErrorType       = "error.type"
+	semProcessDuration = "messaging.process.duration"
+	semConsumed        = "messaging.client.consumed.messages"
+	semProcess         = "process"
+)
+
+var semBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10}
 
 // Jobs run for hours, so the buckets reach past the default timeout of six.
 var (
@@ -234,6 +254,21 @@ func New[M Message](d Deps[M]) (*Loop[M], error) {
 	if err != nil {
 		return nil, err
 	}
+	var processDuration metric.Float64Histogram
+	var consumed metric.Int64Counter
+	if opts.Semconv {
+		if processDuration, err = meter.Float64Histogram(semProcessDuration,
+			metric.WithUnit("s"),
+			metric.WithDescription("Duration of processing operation."),
+			metric.WithExplicitBucketBoundaries(semBuckets...)); err != nil {
+			return nil, err
+		}
+		if consumed, err = meter.Int64Counter(semConsumed,
+			metric.WithUnit("{message}"),
+			metric.WithDescription("Number of messages that were delivered to the application.")); err != nil {
+			return nil, err
+		}
+	}
 	r := d.Rand
 	if r == nil {
 		r = rand.Float64
@@ -273,6 +308,9 @@ func New[M Message](d Deps[M]) (*Loop[M], error) {
 		jobDuration:    jobDuration,
 		leaseExpired:   leaseExpired,
 		overdue:        overdue,
+
+		processDuration: processDuration,
+		consumed:        consumed,
 	}
 	l.routes = routes
 	l.queues = newQueueDispatcher(d.Service, d.Codec, func(ctx context.Context, name string) (Queue, error) {
@@ -431,6 +469,9 @@ func checkLoopLimits(o Options, l QueueLimits) error {
 	if l.MaxReceives < 0 {
 		return fmt.Errorf("the queue's maximum receives %d is negative", l.MaxReceives)
 	}
+	if o.Semconv && l.System == "" {
+		return errors.New("the queue reports no messaging system, which Options.Semconv needs")
+	}
 	return nil
 }
 
@@ -586,7 +627,19 @@ func (d *delivery[M]) record(ctx context.Context, start time.Time) {
 		d.span.SetAttributes(attribute.Bool(n.lastReceive, true))
 		attrs = append(attrs, attribute.Bool(n.lastReceive, true))
 	}
-	d.l.handleDuration.Record(ctx, d.l.now().Sub(start).Seconds(), metric.WithAttributes(attrs...))
+	took := d.l.now().Sub(start).Seconds()
+	d.l.handleDuration.Record(ctx, took, metric.WithAttributes(attrs...))
+	if !d.l.opts.Semconv {
+		return
+	}
+	sem := []attribute.KeyValue{attribute.String(semOperationName, semProcess), attribute.String(semSystem, d.ln.limits.System), attribute.String(semDestination, d.ln.name)}
+	if d.failure != "" {
+		sem = append(sem, attribute.String(semErrorType, d.failure))
+		d.span.SetAttributes(attribute.String(semErrorType, d.failure))
+		d.span.SetStatus(codes.Error, d.failure)
+	}
+	d.l.processDuration.Record(ctx, took, metric.WithAttributes(sem...))
+	d.l.consumed.Add(ctx, 1, metric.WithAttributes(sem...))
 }
 
 // ack deletes even after the stop signal; an undeleted message comes back and uses up a receive.
@@ -668,8 +721,14 @@ func (ln *lane[M]) clampDelay(d time.Duration) time.Duration {
 
 // The decode error is not logged: it quotes the unread values.
 func (l *Loop[M]) handle(ctx context.Context, ln *lane[M], r Received) {
-	ctx, span := l.tracer.Start(ctx, "worker.handle", trace.WithSpanKind(trace.SpanKindConsumer),
-		trace.WithAttributes(attribute.String(l.names.service, l.service), attribute.String(l.names.queue, ln.name), attribute.Int(l.names.receiveCount, r.ReceiveCount)))
+	name := "worker.handle"
+	attrs := []attribute.KeyValue{attribute.String(l.names.service, l.service), attribute.String(l.names.queue, ln.name), attribute.Int(l.names.receiveCount, r.ReceiveCount)}
+	if l.opts.Semconv {
+		name = semProcess + " " + ln.name
+		attrs = append(attrs, attribute.String(semSystem, ln.limits.System), attribute.String(semOperationName, semProcess),
+			attribute.String(semOperationType, semProcess), attribute.String(semDestination, ln.name), attribute.String(semMessageID, r.ID))
+	}
+	ctx, span := l.tracer.Start(ctx, name, trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attrs...))
 	defer span.End()
 	d := &delivery[M]{l: l, ln: ln, r: r, span: span, logger: l.logger.With("queue", ln.name, "message_id", r.ID, "receive_count", r.ReceiveCount)}
 	defer d.record(ctx, l.now())

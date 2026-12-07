@@ -27,6 +27,8 @@ type QueueLimits struct {
 	MaxReceiveWait time.Duration
 	// MaxReceives bounds how often a message is received before the queue gives it up.
 	MaxReceives int
+	// System names the messaging system for Options.Semconv, as "aws.sqs".
+	System string
 }
 
 // Queue is a queue the loop reads. Receive returns at most one message: each worker handles one at
