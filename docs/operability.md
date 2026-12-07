@@ -41,10 +41,10 @@
 - DLQ に入るのは `keep` だけではない。`retry` も受信回数を使う。event は項目を持たないので、subscriber が失敗し続けた event は DLQ にしか残らない（[loop.go:626](../internal/worker/loop.go#L626)）
 - 「同時に 2 つ走らないことを保証する」は、コードの約束と違う。README は、リースを過ぎると両方が走ると書いている（[README.md](../README.md) の Support scope）。保証しているのは、古い attempt の書き込みが `ErrConflict` で落ちることである
 - otelriver は semconv の名前に切り替えない。独自の名前に加えて出す（4.7）
-- semconv には版がある。`messaging.system.name` は v1.45.0 で入った名前で、約 3 か月前に出た v1.44.0 までは `messaging.system`、値も `aws_sqs` だった。go.mod の otel v1.47.0 に同梱の semconv パッケージは v1.43.0 までである
+- semconv には版がある。`messaging.system.name` は v1.45.0 で入った名前で、約 3 か月前に出た v1.44.0 までは `messaging.system`、値も `aws_sqs` だった。go.mod の otel に同梱の semconv パッケージは v1.43.0 までである
 - `OTEL_SEMCONV_STABILITY_OPT_IN` は、v1.24.0 以前の messaging 規約を出していた計装が移行するための変数で、gobworker は該当しない
 - AGENTS.md はログのキーをテストで固定していると書くが、固定しているのは 3 つのメッセージの一部のキーだけである（[loop_test.go:215](../internal/worker/loop_test.go#L215)、[run_test.go:265](../internal/worker/run_test.go#L265)、[run_test.go:312](../internal/worker/run_test.go#L312)）
-- [design.md](design.md) の Assumptions and constraints にあった SDK の版（v1.48.0、v1.73.2、v1.52.11）が go.mod とずれていた。順序 1 で go.mod の版に直した
+- [design.md](design.md) の Assumptions and constraints にあった SDK の版が go.mod とずれていた。版は go.mod が持つので、design.md から版の記述を外した
 
 ## 2. 目的とスコープ
 
@@ -657,12 +657,11 @@ golangci-lint run
 
 ## 10. 版
 
+go.mod が持つ版（Go、OpenTelemetry、aws-sdk-go-v2）は、ここに書かない。
+
 | 対象 | 版 | 補足 |
 | --- | --- | --- |
 | gobworker | main 4e283b9 | タグ v0.4.0。コードへのリンクの行番号は、順序 1 を実装した後のもの |
-| Go | go1.27.3 | go.mod は go 1.26.0 |
-| go.opentelemetry.io/otel | v1.47.0 | 同梱の semconv パッケージは v1.43.0 まで |
-| aws-sdk-go-v2 | v1.49.0 | DynamoDB は v1.74.4、SQS は v1.53.3 |
 | OpenTelemetry semantic conventions | v1.45.0 | 2026-11-02 公開。比較に読んだ v1.44.0 は 2026-08-04 公開 |
 | River | v0.51.2 | 2026-11-09 公開 |
 | rivercontrib（otelriver） | v0.12.0 | 2026-07-24 公開 |

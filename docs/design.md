@@ -30,7 +30,7 @@ Out of scope:
 
 ## Assumptions and constraints
 
-- Go 1.26 or later (CI runs 1.26 and the latest stable), aws-sdk-go-v2 v1.49.0 (DynamoDB v1.74.4, SQS v1.53.3) and OpenTelemetry v1.47.0
+- The Go, aws-sdk-go-v2 and OpenTelemetry versions in `go.mod`. CI also runs the latest stable Go
 - The queue delivers at least once and may reorder. Handlers must be idempotent
 - The store has conditional writes on one item and strongly consistent reads
 - Lease times are compared as strings in the store, so `Options.Location` must have a fixed offset (no change between 1970 and 2100) and every writer must use the same one
