@@ -186,7 +186,11 @@ Build one `Options` value and pass the same one to the loop (`Deps.Options`) and
 | `Prefix` | `gobworker` |
 | `TriggerPrefix` | `schedule:` |
 
-`ReceiveWait` is the long-polling wait of one receive; zero takes the default, so short polling cannot be chosen, and `sqsqueue` rounds a wait up to whole seconds, so a wait under a second becomes one. `ReceiveRetry` is the wait after a failed receive. `Heartbeat` must be shorter than `Lease`, since a message's visibility is set from the lease and extended only on a heartbeat; a `Spec.Lease` or the lease of a short scheduled task is not compared with it. `RedeliveryBase` doubles per receive up to `RedeliveryMax` for a message kept after a transient failure, and the result is jittered by 10% without passing `RedeliveryMax`. `CallTimeout` bounds each store, queue and protector call the loop makes itself, the `Finalize` and `Finish` of the scheduled-task handlers, each `Dispatch` of a unit, each `OpenQueue` call, and the calls of `Trigger` and `Rerun`; calls a handler makes through `Task` use the handler's context.
+- `ReceiveWait` is the long-polling wait of one receive. Zero takes the default, so short polling cannot be chosen. `sqsqueue` rounds a wait up to whole seconds
+- `ReceiveRetry` is the wait after a failed receive
+- `Heartbeat` must be shorter than `Lease`: a message's visibility is set from the lease and extended only on a heartbeat. A `Spec.Lease` and the lease of a short scheduled task are not compared with it
+- `RedeliveryBase` is the visibility of a message kept after a transient failure. It doubles per receive up to `RedeliveryMax` and is jittered by 10% below that cap
+- `CallTimeout` bounds each call the loop makes itself: store, queue and protector calls, the `Finalize` and `Finish` of the scheduled-task handlers, each `Dispatch` of a unit, each `OpenQueue` call, and the calls of `Trigger` and `Rerun`. Calls a handler makes through `Task` use the handler's context
 
 ### Telemetry
 
