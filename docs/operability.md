@@ -2,7 +2,7 @@
 
 This document says where a failed message or job ends up, which signal shows it, what an operator can do about it, and what to alarm on. An operator is whoever runs a service built on gobworker in production and handles its failures; that may be its developer.
 
-The names of the spans, attributes and counters are listed in the [README](../README.md#telemetry) and are not repeated here. Everything up to [Planned telemetry](#planned-telemetry) describes what the code does now. That last chapter describes changes that are not implemented.
+The names of the spans, attributes, counters and histograms are listed in the [README](../README.md#telemetry) and are not repeated here. Everything up to [Planned telemetry](#planned-telemetry) describes what the code does now. That last chapter describes changes that are not implemented.
 
 ## Where a failure stays
 
@@ -100,23 +100,41 @@ Two things follow for an operator.
 
 Only `Loop.Run` and `Loop.Once` emit telemetry. `Registry.HandleEvent`, `Loop.Trigger`, `Loop.Rerun` and the store drivers emit none: their caller sees the returned error. `HandleEvent` returns nil for an invalid body, with no log line and no count.
 
+Every received message gives one `worker.handle` span and one record in the `worker.handle.duration` histogram, with the same attributes on both. An ended job gives one record in `job.duration`.
+
 | Question | Signal |
 | --- | --- |
-| How did a message end? | The `outcome` attribute of the `worker.handle` span |
-| Did this receive end the job, and how? | The `job.status` attribute of the `worker.handle` span |
-| Did a worker die or stall? | A `worker.job.lease_expired` span, sent when a takeover counts a failure |
-| Is a job past its `Timeout`? | A `worker.job.overdue` span and an error log line |
+| How did a message end? | The `outcome` attribute |
+| What went wrong? | The `error` attribute, absent when nothing did |
+| Why was it sent again? | The `requeue_reason` attribute |
+| Is the queue about to give the message up? | The `last_receive` attribute, on a `retry` or `keep` at the last receive the queue allows |
+| Did this receive end the job, and how? | The `job.status` attribute |
+| How long does handling take? | `worker.handle.duration`, in seconds per received message |
+| How long does a job take from its first take to its end? | `job.duration`, in seconds |
+| Did a worker die or stall? | The `worker.lease_expired` counter, one per takeover that counts a failure |
+| Is a job past its `Timeout`? | The `worker.overdue` counter, once per take, and an error log line |
 | Are senders writing invalid messages? | The `discarded` counter |
 | Are messages getting through only after redelivery? | The `redelivered` counter |
 
-What it does not show:
+The values of `error` and `requeue_reason` are closed lists.
 
-- A span has no status and no error type, so a handler error, a store failure and a missing handler differ only in the logs
-- The five causes of a `requeue` look the same
-- There is no duration and no failure count as a metric. Counting outcomes needs a backend that derives metrics from spans
-- The `worker.job.overdue` span is sent on every heartbeat past the timeout, so its count is not a number of jobs
-- `job.status` is put on the span when a handler returns nil and the item is terminal, without comparing attempts. A handler whose job was taken over can therefore report the status the newer attempt wrote
-- A canceling item whose lease ran out is ended as `canceled` without `job.status` on the span
+| Attribute | Values |
+| --- | --- |
+| `error` | `handler`, `permanent`, `panic`, `not_terminal`, `store`, `subscriber`, `unreadable`, `no_handler`, `invalid`, `taken_over` |
+| `requeue_reason` | `later`, `lease_held`, `released`, `backoff`, `canceling` |
+
+How to read them:
+
+- Failures have no counter of their own. Count the records of a histogram by `error` or by `job.status`
+- `taken_over` marks the receive of a handler whose job another worker took over: its write was refused, or it returned without ending the item. It follows a lease expiry and is no fault of its own, so leave it out of the `keep` and `retry` alarms
+- A job that a takeover fails at the failure limit has `job.status` `failed` and no `error`: the lease expiry is counted in `worker.lease_expired`
+- A panic outside a handler, as in a codec or a driver, is recorded as `keep` with `error` `panic`
+- A job that never returns records no histogram, which is why `worker.lease_expired` and `worker.overdue` are counters
+- `job.duration` and `job.status` come from the receive that ended the job. A handler whose job was taken over reports neither, and a job canceled before it was taken records nothing
+- `last_receive` needs the queue to report a receive limit. On a queue that reports none it is never set
+- No metric carries the job ID or the tenant; the spans do
+- The `worker.job.overdue` span is sent on every heartbeat past the timeout, so count jobs with the counter
+- A span has no error status; filter on the `error` attribute
 
 Log messages and keys are not a contract, apart from the few that tests fix. These lines are the ones worth searching for:
 
@@ -149,17 +167,19 @@ Not possible today: listing failed jobs, listing running jobs, and finding items
 
 ## Alarms
 
-Alarm on a single occurrence for a signal that means a bug, and on a rate over a window for a signal that follows load. The span-derived rows need a backend that counts spans by attribute.
+Alarm on a single occurrence for a signal that means a bug, and on a rate over a window for a signal that follows load. Counts by attribute are counts of `worker.handle.duration` records, or of `job.duration` records for `job.status`.
 
 | Signal | Source | Threshold | Meaning |
 | --- | --- | --- | --- |
+| `last_receive` is `true` | `worker.handle.duration` | Above 0 | A message is about to be given up |
 | `ApproximateNumberOfMessagesVisible` of the dead-letter queue | SQS | Above 0 | A message was given up |
+| `outcome` is `keep`, `error` other than `taken_over` | `worker.handle.duration` | Above 0 | Only a code fix lets the message through. `error` says which fix |
 | `discarded` | Counter | Above 0 | A sender writes invalid messages |
-| `outcome` is `keep` | Spans | Above 0 | Only a code fix lets the message through. Earlier than the dead-letter queue |
-| `job.status` is `failed` | Spans | One at low volume, a rate at high volume | Someone decides whether to rerun |
-| `worker.job.lease_expired` | Spans | A count per window | Workers are dying or stalling |
-| `job still running past its timeout` | Logs | Any | A job is overdue |
-| `outcome` is `retry`, as a share of all outcomes | Spans | A share over 5 to 15 minutes | The store or the queue is failing. A ticket, not a page |
+| `job.status` is `failed` | `job.duration` | One at low volume, a rate at high volume | Someone decides whether to rerun |
+| `worker.overdue` | Counter | Above 0 | A job is past its timeout |
+| `worker.lease_expired` | Counter | A count per window | Workers are dying or stalling |
+| `outcome` is `retry` with `error` `store`, as a share of all outcomes | `worker.handle.duration` | A share over 5 to 15 minutes | The store or the queue is failing. A ticket, not a page |
+| `requeue_reason` is `released` | `worker.handle.duration` | Watch only | Jobs handed on by a deploy or scale-in |
 | `ApproximateAgeOfOldestMessage` of the source queue | SQS | The wait you accept | Backlog |
 
 Three properties of SQS matter here, all from the [SQS developer guide](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html):
@@ -170,41 +190,18 @@ Three properties of SQS matter here, all from the [SQS developer guide](https://
 
 ## Planned telemetry
 
-Nothing in this chapter is implemented. [design.md](design.md) lists metrics for handling time and failure counts, and listing failed jobs, as out of scope; this plan changes that when it lands.
-
-### Metrics and attributes
-
-| Name | Kind | Attributes |
-| --- | --- | --- |
-| `<prefix>.worker.handle.duration` | Histogram in seconds, one record per received message | service, queue, event_type, job.kind, outcome, error, requeue_reason, last_receive, job.status |
-| `<prefix>.job.duration` | Histogram in seconds, one record per ended job | service, job.kind, job.status |
-| `<prefix>.worker.lease_expired` | Counter, one per takeover that counts a failure | service, job.kind |
-| `<prefix>.worker.overdue` | Counter, once per take | service, job.kind |
-
-Three attributes are new, on the span as well. Their values are closed lists.
-
-| Attribute | Values |
-| --- | --- |
-| `<prefix>.worker.error` | `handler`, `permanent`, `panic`, `not_terminal`, `store`, `subscriber`, `unreadable`, `no_handler`, `invalid` |
-| `<prefix>.worker.requeue_reason` | `later`, `lease_held`, `released`, `backoff`, `canceling` |
-| `<prefix>.worker.last_receive` | Present, and `true`, when a `retry` or `keep` ends the last receive the queue allows |
-
-- Failures are counted from the histograms by attribute; there is no separate failure counter
-- The two counters exist because a job that never returns records no histogram
-- `<prefix>.job.duration` is recorded by the receive that ends the job, and only when the attempt is its own. The canceling item past its lease gets `job.status` too. A job canceled before it was taken records nothing
-- No metric carries the job ID or the tenant
-- `last_receive` reads the queue's receive limit, `QueueLimits.MaxReceives`, which the drivers report now. On a queue that reports none it is never set
+Nothing in this chapter is implemented. [design.md](design.md) lists listing failed jobs as out of scope; this plan changes that when it lands.
 
 ### Semantic conventions
 
-`Options.Semconv`, a bool, adds the OpenTelemetry [messaging conventions](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/messaging/messaging-spans.md) to the names above. Off, nothing changes.
+`Options.Semconv`, a bool, adds the OpenTelemetry [messaging conventions](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/messaging/messaging-spans.md) to the library's own names. Off, nothing changes.
 
 - The `worker.handle` span is named `process <queue name>` instead. A filter on the old name stops matching; the library's own attributes stay, so filter on those
 - The span gains `messaging.system.name`, `messaging.operation.name` and `messaging.operation.type` (both `process`), `messaging.destination.name`, `messaging.message.id`, and on failure `error.type` and an error status
 - Two metrics are added: `messaging.process.duration` and `messaging.client.consumed.messages`
 - The queue driver supplies the system name: `aws.sqs` for `sqsqueue`
 
-The conventions are in Development status and have renamed attributes between releases, so the names follow one stated release and are written as literals, not imported. A newer release changes them, and the release notes say so. `OTEL_SEMCONV_STABILITY_OPT_IN` is not read: it is for instrumentations that emitted the conventions of v1.24.0 or earlier. The buckets the conventions advise for `messaging.process.duration` end at 10 seconds, so read long jobs from `<prefix>.job.duration`.
+The conventions are in Development status and have renamed attributes between releases, so the names follow one stated release and are written as literals, not imported. A newer release changes them, and the release notes say so. `OTEL_SEMCONV_STABILITY_OPT_IN` is not read: it is for instrumentations that emitted the conventions of v1.24.0 or earlier. The buckets the conventions advise for `messaging.process.duration` end at 10 seconds, so read long jobs from `job.duration`.
 
 ### Listing failed jobs
 

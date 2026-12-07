@@ -22,7 +22,7 @@ Out of scope:
 - Stopping a handler that runs past its timeout
 - A forced stop: releasing a running job and returning once a stop deadline passes
 - Listing items stuck without a message, and listing failed jobs
-- Metrics for handling time and failure counts, and continuing the sender's trace
+- Continuing the sender's trace
 - Uniqueness by arguments and period at send time
 - Priorities, rate limits, batch completion and workflows
 - Delays over the queue's maximum, and cron expressions for schedules
@@ -115,7 +115,9 @@ A short task, registered with `AddScheduledFunc`, runs inside the trigger job. I
 
 ### Telemetry
 
-Names start with `Options.Prefix`. `<prefix>.worker.queue` and the `queue` log key carry the configured queue name. `<prefix>.job.lease_expired` and `<prefix>.job.overdue` are booleans set to `true`, `<prefix>.job.status` is the terminal status, `<prefix>.worker.outcome` is one of the four outcomes, and `<prefix>.worker.receive_count` is an integer. Log filters and alarms read these values, so tests fix them. [operability.md](operability.md) says how an operator reads them and what to alarm on.
+Names start with `Options.Prefix`. `<prefix>.worker.queue` and the `queue` log key carry the configured queue name. `<prefix>.job.lease_expired` and `<prefix>.job.overdue` are booleans set to `true`, `<prefix>.job.status` is the terminal status, `<prefix>.worker.outcome` is one of the four outcomes, and `<prefix>.worker.receive_count` is an integer. Log filters and alarms read these values, so tests fix them.
+
+Each received message is one `worker.handle` span and one record of `<prefix>.worker.handle.duration`, timed with `Deps.Now`. `<prefix>.worker.error` and `<prefix>.worker.requeue_reason` take their values from closed lists, and `<prefix>.worker.last_receive` is set when a `retry` or `keep` ends the last receive `QueueLimits.MaxReceives` allows. Failures have no counter: they are counted from the histograms by attribute, so a rate and its total come from one metric. A job that never returns records no histogram, so a takeover that counts a failure and a take that runs past its timeout have counters, `<prefix>.worker.lease_expired` and `<prefix>.worker.overdue`. `<prefix>.job.status` and `<prefix>.job.duration` come from the receive that ended the job, and only when the attempt is its own: a handler whose job was taken over finds the item ended by the newer attempt and reports neither. [operability.md](operability.md) says how an operator reads them and what to alarm on.
 
 ## Alternatives considered
 
