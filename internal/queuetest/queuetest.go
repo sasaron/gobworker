@@ -1,5 +1,4 @@
-// Package queuetest checks that a queue driver behaves as the loop relies on. Each driver runs the
-// same cases.
+// Package queuetest runs the same cases on every queue driver.
 package queuetest
 
 import (
@@ -9,14 +8,8 @@ import (
 	"github.com/sasaron/gobworker/internal/worker"
 )
 
-// limit is the receive limit the cases ask for.
 const limit = 3
-
-// body is what every case sends.
 const body = "body-1"
-
-// wait is long enough for a queue that polls to return a message it holds. A queue that holds one
-// returns before it.
 const wait = time.Second
 
 type fixture struct {
@@ -24,8 +17,7 @@ type fixture struct {
 	queue worker.Queue
 }
 
-// Run runs every case on a queue from newQueue. newQueue returns an empty queue that gives a
-// message up after maxReceives receives, or never when maxReceives is zero.
+// Run runs every case on queues from newQueue, which give a message up after maxReceives receives.
 func Run(t *testing.T, newQueue func(t *testing.T, maxReceives int) worker.Queue) {
 	t.Helper()
 	for name, fn := range map[string]func(*fixture){
@@ -53,7 +45,6 @@ func (f *fixture) send() {
 	}
 }
 
-// receive expects a message.
 func (f *fixture) receive() worker.Received {
 	f.t.Helper()
 	r, ok, err := f.queue.Receive(f.t.Context(), wait)
@@ -63,8 +54,7 @@ func (f *fixture) receive() worker.Received {
 	return r
 }
 
-// empty expects no message. It does not wait, so on a queue that polls it can pass by missing one;
-// drivers add a check of where the message went.
+// empty does not wait, so a driver also checks where a given-up message went.
 func (f *fixture) empty() {
 	f.t.Helper()
 	r, ok, err := f.queue.Receive(f.t.Context(), 0)
@@ -73,7 +63,6 @@ func (f *fixture) empty() {
 	}
 }
 
-// show makes a received message receivable again at once.
 func (f *fixture) show(r worker.Received) {
 	f.t.Helper()
 	if err := f.queue.ChangeVisibility(f.t.Context(), r, 0); err != nil {
@@ -81,7 +70,6 @@ func (f *fixture) show(r worker.Received) {
 	}
 }
 
-// The loop reads ReceiveCount 1 as a first delivery: redelivered counts from 2.
 func receiveCountsFromOne(f *fixture) {
 	f.send()
 	r := f.receive()
@@ -90,7 +78,6 @@ func receiveCountsFromOne(f *fixture) {
 	}
 }
 
-// The redelivery visibility doubles by this count.
 func shownAgain(f *fixture) {
 	f.send()
 	f.show(f.receive())
@@ -107,7 +94,6 @@ func deleteRemoves(f *fixture) {
 	f.empty()
 }
 
-// A requeue is a new message, so a subscriber that asks to be called later never uses up receives.
 func requeueStartsOver(f *fixture) {
 	f.send()
 	f.show(f.receive())
@@ -130,7 +116,6 @@ func limitsReport(f *fixture) {
 	}
 }
 
-// The receive whose count equals the limit is the last one.
 func givenUp(f *fixture) {
 	f.send()
 	for want := 1; want <= limit; want++ {

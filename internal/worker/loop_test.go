@@ -680,7 +680,6 @@ func TestLoop_StoreFails_ExtendsVisibility(t *testing.T) {
 	}
 }
 
-// hung is a protector whose chosen call returns only when its context ends.
 type hung struct {
 	protector
 	op string
@@ -702,7 +701,6 @@ func (h *hung) Unprotect(ctx context.Context) error {
 	return h.protector.Unprotect(ctx)
 }
 
-// The handler's context has no deadline, so the loop bounds the protector's calls itself.
 func TestLoop_ProtectHangs_EndsAtCallTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixtureWith(t, worker.Options{CallTimeout: 3 * time.Second}, nil, jobBody(t, message()))
@@ -740,7 +738,6 @@ func TestLoop_UnprotectHangs_EndsAtCallTimeout(t *testing.T) {
 	})
 }
 
-// Messages that failed together would otherwise come back together.
 func TestLoop_RetryWithLowestRand_VisibilityTenPercentShorter(t *testing.T) {
 	f := newFixture(t, eventBody(t, "item.created", "fail"))
 	f.deps.Rand = func() float64 { return 0 }
@@ -752,7 +749,6 @@ func TestLoop_RetryWithLowestRand_VisibilityTenPercentShorter(t *testing.T) {
 	}
 }
 
-// Run checks RedeliveryMax against the queue's maximum visibility, so the jitter must not pass it.
 func TestLoop_RetryJitterAboveRedeliveryMax_Capped(t *testing.T) {
 	f := newFixture(t, eventBody(t, "item.created", "fail"))
 	f.deps.Rand = func() float64 { return 0.99 }

@@ -12,14 +12,13 @@ import (
 	"github.com/sasaron/gobworker/internal/sqsqueue"
 )
 
-// Queue is a gobworker.Queue on one SQS standard queue. Its Limits are the SQS maximums and, from
-// Resolve, the maxReceiveCount of the queue's redrive policy.
+// Queue is a gobworker.Queue on one SQS standard queue. Its Limits are the SQS maximums.
 type Queue = sqsqueue.Queue
 
-// New uses the queue at url. It reads nothing, so the queue reports no receive limit.
+// New uses the queue at url.
 func New(c *sqs.Client, url string) *Queue { return sqsqueue.New(c, url) }
 
-// Resolve looks up the URL of the queue named name and reads the receive limit from its redrive policy.
+// Resolve looks up the URL of the queue named name and reads its redrive policy.
 func Resolve(ctx context.Context, c *sqs.Client, name string) (*Queue, error) {
 	return sqsqueue.Resolve(ctx, c, name)
 }

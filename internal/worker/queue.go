@@ -25,8 +25,7 @@ type QueueLimits struct {
 	MaxVisibility time.Duration
 	// MaxReceiveWait bounds how long one receive waits.
 	MaxReceiveWait time.Duration
-	// MaxReceives bounds how often a message is received before the queue gives it up. Without it a
-	// message the loop keeps comes back for as long as the queue retains it.
+	// MaxReceives bounds how often a message is received before the queue gives it up.
 	MaxReceives int
 }
 
@@ -51,9 +50,7 @@ type Queue interface {
 
 // Store keeps job items. Writes are conditional on the claim and the status; a failed condition
 // returns ErrConflict, and a missing item ErrNotFound. Several workers call one Store concurrently.
-// Get returns what the last write left, and a write the store reported as done stays done: the loop
-// keeps old attempts out by the attempt it reads back, so a store that can lose either lets two
-// attempts write.
+// The loop relies on Get returning the last write, and on a write reported as done staying done.
 type Store[M Message] interface {
 	// Get returns ErrNotFound for a missing item.
 	Get(ctx context.Context, partition, jobID string) (Item[M], error)

@@ -549,7 +549,6 @@ func TestRun_StartRetried_OpensOnlyFailedQueues(t *testing.T) {
 
 const noReceiveLimit = `level=WARN msg="queue reports no receive limit; a kept message returns for as long as the queue retains it" queue=jobs`
 
-// Nothing else bounds a message the loop keeps, so the operator is told at start.
 func TestRun_QueueWithoutReceiveLimit_LogsWarning(t *testing.T) {
 	f := newFixture(t)
 	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) {

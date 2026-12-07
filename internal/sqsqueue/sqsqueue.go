@@ -47,13 +47,12 @@ type Queue struct {
 	maxReceives int
 }
 
-// New uses the queue at url. It reads nothing, so the queue reports no receive limit.
+// New uses the queue at url and reports no receive limit.
 func New(api API, url string) *Queue {
 	return &Queue{api: api, url: url}
 }
 
-// Resolve looks up the URL of the queue named name and reads the receive limit from its redrive
-// policy. A process that only sends resolves the same way, so it needs sqs:GetQueueAttributes too.
+// Resolve looks up the URL of the queue named name and reads its redrive policy.
 func Resolve(ctx context.Context, api Client, name string) (*Queue, error) {
 	out, err := api.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: &name})
 	if err != nil {
@@ -73,8 +72,7 @@ func Resolve(ctx context.Context, api Client, name string) (*Queue, error) {
 	return q, nil
 }
 
-// maxReceives is zero without a policy. Policies are written with the count as a number or as a
-// quoted number, and json.Number reads both.
+// Policies are written with the count as a number or as a quoted number; json.Number reads both.
 func maxReceives(policy string) (int, error) {
 	if policy == "" {
 		return 0, nil
@@ -98,8 +96,7 @@ func maxReceives(policy string) (int, error) {
 // URL is the queue URL.
 func (q *Queue) URL() string { return q.url }
 
-// Limits are the SQS maximum delay, visibility and receive wait, and the redrive policy's
-// maxReceiveCount: SQS moves a message whose receive count would pass it to the dead-letter queue.
+// Limits are the SQS maximums and the redrive policy's maxReceiveCount.
 func (q *Queue) Limits() worker.QueueLimits {
 	return worker.QueueLimits{MaxDelay: MaxDelay, MaxVisibility: MaxVisibility, MaxReceiveWait: MaxReceiveWait, MaxReceives: q.maxReceives}
 }

@@ -14,7 +14,6 @@ func TestQueue_Conformance(t *testing.T) {
 	})
 }
 
-// Tests read Dead to tell a message the queue gave up from one that is only hidden.
 func TestQueue_ReceivedMaxReceivesTimes_MarkedDead(t *testing.T) {
 	q := memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxReceives: 2}})
 	if err := q.Send(t.Context(), []byte("body"), 0); err != nil {

@@ -33,7 +33,6 @@ func TestResolve_MissingQueue_Fails(t *testing.T) {
 
 const queueURL = "https://sqs.us-east-1.amazonaws.com/123456789012/imports"
 
-// existing is a client for one queue with the given attributes.
 type existing struct {
 	sqsqueue.Client
 	attributes map[string]string
@@ -88,7 +87,6 @@ func TestResolve_NoRedrivePolicy_ReportsNoReceiveLimit(t *testing.T) {
 	}
 }
 
-// The driver then reports no limit rather than guess one, and the loop warns.
 func TestResolve_RedrivePolicyWithoutCount_ReportsNoReceiveLimit(t *testing.T) {
 	q, err := sqsqueue.Resolve(t.Context(), withPolicy(`{"deadLetterTargetArn":"arn:aws:sqs:us-east-1:123456789012:imports-dlq"}`), "imports")
 	if err != nil {
@@ -109,7 +107,6 @@ func TestResolve_ResolvedQueue_AsksForItsRedrivePolicyOnly(t *testing.T) {
 	}
 }
 
-// A role without the action fails at start, with the action named, instead of running without a limit.
 func TestResolve_RedrivePolicyDenied_FailsNamingTheAction(t *testing.T) {
 	c := &existing{denied: errors.New("AccessDenied: not authorized")}
 	q, err := sqsqueue.Resolve(t.Context(), c, "imports")

@@ -24,7 +24,6 @@ func newQueue(t *testing.T) *sqsqueue.Queue {
 	return q
 }
 
-// newQueueWithLimit also creates a dead-letter queue when maxReceives is above zero, and returns it.
 func newQueueWithLimit(t *testing.T, maxReceives int) (q, dead *sqsqueue.Queue) {
 	t.Helper()
 	ep := os.Getenv("GOBWORKER_AWS_ENDPOINT")
@@ -157,7 +156,6 @@ func TestQueue_Conformance_Integration(t *testing.T) {
 	})
 }
 
-// The conformance cases see only that the message stops coming; this sees where it went.
 func TestQueue_ReceivedMaxReceiveCountTimes_MovedToDeadLetterQueue_Integration(t *testing.T) {
 	q, dead := newQueueWithLimit(t, 2)
 	if err := q.Send(t.Context(), []byte("body"), 0); err != nil {
