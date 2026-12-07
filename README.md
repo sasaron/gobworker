@@ -186,7 +186,11 @@ Build one `Options` value and pass the same one to the loop (`Deps.Options`) and
 | `Prefix` | `gobworker` |
 | `TriggerPrefix` | `schedule:` |
 
-`ReceiveWait` is the long-polling wait of one receive; zero takes the default, so short polling cannot be chosen, and `sqsqueue` rounds a wait up to whole seconds, so a wait under a second becomes one. `ReceiveRetry` is the wait after a failed receive. `RedeliveryBase` doubles per receive up to `RedeliveryMax` for a message kept after a transient failure. `CallTimeout` bounds each store and queue call the loop makes itself, the `Finalize` and `Finish` of the scheduled-task handlers, each `Dispatch` of a unit, each `OpenQueue` call, and the calls of `Trigger` and `Rerun`; calls a handler makes through `Task` use the handler's context.
+- `ReceiveWait` is the long-polling wait of one receive. Zero takes the default, so short polling cannot be chosen. `sqsqueue` rounds a wait up to whole seconds
+- `ReceiveRetry` is the wait after a failed receive
+- `Heartbeat` must be shorter than `Lease`: a message's visibility is set from the lease and extended only on a heartbeat. A `Spec.Lease` and the lease of a short scheduled task are not compared with it
+- `RedeliveryBase` is the visibility of a message kept after a transient failure. It doubles per receive up to `RedeliveryMax` and is jittered by 10% below that cap
+- `CallTimeout` bounds each call the loop makes itself: store, queue and protector calls, the `Finalize` and `Finish` of the scheduled-task handlers, each `Dispatch` of a unit, each `OpenQueue` call, and the calls of `Trigger` and `Rerun`. Calls a handler makes through `Task` use the handler's context
 
 ### Telemetry
 
@@ -196,7 +200,7 @@ Metric names and span attributes start with `Options.Prefix`:
 - Attributes `<prefix>.worker.service`, `.worker.queue` (the configured queue name), `.worker.event_type`, `.worker.receive_count` (an integer) and `.worker.outcome` (`ack`, `requeue`, `keep` or `retry`)
 - Attributes `<prefix>.job.kind`, `.job.id` and `.job.status`, and the flags `.job.lease_expired` and `.job.overdue` (always `true` when present)
 
-Spans are named `worker.handle`, `worker.job.lease_expired` and `worker.job.overdue`. Logs use `log/slog` with snake_case keys.
+Spans are named `worker.handle`, `worker.job.lease_expired` and `worker.job.overdue`. Logs use `log/slog` with snake_case keys. What each signal means for an operator, and what to alarm on, is in [docs/operability.md](docs/operability.md).
 
 ## Drivers
 
@@ -238,7 +242,7 @@ The library installs no signal handler. Cancel the context given to `Run` on SIG
 - A subscriber's context is not canceled either, and has no deadline. It finishes the message it has, which is then deleted or kept by its result. A subscriber stopped before it returns leaves its message undeleted: it becomes visible again after the queue's visibility timeout, is handled from the start, and uses one of the receives before the dead-letter queue
 - `Run` returns after every running handler returns. There is no time limit
 
-Give the process manager a stop timeout longer than this estimate: the longest of a job's steps, a subscriber and a short scheduled task, plus two `Options.CallTimeout` (10 seconds each by default) for releasing the job and requeueing its message, plus the protector's own call timeout for removing protection (10 seconds in `ecsprotect`). A heartbeat running when the handler returns adds up to two more `CallTimeout`. On ECS on Fargate, `stopTimeout` defaults to 30 seconds and is at most 120 seconds; the fixed part of the estimate uses up the default 30 seconds, so set it higher. A process killed before that, by SIGKILL or out of memory, leaves the job to its lease: after the lease runs out, the next worker that receives the message takes the job over and counts one failure.
+Give the process manager a stop timeout longer than this estimate: the longest of a job's steps, a subscriber and a short scheduled task, plus two `Options.CallTimeout` (10 seconds each by default) for releasing the job and requeueing its message, plus at most one more `CallTimeout` for removing protection, or the protector's own call timeout when that is shorter (10 seconds in `ecsprotect`). A heartbeat running when the handler returns adds up to two more `CallTimeout`. On ECS on Fargate, `stopTimeout` defaults to 30 seconds and is at most 120 seconds; the fixed part of the estimate uses up the default 30 seconds, so set it higher. A process killed before that, by SIGKILL or out of memory, leaves the job to its lease: after the lease runs out, the next worker that receives the message takes the job over and counts one failure.
 
 ## Running outside ECS
 

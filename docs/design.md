@@ -30,7 +30,7 @@ Out of scope:
 
 ## Assumptions and constraints
 
-- Go 1.26 or later (CI runs 1.26 and the latest stable), aws-sdk-go-v2 v1.48.0 (DynamoDB v1.73.2, SQS v1.52.11) and OpenTelemetry v1.47.0
+- The Go, aws-sdk-go-v2 and OpenTelemetry versions in `go.mod`. CI also runs the latest stable Go
 - The queue delivers at least once and may reorder. Handlers must be idempotent
 - The store has conditional writes on one item and strongly consistent reads
 - Lease times are compared as strings in the store, so `Options.Location` must have a fixed offset (no change between 1970 and 2100) and every writer must use the same one
@@ -52,7 +52,7 @@ flowchart LR
 
 `internal/worker` holds the loop, the registry and the interfaces. It imports no AWS module. Drivers live in `internal/dynamostore`, `internal/sqsqueue`, `internal/ecsprotect`, `internal/memqueue` and `internal/memstore`, and import only `internal/worker`, the standard library and external modules. Queue limits reach `internal/worker` through `Queue.Limits`, and protection limits through `Protector.Limits`, not through constants.
 
-Callers import `pkg/gobworker` and one package per driver under `pkg/`. These hold only type aliases, constants, variables and one-line functions that call `internal/`, and export only what the one user, hakomichi, names, plus the types that appear in those declarations. An alias is the same type as the one it names, so the internal types keep unexported every method callers don't call (`validate`, `withDefaults`, `terminal`, `claim`); the drivers reach those through package functions of `internal/worker` that `pkg/` does not forward, such as `ValidateKey`, `ResolveOptions` and `ClaimOf`. Callback contracts are plain function types (`Spec.Handler`, the function given to `Subscribe`, `AddScheduledFunc` and `AddScheduledJobs`, `Deps.Dispatch`, `Deps.Now`), so they need no exported names. The layout is in [package-layout.md](package-layout.md), and the reasons for the present minimum are in [package-minimal.md](package-minimal.md).
+Callers import `pkg/gobworker` and one package per driver under `pkg/`. These hold only type aliases, constants, variables and one-line functions that call `internal/`, and export only what the one user, hakomichi, names, plus the types that appear in those declarations. An alias is the same type as the one it names, so the internal types keep unexported every method callers don't call (`validate`, `withDefaults`, `terminal`, `claim`); the drivers reach those through package functions of `internal/worker` that `pkg/` does not forward, such as `ValidateKey`, `ResolveOptions` and `ClaimOf`. Callback contracts are plain function types (`Spec.Handler`, the function given to `Subscribe`, `AddScheduledFunc` and `AddScheduledJobs`, `Deps.Dispatch`, `Deps.Now`), so they need no exported names.
 
 The loop's own timings are `Options` fields too: `ReceiveWait`, `ReceiveRetry`, `RedeliveryMax` and `CallTimeout`. Those the queue bounds (`ReceiveWait`, `RedeliveryMax`) are checked by `Run` against `QueueLimits`, which the driver returns alongside its delay and visibility bounds.
 
@@ -70,7 +70,7 @@ The registries are listed per queue, so the configuration says which queue handl
 
 `Run` starts one worker per slot: as many on a queue as its concurrency. Each worker receives one message and handles it to the end before it receives again. A queue therefore never has more messages in handling than its concurrency, a queue whose workers hold long jobs does not keep the others from receiving, and no received message waits behind another while its visibility runs out. The stop signal reaches every running job, and `Run` returns after the last handler returns. `Once` handles one message, so it refuses a loop of several queues rather than pick one.
 
-Task protection is shared by the workers, since the protector protects the whole process. Each running job with a `Spec.Protect` holds a deadline, its start plus `Spec.Protect`, and the process is protected up to the latest deadline among running jobs. Starting a job or a heartbeat calls the protector only when that deadline goes past the current protection, so a job started later extends it and one ending sooner does not shorten it. Protection is removed when the last job that holds a deadline ends, once.
+Task protection is shared by the workers, since the protector protects the whole process. Each running job with a `Spec.Protect` holds a deadline, its start plus `Spec.Protect`, and the process is protected up to the latest deadline among running jobs. Starting a job or a heartbeat calls the protector only when that deadline goes past the current protection, so a job started later extends it and one ending sooner does not shorten it. Protection is removed when the last job that holds a deadline ends, once. Each call to the protector gets a `CallTimeout` deadline, since the handler's context has none and the calls are made under the lock the workers share.
 
 ### Dispatching
 
@@ -84,7 +84,7 @@ Each worker receives one message, decodes it, and ends it in one of four ways:
 | --- | --- | --- |
 | `ack` | Delete | done, a terminal item, or an invalid body |
 | `requeue` | Send, then Delete | a subscriber asks to be called again later, or another worker holds the job's lease (for the rest of it, at least a second); the delay is capped at the queue's maximum delay |
-| `retry` | ChangeVisibility, doubling from `RedeliveryBase` per receive up to `RedeliveryMax` | a failure that waiting can fix |
+| `retry` | ChangeVisibility, doubling from `RedeliveryBase` per receive up to `RedeliveryMax`, jittered by 10% below that cap | a failure that waiting can fix |
 | `keep` | none | an unreadable body, a job kind or event key without a handler; only a code fix helps, and the dead-letter queue takes it at the maximum receive count |
 
 `Decode` returns a job, an event or a drop. An error wrapping `ErrUnreadable` keeps the message; `ErrInvalid` counts it in `<prefix>.worker.discarded` and deletes it. A drop lets the codec delete messages it recognizes but has no use for. A decoded job must have an ID without `#` and a kind; the loop treats one without as `ErrInvalid`, since the ID is a part of the item key and the kind picks the handler. Stores apply the same key rule on `Take` and `Cancel`, and also require a partition. `Requeue` sends before it deletes, so a crash in between duplicates the message instead of losing it.
@@ -93,7 +93,7 @@ Each worker receives one message, decodes it, and ends it in one of four ways:
 
 `Store.Take` creates the item as `running` with attempt 1 and a lease. If the item exists, the loop reads it: a terminal item deletes the message, a live lease means another worker runs it and the message is sent again after the rest of the lease, and an expired lease is taken over with `Retake`. `Retake` is conditional on the attempt and failure count the loop read, so two workers that see the same expired lease cannot both take it. A takeover of an attempt that neither released nor failed counts as a failure, because the worker was killed or the handler stopped between steps; at `MaxErrors` the job fails.
 
-While the handler runs, the loop reads the item every `Heartbeat`, keeps the message invisible for the rest of the lease, and reports the job as overdue past `Timeout`. The handler extends the lease through `Task.Checkpoint` or `Task.Step`, which also return `canceling` when someone asked to cancel. Writes are conditional on the attempt in `Claim`, which the task does not re-read: after a takeover, the old handler's writes fail with `ErrConflict` instead of overwriting the new attempt.
+While the handler runs, the loop reads the item every `Heartbeat`, keeps the message invisible for the rest of the lease, and reports the job as overdue past `Timeout`. `New` rejects a `Heartbeat` that is not shorter than `Options.Lease`: the visibility set from the lease would run out before the first heartbeat, and the message would come back while its job still holds the lease. The handler extends the lease through `Task.Checkpoint` or `Task.Step`, which also return `canceling` when someone asked to cancel. Writes are conditional on the attempt in `Claim`, which the task does not re-read: after a takeover, the old handler's writes fail with `ErrConflict` instead of overwriting the new attempt.
 
 A handler ends the job with `Finalize` and then `Finish`. `Finalize` moves the item to `finalizing`, after which a cancel request no longer applies, and `Finish` accepts only a finalizing item. A finalizing item whose lease runs out goes back to `running` on takeover. A handler that returns nil without a terminal item leaves the message to redelivery. Returning an error counts a failure and requeues the message after the kind's backoff; `Permanent` fails the job at once. On the stop signal, `Step` and `Parallel` return `ErrReleased`, the loop writes `Release`, and the next worker takes the job without counting a failure.
 
@@ -115,7 +115,7 @@ A short task, registered with `AddScheduledFunc`, runs inside the trigger job. I
 
 ### Telemetry
 
-Names start with `Options.Prefix`. `<prefix>.worker.queue` and the `queue` log key carry the configured queue name. `<prefix>.job.lease_expired` and `<prefix>.job.overdue` are booleans set to `true`, `<prefix>.job.status` is the terminal status, `<prefix>.worker.outcome` is one of the four outcomes, and `<prefix>.worker.receive_count` is an integer. Log filters and alarms read these values, so tests fix them.
+Names start with `Options.Prefix`. `<prefix>.worker.queue` and the `queue` log key carry the configured queue name. `<prefix>.job.lease_expired` and `<prefix>.job.overdue` are booleans set to `true`, `<prefix>.job.status` is the terminal status, `<prefix>.worker.outcome` is one of the four outcomes, and `<prefix>.worker.receive_count` is an integer. Log filters and alarms read these values, so tests fix them. [operability.md](operability.md) says how an operator reads them and what to alarm on.
 
 ## Alternatives considered
 

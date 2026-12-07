@@ -19,10 +19,11 @@ type Options struct {
 	Retention time.Duration
 	// RetryWindow is how long after its scheduled time a failed daily run may be retried with --attempt.
 	RetryWindow time.Duration
-	// Heartbeat is how often the loop reads the item of a running job.
+	// Heartbeat is how often the loop reads the item of a running job. It must be shorter than Lease:
+	// the message's visibility is set from the lease and extended only on a heartbeat.
 	Heartbeat time.Duration
 	// RedeliveryBase is the visibility of a message kept after a transient failure on its first receive.
-	// It doubles with each receive, up to RedeliveryMax.
+	// It doubles with each receive, up to RedeliveryMax, and is jittered by 10% below that cap.
 	RedeliveryBase time.Duration
 	// RedeliveryMax caps that visibility. Run rejects one longer than the queue's MaxVisibility.
 	RedeliveryMax time.Duration
@@ -32,9 +33,9 @@ type Options struct {
 	ReceiveWait time.Duration
 	// ReceiveRetry is the wait before receiving again after a receive failed.
 	ReceiveRetry time.Duration
-	// CallTimeout bounds each store and queue call the loop makes itself, the Finalize and Finish of
-	// the scheduled-task handlers, each Dispatch of a unit, each OpenQueue call, and the calls of
-	// Trigger and Rerun. A receive gets ReceiveWait plus CallTimeout. Calls a handler makes through Task use
+	// CallTimeout bounds each store, queue and protector call the loop makes itself, the Finalize and
+	// Finish of the scheduled-task handlers, each Dispatch of a unit, each OpenQueue call, and the calls
+	// of Trigger and Rerun. A receive gets ReceiveWait plus CallTimeout. Calls a handler makes through Task use
 	// the handler's context.
 	CallTimeout time.Duration
 	// Location must have a fixed offset: stores compare lease times as strings. Scheduled times, and the
@@ -111,6 +112,8 @@ func (o Options) validate() error {
 		return fmt.Errorf("gobworker: timeout %v is negative", o.Timeout)
 	case o.Heartbeat < 0:
 		return fmt.Errorf("gobworker: heartbeat %v is negative", o.Heartbeat)
+	case o.Heartbeat >= o.Lease:
+		return fmt.Errorf("gobworker: heartbeat %v is not shorter than lease %v", o.Heartbeat, o.Lease)
 	case o.RedeliveryBase < 0:
 		return fmt.Errorf("gobworker: redelivery base %v is negative", o.RedeliveryBase)
 	case o.RedeliveryMax < o.RedeliveryBase:
