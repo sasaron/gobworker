@@ -2,14 +2,16 @@
 //
 // The table has a string partition key "pk" and a string sort key "sk". Items are keyed
 // "<partition>#JOB#<job ID>" and "JOB". Terminal items carry "expires_at" in epoch seconds for TTL.
-// The driver calls GetItem, PutItem and UpdateItem.
+// The driver calls GetItem, PutItem and UpdateItem, and Query on the index "failed" in Failed.
 package dynamostore
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -23,6 +25,7 @@ type API interface {
 	PutItem(context.Context, *dynamodb.PutItemInput, ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error)
 	GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
 	UpdateItem(context.Context, *dynamodb.UpdateItemInput, ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error)
+	Query(context.Context, *dynamodb.QueryInput, ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error)
 }
 
 // Table is a worker.Store on one DynamoDB table. It is safe for concurrent use.
@@ -66,18 +69,22 @@ const (
 	attrSucceeded       = "succeeded"
 	attrFailed          = "failed"
 	attrExpiresAt       = "expires_at"
+	// attrFailedIn is the service, on failed items only, so that the index holds nothing else.
+	attrFailedIn = "failed_in"
 
-	jobSK = "JOB"
+	jobSK       = "JOB"
+	jobInfix    = "#JOB#"
+	failedIndex = "failed"
 )
 
 var reserved = map[string]bool{
 	attrPK: true, attrSK: true, attrService: true, attrKind: true, attrStatus: true, attrPayload: true,
 	attrCreatedAt: true, attrFinishedAt: true, attrLeaseUntil: true, attrAttempt: true, attrFailures: true,
 	attrReleasedAttempt: true, attrFailureAttempt: true, attrFailureReason: true, attrResult: true,
-	attrTotal: true, attrSucceeded: true, attrFailed: true, attrExpiresAt: true,
+	attrTotal: true, attrSucceeded: true, attrFailed: true, attrExpiresAt: true, attrFailedIn: true,
 }
 
-func pk(partition, jobID string) string { return partition + "#JOB#" + jobID }
+func pk(partition, jobID string) string { return partition + jobInfix + jobID }
 
 func key(partition, jobID string) map[string]types.AttributeValue {
 	return map[string]types.AttributeValue{attrPK: str(pk(partition, jobID)), attrSK: str(jobSK)}
@@ -184,9 +191,11 @@ func (t *Table[M]) Retake(ctx context.Context, seen worker.Item[M], countFailure
 		ReturnValues: types.ReturnValueAllNew,
 	}
 	if failures >= maxErrors {
-		in.UpdateExpression = new("SET #failures = :failures, #status = :failed, #finished = :now, #expires = :expires")
+		in.UpdateExpression = new("SET #failures = :failures, #status = :failed, #finished = :now, #expires = :expires, #failedIn = #service")
 		in.ExpressionAttributeNames["#finished"] = attrFinishedAt
 		in.ExpressionAttributeNames["#expires"] = attrExpiresAt
+		in.ExpressionAttributeNames["#failedIn"] = attrFailedIn
+		in.ExpressionAttributeNames["#service"] = attrService
 		in.ExpressionAttributeValues[":failed"] = str(string(worker.StatusFailed))
 		in.ExpressionAttributeValues[":expires"] = t.expiresAt(now)
 	} else {
@@ -289,13 +298,15 @@ func (t *Table[M]) Fail(ctx context.Context, c worker.Claim, reason string, perm
 		return it, nil
 	}
 	out, err = t.update(ctx, c.Partition, c.JobID, &dynamodb.UpdateItemInput{
-		UpdateExpression:    new("SET #status = :failed, #finished = :now, #expires = :expires"),
+		UpdateExpression:    new("SET #status = :failed, #finished = :now, #expires = :expires, #failedIn = #service"),
 		ConditionExpression: new("#status IN (:running, :finalizing) AND #attempt = :attempt"),
 		ExpressionAttributeNames: map[string]string{
 			"#status":   attrStatus,
 			"#attempt":  attrAttempt,
 			"#finished": attrFinishedAt,
 			"#expires":  attrExpiresAt,
+			"#failedIn": attrFailedIn,
+			"#service":  attrService,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":running":    str(string(worker.StatusRunning)),
@@ -316,7 +327,7 @@ func (t *Table[M]) Fail(ctx context.Context, c worker.Claim, reason string, perm
 func (t *Table[M]) failNow(ctx context.Context, c worker.Claim, reason string, now time.Time) (worker.Item[M], error) {
 	out, err := t.update(ctx, c.Partition, c.JobID, &dynamodb.UpdateItemInput{
 		UpdateExpression: new("SET #failures = #failures + :one, #failureAttempt = :attempt, #reason = :reason, #lease = :now, " +
-			"#status = :failed, #finished = :now, #expires = :expires"),
+			"#status = :failed, #finished = :now, #expires = :expires, #failedIn = #service"),
 		ConditionExpression: new("#status IN (:running, :finalizing) AND #attempt = :attempt"),
 		ExpressionAttributeNames: map[string]string{
 			"#status":         attrStatus,
@@ -327,6 +338,8 @@ func (t *Table[M]) failNow(ctx context.Context, c worker.Claim, reason string, n
 			"#lease":          attrLeaseUntil,
 			"#finished":       attrFinishedAt,
 			"#expires":        attrExpiresAt,
+			"#failedIn":       attrFailedIn,
+			"#service":        attrService,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":running":    str(string(worker.StatusRunning)),
@@ -481,6 +494,47 @@ func (t *Table[M]) Cancel(ctx context.Context, partition, jobID string, now time
 		return c.status, nil
 	}
 	return "", err
+}
+
+// Failed yields the jobs service took that failed at or after since, newest first.
+func (t *Table[M]) Failed(ctx context.Context, service string, since time.Time) iter.Seq2[worker.Item[M], error] {
+	return func(yield func(worker.Item[M], error) bool) {
+		var start map[string]types.AttributeValue
+		for {
+			out, err := t.api.Query(ctx, &dynamodb.QueryInput{
+				TableName:                 &t.name,
+				IndexName:                 new(failedIndex),
+				KeyConditionExpression:    new("#failedIn = :service AND #finished >= :since"),
+				ExpressionAttributeNames:  map[string]string{"#failedIn": attrFailedIn, "#finished": attrFinishedAt},
+				ExpressionAttributeValues: map[string]types.AttributeValue{":service": str(service), ":since": str(t.formatTime(since))},
+				ScanIndexForward:          new(false),
+				ExclusiveStartKey:         start,
+			})
+			if err != nil {
+				yield(worker.Item[M]{}, fmt.Errorf("dynamostore: can't list the failed jobs: %w", err))
+				return
+			}
+			for _, row := range out.Items {
+				// A partition may contain the infix; a job ID has no '#'.
+				key := stringOf(row[attrPK])
+				i := strings.LastIndex(key, jobInfix)
+				if i < 0 {
+					continue
+				}
+				// The index trails the table and holds keys only.
+				it, err := t.Get(ctx, key[:i], key[i+len(jobInfix):])
+				if errors.Is(err, worker.ErrNotFound) || err == nil && it.Status != worker.StatusFailed {
+					continue
+				}
+				if !yield(it, err) || err != nil {
+					return
+				}
+			}
+			if start = out.LastEvaluatedKey; len(start) == 0 {
+				return
+			}
+		}
+	}
 }
 
 type conflictError struct{ status worker.Status }

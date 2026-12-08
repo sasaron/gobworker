@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
@@ -44,6 +46,7 @@ func (Codec) Restore(ref worker.Ref, meta map[string]string, payload []byte) (Ms
 type Store interface {
 	worker.Store[Msg]
 	Cancel(ctx context.Context, partition, jobID string, now time.Time) (worker.Status, error)
+	Failed(ctx context.Context, service string, since time.Time) iter.Seq2[worker.Item[Msg], error]
 }
 
 const (
@@ -96,22 +99,27 @@ func claim(m Msg, attempt int) worker.Claim {
 func Run(t *testing.T, newStore func(t *testing.T) Store) {
 	t.Helper()
 	for name, fn := range map[string]func(*fixture){
-		"take once":                  takeOnce,
-		"partition isolation":        partitionIsolation,
-		"retake after expired lease": retakeAfterExpiredLease,
-		"retake exhausts failures":   retakeExhaustsFailures,
-		"checkpoint extends lease":   checkpointExtendsLease,
-		"writes after takeover":      writesAfterTakeover,
-		"fail":                       fail,
-		"fail permanent":             failPermanent,
-		"finalizing fail and retake": finalizingFailAndRetake,
-		"retake expired finalizing":  retakeExpiredFinalizing,
-		"release":                    release,
-		"finalize and finish":        finalizeAndFinish,
-		"cancel":                     cancel,
-		"cancel rejects a bad key":   cancelRejects,
-		"take rejects a bad key":     takeRejects,
-		"missing item is not found":  missing,
+		"take once":                                takeOnce,
+		"partition isolation":                      partitionIsolation,
+		"retake after expired lease":               retakeAfterExpiredLease,
+		"retake exhausts failures":                 retakeExhaustsFailures,
+		"checkpoint extends lease":                 checkpointExtendsLease,
+		"writes after takeover":                    writesAfterTakeover,
+		"fail":                                     fail,
+		"fail permanent":                           failPermanent,
+		"finalizing fail and retake":               finalizingFailAndRetake,
+		"retake expired finalizing":                retakeExpiredFinalizing,
+		"release":                                  release,
+		"finalize and finish":                      finalizeAndFinish,
+		"cancel":                                   cancel,
+		"cancel rejects a bad key":                 cancelRejects,
+		"take rejects a bad key":                   takeRejects,
+		"missing item is not found":                missing,
+		"failed lists every way to fail":           failedListsEveryWay,
+		"failed is newest first":                   failedNewestFirst,
+		"failed leaves out earlier jobs":           failedSince,
+		"failed leaves out other services":         failedOtherService,
+		"failed leaves out jobs that did not fail": failedOnlyFailed,
 	} {
 		t.Run(name, func(t *testing.T) { fn(&fixture{t: t, store: newStore(t)}) })
 	}
@@ -536,5 +544,123 @@ func missing(f *fixture) {
 	}
 	if err := f.store.Finalize(t.Context(), claim(m, 1), lease, t0); !errors.Is(err, worker.ErrNotFound) {
 		t.Errorf("Finalize() error = %v, want ErrNotFound", err)
+	}
+}
+
+// ownService keeps a case's failed jobs apart from those of other cases in a shared table.
+func ownService() string { return "svc-" + RandomID() }
+
+func (f *fixture) failAs(svc string, at time.Time) Msg {
+	f.t.Helper()
+	m := NewMsg()
+	it, err := f.store.Take(f.t.Context(), svc, m, lease, t0)
+	if err != nil {
+		f.t.Fatalf("Take() error = %v", err)
+	}
+	if _, err := f.store.Fail(f.t.Context(), worker.ClaimOf(it), "broken", true, worker.DefaultMaxErrors, at); err != nil {
+		f.t.Fatalf("Fail() error = %v", err)
+	}
+	return m
+}
+
+func (f *fixture) failed(svc string, since time.Time) []string {
+	f.t.Helper()
+	ids := []string{}
+	for it, err := range f.store.Failed(f.t.Context(), svc, since) {
+		if err != nil {
+			f.t.Fatalf("Failed() error = %v", err)
+		}
+		if it.Status != worker.StatusFailed || it.Service != svc {
+			f.t.Errorf("Failed() yielded %+v, want a failed job of %s", it, svc)
+		}
+		ids = append(ids, it.Message.ID)
+	}
+	return ids
+}
+
+func failedListsEveryWay(f *fixture) {
+	t := f.t
+	svc := ownService()
+	permanent := f.failAs(svc, t0.Add(time.Minute))
+
+	limit := NewMsg()
+	it, err := f.store.Take(t.Context(), svc, limit, lease, t0)
+	if err != nil {
+		t.Fatalf("Take() error = %v", err)
+	}
+	if _, err := f.store.Fail(t.Context(), worker.ClaimOf(it), "broken", false, 1, t0.Add(2*time.Minute)); err != nil {
+		t.Fatalf("Fail() at the limit error = %v", err)
+	}
+
+	takeover := NewMsg()
+	if it, err = f.store.Take(t.Context(), svc, takeover, lease, t0); err != nil {
+		t.Fatalf("Take() error = %v", err)
+	}
+	if _, err := f.store.Retake(t.Context(), it, true, 1, lease, t0.Add(lease+time.Second)); err != nil {
+		t.Fatalf("Retake() at the limit error = %v", err)
+	}
+
+	got := f.failed(svc, t0)
+	if want := []string{takeover.ID, limit.ID, permanent.ID}; !slices.Equal(got, want) {
+		t.Errorf("Failed() = %v, want %v", got, want)
+	}
+}
+
+func failedNewestFirst(f *fixture) {
+	svc := ownService()
+	second := f.failAs(svc, t0.Add(2*time.Minute))
+	first := f.failAs(svc, t0.Add(time.Minute))
+	third := f.failAs(svc, t0.Add(3*time.Minute))
+
+	got := f.failed(svc, t0)
+	if want := []string{third.ID, second.ID, first.ID}; !slices.Equal(got, want) {
+		f.t.Errorf("Failed() = %v, want %v", got, want)
+	}
+}
+
+func failedSince(f *fixture) {
+	svc := ownService()
+	f.failAs(svc, t0.Add(time.Minute))
+	at := f.failAs(svc, t0.Add(2*time.Minute))
+	after := f.failAs(svc, t0.Add(3*time.Minute))
+
+	got := f.failed(svc, t0.Add(2*time.Minute))
+	if want := []string{after.ID, at.ID}; !slices.Equal(got, want) {
+		f.t.Errorf("Failed() = %v, want %v", got, want)
+	}
+}
+
+func failedOtherService(f *fixture) {
+	svc := ownService()
+	mine := f.failAs(svc, t0.Add(time.Minute))
+	f.failAs(ownService(), t0.Add(time.Minute))
+
+	got := f.failed(svc, t0)
+	if want := []string{mine.ID}; !slices.Equal(got, want) {
+		f.t.Errorf("Failed() = %v, want %v", got, want)
+	}
+}
+
+func failedOnlyFailed(f *fixture) {
+	t := f.t
+	svc := ownService()
+	running := NewMsg()
+	if _, err := f.store.Take(t.Context(), svc, running, lease, t0); err != nil {
+		t.Fatalf("Take() error = %v", err)
+	}
+	done := NewMsg()
+	it, err := f.store.Take(t.Context(), svc, done, lease, t0)
+	if err != nil {
+		t.Fatalf("Take() error = %v", err)
+	}
+	if err := f.store.Finalize(t.Context(), worker.ClaimOf(it), lease, t0); err != nil {
+		t.Fatalf("Finalize() error = %v", err)
+	}
+	if err := f.store.Finish(t.Context(), worker.ClaimOf(it), "ok", t0.Add(time.Minute)); err != nil {
+		t.Fatalf("Finish() error = %v", err)
+	}
+
+	if got := f.failed(svc, t0); len(got) != 0 {
+		t.Errorf("Failed() = %v, want none", got)
 	}
 }

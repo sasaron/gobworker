@@ -42,11 +42,21 @@ func tempTable(t *testing.T, api *dynamodb.Client) string {
 		AttributeDefinitions: []types.AttributeDefinition{
 			{AttributeName: aws.String("pk"), AttributeType: types.ScalarAttributeTypeS},
 			{AttributeName: aws.String("sk"), AttributeType: types.ScalarAttributeTypeS},
+			{AttributeName: aws.String("failed_in"), AttributeType: types.ScalarAttributeTypeS},
+			{AttributeName: aws.String("finished_at"), AttributeType: types.ScalarAttributeTypeS},
 		},
 		KeySchema: []types.KeySchemaElement{
 			{AttributeName: aws.String("pk"), KeyType: types.KeyTypeHash},
 			{AttributeName: aws.String("sk"), KeyType: types.KeyTypeRange},
 		},
+		GlobalSecondaryIndexes: []types.GlobalSecondaryIndex{{
+			IndexName: aws.String("failed"),
+			KeySchema: []types.KeySchemaElement{
+				{AttributeName: aws.String("failed_in"), KeyType: types.KeyTypeHash},
+				{AttributeName: aws.String("finished_at"), KeyType: types.KeyTypeRange},
+			},
+			Projection: &types.Projection{ProjectionType: types.ProjectionTypeKeysOnly},
+		}},
 	})
 	if err != nil {
 		t.Fatalf("CreateTable() error = %v", err)

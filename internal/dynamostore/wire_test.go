@@ -36,8 +36,13 @@ func (codec) Restore(ref worker.Ref, meta map[string]string, payload []byte) (ms
 }
 
 type recordingAPI struct {
-	put  *dynamodb.PutItemInput
-	item map[string]types.AttributeValue
+	put     *dynamodb.PutItemInput
+	updates []*dynamodb.UpdateItemInput
+	query   *dynamodb.QueryInput
+	gets    []*dynamodb.GetItemInput
+	item    map[string]types.AttributeValue
+	// rows are what the index returns.
+	rows []map[string]types.AttributeValue
 }
 
 func (a *recordingAPI) PutItem(_ context.Context, in *dynamodb.PutItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
@@ -45,12 +50,19 @@ func (a *recordingAPI) PutItem(_ context.Context, in *dynamodb.PutItemInput, _ .
 	return &dynamodb.PutItemOutput{}, nil
 }
 
-func (a *recordingAPI) GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+func (a *recordingAPI) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	a.gets = append(a.gets, in)
 	return &dynamodb.GetItemOutput{Item: a.item}, nil
 }
 
-func (a *recordingAPI) UpdateItem(context.Context, *dynamodb.UpdateItemInput, ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+func (a *recordingAPI) UpdateItem(_ context.Context, in *dynamodb.UpdateItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	a.updates = append(a.updates, in)
 	return &dynamodb.UpdateItemOutput{Attributes: a.item}, nil
+}
+
+func (a *recordingAPI) Query(_ context.Context, in *dynamodb.QueryInput, _ ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error) {
+	a.query = in
+	return &dynamodb.QueryOutput{Items: a.rows}, nil
 }
 
 func s(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
@@ -159,5 +171,136 @@ func TestTable_Get_Wire(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got, cmpopts.EquateApproxTime(0)); diff != "" {
 		t.Errorf("item (-want +got):\n%s", diff)
+	}
+}
+
+func running(failures string) map[string]types.AttributeValue {
+	return map[string]types.AttributeValue{
+		"pk": s("TENANT#t-1#JOB#job-1"), "sk": s("JOB"), "service": s("reports"), "kind": s("import"),
+		"status": s("running"), "attempt": n("1"), "failures": n(failures),
+	}
+}
+
+// The index "failed" holds an item once it has failed_in, so each write that fails a job sets it.
+func TestTable_FailingWrites_CopyTheServiceToFailedIn(t *testing.T) {
+	claim := worker.Claim{Partition: "TENANT#t-1", JobID: "job-1", Attempt: 1}
+	for name, tc := range map[string]struct {
+		write func(*dynamostore.Table[msg]) error
+		want  string
+	}{
+		"permanent failure": {
+			write: func(tb *dynamostore.Table[msg]) error {
+				_, err := tb.Fail(t.Context(), claim, "boom", true, 5, wireNow)
+				return err
+			},
+			want: "SET #failures = #failures + :one, #failureAttempt = :attempt, #reason = :reason, #lease = :now, " +
+				"#status = :failed, #finished = :now, #expires = :expires, #failedIn = #service",
+		},
+		"failure at the limit": {
+			write: func(tb *dynamostore.Table[msg]) error {
+				_, err := tb.Fail(t.Context(), claim, "boom", false, 1, wireNow)
+				return err
+			},
+			want: "SET #status = :failed, #finished = :now, #expires = :expires, #failedIn = #service",
+		},
+		"takeover at the limit": {
+			write: func(tb *dynamostore.Table[msg]) error {
+				seen := worker.Item[msg]{Message: wireMessage("TENANT#t-1"), Attempt: 1}
+				_, err := tb.Retake(t.Context(), seen, true, 1, 5*time.Minute, wireNow)
+				return err
+			},
+			want: "SET #failures = :failures, #status = :failed, #finished = :now, #expires = :expires, #failedIn = #service",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := &recordingAPI{item: running("1")}
+			if err := tc.write(table(t, api, codec{}, opts)); err != nil {
+				t.Fatalf("write error = %v", err)
+			}
+			last := api.updates[len(api.updates)-1]
+			if *last.UpdateExpression != tc.want {
+				t.Errorf("update = %s, want %s", *last.UpdateExpression, tc.want)
+			}
+			if last.ExpressionAttributeNames["#failedIn"] != "failed_in" || last.ExpressionAttributeNames["#service"] != "service" {
+				t.Errorf("names = %v, want #failedIn and #service", last.ExpressionAttributeNames)
+			}
+		})
+	}
+}
+
+func failedItem(key string) map[string]types.AttributeValue {
+	return map[string]types.AttributeValue{
+		"pk": s(key), "sk": s("JOB"), "service": s("reports"), "kind": s("import"), "status": s("failed"),
+		"failed_in": s("reports"), "finished_at": s("2026-09-21T11:00:00.000000+09:00"), "attempt": n("1"), "failures": n("1"),
+	}
+}
+
+func TestTable_Failed_Wire(t *testing.T) {
+	api := &recordingAPI{
+		rows: []map[string]types.AttributeValue{{"pk": s("TENANT#t-1#JOB#job-1"), "sk": s("JOB")}},
+		item: failedItem("TENANT#t-1#JOB#job-1"),
+	}
+	var got []worker.Item[msg]
+	for it, err := range table(t, api, codec{}, opts).Failed(t.Context(), "reports", wireNow) {
+		if err != nil {
+			t.Fatalf("Failed() error = %v", err)
+		}
+		got = append(got, it)
+	}
+
+	want := &dynamodb.QueryInput{
+		TableName:                 new("jobs"),
+		IndexName:                 new("failed"),
+		KeyConditionExpression:    new("#failedIn = :service AND #finished >= :since"),
+		ExpressionAttributeNames:  map[string]string{"#failedIn": "failed_in", "#finished": "finished_at"},
+		ExpressionAttributeValues: map[string]types.AttributeValue{":service": s("reports"), ":since": s("2026-09-21T10:00:00.123456+09:00")},
+		ScanIndexForward:          new(false),
+	}
+	if diff := cmp.Diff(want, api.query, avCmp, cmpopts.IgnoreUnexported(dynamodb.QueryInput{})); diff != "" {
+		t.Errorf("query (-want +got):\n%s", diff)
+	}
+	key := map[string]types.AttributeValue{"pk": s("TENANT#t-1#JOB#job-1"), "sk": s("JOB")}
+	if len(api.gets) != 1 || !*api.gets[0].ConsistentRead || cmp.Diff(key, api.gets[0].Key, avCmp) != "" {
+		t.Errorf("reads = %+v, want one consistent read of the job", api.gets)
+	}
+	if len(got) != 1 || got[0].Status != worker.StatusFailed || got[0].Message.Tenant != "TENANT#t-1" || got[0].Message.ID != "job-1" {
+		t.Errorf("Failed() = %+v, want the failed job-1 of TENANT#t-1", got)
+	}
+}
+
+func TestTable_FailedWithTheInfixInThePartition_SplitsAtTheLast(t *testing.T) {
+	const key = "A#JOB#B#JOB#job-1"
+	api := &recordingAPI{rows: []map[string]types.AttributeValue{{"pk": s(key), "sk": s("JOB")}}, item: failedItem(key)}
+	var got []worker.Item[msg]
+	for it, err := range table(t, api, codec{}, opts).Failed(t.Context(), "reports", wireNow) {
+		if err != nil {
+			t.Fatalf("Failed() error = %v", err)
+		}
+		got = append(got, it)
+	}
+
+	if len(got) != 1 || got[0].Message.Tenant != "A#JOB#B" || got[0].Message.ID != "job-1" {
+		t.Errorf("Failed() = %+v, want job-1 of the partition A#JOB#B", got)
+	}
+}
+
+func TestTable_FailedWhenTheItemIsNoLongerFailed_LeavesItOut(t *testing.T) {
+	api := &recordingAPI{rows: []map[string]types.AttributeValue{{"pk": s("TENANT#t-1#JOB#job-1"), "sk": s("JOB")}}, item: running("0")}
+	for it, err := range table(t, api, codec{}, opts).Failed(t.Context(), "reports", wireNow) {
+		t.Errorf("Failed() yielded %+v, %v, want nothing", it, err)
+	}
+}
+
+type failedInCodec struct{ codec }
+
+func (failedInCodec) Fields(msg) (map[string]string, []byte, error) {
+	return map[string]string{"failed_in": "x"}, nil, nil
+}
+
+func TestTable_TakeWithMetaKeyFailedIn_Rejected(t *testing.T) {
+	_, err := table(t, &recordingAPI{}, failedInCodec{}, opts).Take(t.Context(), "reports", wireMessage("TENANT#t-1"), 5*time.Minute, wireNow)
+	want := `gobworker: invalid message: dynamostore: meta key "failed_in" is an item attribute`
+	if err == nil || err.Error() != want {
+		t.Errorf("Take() error = %v, want %s", err, want)
 	}
 }

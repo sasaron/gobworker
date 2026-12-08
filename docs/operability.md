@@ -2,7 +2,7 @@
 
 This document says where a failed message or job ends up, which signal shows it, what an operator can do about it, and what to alarm on. An operator is whoever runs a service built on gobworker in production and handles its failures; that may be its developer.
 
-The names of the spans, attributes, counters and histograms are listed in the [README](../README.md#telemetry) and are not repeated here. Everything up to [Planned](#planned) describes what the code does now. That last chapter describes changes that are not implemented.
+The names of the spans, attributes, counters and histograms are listed in the [README](../README.md#telemetry) and are not repeated here. Everything here describes what the code does now.
 
 ## Where a failure stays
 
@@ -157,13 +157,14 @@ Log messages and keys are not a contract, apart from the few that tests fix. The
 | Need | How |
 | --- | --- |
 | Read one job | `Get` on the store with the partition and the job ID: status, failure reason, progress, attempt and lease |
+| List the failed jobs | `Failed` on the store with the service and a time: the jobs that failed at or after it, newest first. With `dynamostore` it needs the index `failed`; see the [README](../README.md#dynamostore). A job that failed before the driver wrote `failed_in` is not listed, and a rerun job stays listed |
 | Run a failed job again | `Loop.Rerun(ctx, partition, jobID)`. Only a `failed` job of a kind marked `Rerunnable`; it is sent as a new job whose ID derives from the old one |
 | Run a scheduled task again | `<binary> schedule <name> <scheduled time> --attempt <n>` for a failed run, within `RetryWindow`. Pass the scheduled time alone to run a missed period |
 | Stop a job | `Cancel` on the store. A job not taken yet gets a `canceled` item. A running one becomes `canceling`, and `Task.Step` ends it as `canceled` at the next step; a handler that never reaches a step or a checkpoint is not stopped |
 | Deploy or scale in | Cancel the context given to `Run`. Running jobs are released and sent again without counting a failure; see [Stopping](../README.md#stopping) |
 | Empty the dead-letter queue | Fix the cause first, then use the [SQS redrive](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html). A message kept for a missing handler comes straight back until the handler is deployed. A redriven job message is handled as any redelivery: a terminal item deletes it, and an expired lease is taken over |
 
-Not possible today: listing failed jobs, listing running jobs, and finding items left `running` without a message.
+Not possible today: listing running jobs, and finding items left `running` without a message.
 
 ## Alarms
 
@@ -175,7 +176,7 @@ Alarm on a single occurrence for a signal that means a bug, and on a rate over a
 | `ApproximateNumberOfMessagesVisible` of the dead-letter queue | SQS | Above 0 | A message was given up |
 | `outcome` is `keep`, `error` other than `taken_over` | `worker.handle.duration` | Above 0 | Only a code fix lets the message through. `error` says which fix |
 | `discarded` | Counter | Above 0 | A sender writes invalid messages |
-| `job.status` is `failed` | `job.duration` | One at low volume, a rate at high volume | Someone decides whether to rerun |
+| `job.status` is `failed` | `job.duration` | One at low volume, a rate at high volume | Someone lists the failed jobs and decides whether to rerun |
 | `worker.overdue` | Counter | Above 0 | A job is past its timeout |
 | `worker.lease_expired` | Counter | A count per window | Workers are dying or stalling |
 | `outcome` is `retry` with `error` `store`, as a share of all outcomes | `worker.handle.duration` | A share over 5 to 15 minutes | The store or the queue is failing. A ticket, not a page |
@@ -200,27 +201,10 @@ Three properties of SQS matter here, all from the [SQS developer guide](https://
 
 The conventions are in Development status and have renamed attributes between releases, so the names follow one release and are written as literals, not imported. Moving to a newer release changes them, and the release notes say so. `OTEL_SEMCONV_STABILITY_OPT_IN` is not read: it is for instrumentations that emitted the conventions of v1.24.0 or earlier. The buckets the conventions advise for `messaging.process.duration` end at 10 seconds, so read long jobs from `job.duration`.
 
-## Planned
-
-Nothing in this chapter is implemented. [design.md](design.md) lists listing failed jobs as out of scope; this plan changes that when it lands.
-
-### Listing failed jobs
-
-```go
-func (t *Table[M]) Failed(ctx context.Context, service string, since time.Time) iter.Seq2[worker.Item[M], error]
-```
-
-A method of the store drivers, as `Cancel` is, and not of the `Store` interface. It yields the jobs the service took that ended `failed` at or after `since`, newest first, each read back so that it is `failed` when returned.
-
-In `dynamostore` the three writes that fail a job also copy the service name into a new attribute, `failed_in`. A global secondary index on `failed_in` and `finished_at`, projecting keys only, then holds failed items alone. The index is the user's to create, as the table is. It costs one index write per failed job and one read per listed job, and adds `dynamodb:Query` to the IAM actions.
-
-- Items that failed before the change are not listed
-- A job that was rerun stays listed
-- An item past `expires_at` can still appear until DynamoDB deletes it
-
 ## Not verified
 
 - The alarm thresholds have not been tried on a running service
+- `Failed` was run against LocalStack, where the index is up to date at once. How far the index of DynamoDB itself trails the table was not measured
 - The last receive is the one whose count equals `maxReceiveCount`: the SQS API reference says a message is moved when its count exceeds it, and LocalStack behaves so. It has not been measured on SQS itself
 - The charts were rendered with mermaid-cli and read; how GitHub renders them was not checked
 

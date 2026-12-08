@@ -132,6 +132,23 @@ The job ID is the unit of deduplication: a second request with the same ID finds
 status, err := store.Cancel(ctx, "t-1", "import-42", time.Now())
 ```
 
+### Listing failed jobs
+
+`dynamostore.Table.Failed` yields the jobs a service took that failed at or after a time, newest first. It needs the index described under [dynamostore](#dynamostore).
+
+```go
+for it, err := range store.Failed(ctx, "reports", time.Now().Add(-24*time.Hour)) {
+	if err != nil {
+		return err
+	}
+	fmt.Println(it.Message.ID, it.FinishedAt, it.FailureReason)
+}
+```
+
+- A job that failed before the driver wrote `failed_in` is not listed
+- A job that was rerun stays listed, under its own ID
+- An item past `expires_at` can still appear until DynamoDB deletes it
+
 `Loop.Once` handles one message, as one turn of a `Run` worker does, on a loop of one queue; tests step a loop with it. `Registry.Spec` returns a kind as registered, for example to read `Rerunnable`.
 
 `Deps.Now` and `Deps.Logger` default to `time.Now` and `slog.Default()`, and `TracerProvider` and `MeterProvider` to the global ones. Tests can run the loop on `memqueue` and `memstore` with a fake clock.
@@ -224,10 +241,14 @@ The table needs these keys. The item key is `pk = <partition>#JOB#<job ID>` and 
 | `pk` | S | partition key |
 | `sk` | S | sort key |
 | `expires_at` | N | TTL attribute, set on terminal items to the end time plus `Retention` |
+| `failed_in` | S | partition key of the index `failed`: the service, set on failed items only |
+| `finished_at` | S | sort key of the index `failed` |
 
-Other attributes are written by the driver: `service`, `kind`, `status`, `payload`, `created_at`, `finished_at`, `lease_until`, `attempt`, `failures`, `released_attempt`, `failure_attempt`, `failure_reason`, `result`, `total`, `succeeded` and `failed`. `ItemCodec` may add string attributes through the meta that `Fields` returns; a key that collides with these is rejected. Times are written as `2006-01-02T15:04:05.000000Z07:00` in `Options.Location`.
+`Failed` needs a global secondary index named `failed` on `failed_in` and `finished_at` that projects keys only. Only failed items have `failed_in`, so the index holds nothing else and costs one index write per failed job. Without `Failed`, the index is not needed.
 
-Enable TTL on `expires_at` to delete finished items. IAM actions on the table: `dynamodb:PutItem`, `dynamodb:GetItem` and `dynamodb:UpdateItem`.
+Other attributes are written by the driver: `service`, `kind`, `status`, `payload`, `created_at`, `finished_at`, `lease_until`, `attempt`, `failures`, `released_attempt`, `failure_attempt`, `failure_reason`, `result`, `total`, `succeeded`, `failed` and `failed_in`. `ItemCodec` may add string attributes through the meta that `Fields` returns; a key that collides with these is rejected. Times are written as `2006-01-02T15:04:05.000000Z07:00` in `Options.Location`.
+
+Enable TTL on `expires_at` to delete finished items. IAM actions on the table: `dynamodb:PutItem`, `dynamodb:GetItem` and `dynamodb:UpdateItem`, and `dynamodb:Query` on the index for `Failed`.
 
 ### sqsqueue
 
