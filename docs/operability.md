@@ -1,34 +1,34 @@
 # Telemetry and operations
 
-This document says where a failed message or job ends up, which signal shows it, what an operator can do about it, and what to alarm on. An operator is whoever runs a service built on gobworker in production and handles its failures; that may be its developer.
+This document explains where a failed message or a failed job ends up, which signal shows the failure, what an operator can do about it, and what to alarm on. An operator is whoever runs a service built on gobworker in production and handles its failures. That person may be the service's developer.
 
-The names of the spans, attributes, counters and histograms are listed under [Telemetry](configuration.md#telemetry) and are not repeated here. Everything here describes what the code does now.
+The names of the spans, attributes, counters and histograms are listed under [Telemetry](configuration.md#telemetry) and are not repeated here. Everything in this document describes what the code does now.
 
 ## Where a failure stays
 
-A failure that can be written to the job item stays in the item. A failure that has no item, or that could not be written to one, stays wherever the queue puts a message it gives up on; with SQS that is the dead-letter queue of the redrive policy. An invalid message leaves a log line and a count.
+A failure that can be written to the job item stays in the item. A failure that has no item, or that could not be written to an item, stays wherever the queue puts a message that it gives up on. With SQS, that place is the dead-letter queue of the redrive policy. An invalid message leaves a log line and a count.
 
 | Failure | What the loop does | Where it stays |
 | --- | --- | --- |
-| Handler error | Counts a failure and sends the message again after the backoff | The item, `failed` at `MaxErrors` |
+| Handler error | Counts a failure and sends the message again after the backoff | The item, which is `failed` at `MaxErrors` |
 | `Permanent` error | Fails the job at once | The item |
-| Handler panic | As a handler error | The item |
+| Handler panic | The same as for a handler error | The item |
 | Worker killed | The next worker takes the job over after the lease and counts one failure | The item |
-| Stop signal | Releases the job and sends the message again; counts nothing | Nowhere |
+| Stop signal | Releases the job and sends the message again, and counts nothing | Nowhere |
 | Store or queue call fails | `retry` | The dead-letter queue, once the receives are used up |
 | Subscriber error | `retry` | The dead-letter queue |
 | Unreadable body, no handler, no subscriber, or a handler that returns nil without ending the item | `keep` | The dead-letter queue |
 | Invalid content (`ErrInvalid`) | Deletes the message | A log line and the `discarded` counter |
 
-An event has no item, so an event whose subscriber keeps failing is found only in the dead-letter queue.
+An event has no item. An event whose subscriber keeps failing is therefore found only in the dead-letter queue.
 
-Whether the receives are ever used up depends on the queue. `Run` logs a warning at start for a queue that reports no receive limit, such as an SQS queue without a redrive policy; there, a message the loop keeps comes back until the queue's retention ends.
+Whether the receives are ever used up depends on the queue. At start, `Run` logs a warning for a queue that reports no receive limit, such as an SQS queue without a redrive policy. On such a queue, a message that the loop keeps comes back until the queue's retention ends.
 
-With the defaults, a job fails for good at its fifth failure, after backoffs of 1, 2, 4 and 8 minutes: about 15 minutes after the first one. An outage of something the handler calls that lasts longer leaves `failed` items, which someone then has to run again.
+With the defaults, a job fails for good at its fifth failure, after backoffs of 1, 2, 4 and 8 minutes. That is about 15 minutes after the first failure. When something that the handler calls is down for longer than that, the jobs end as `failed` items, and someone then has to run them again.
 
 ### How a received message ends
 
-A received message ends in one of four outcomes, or is discarded. The first chart covers decoding and events, the second jobs.
+A received message ends in one of four outcomes, or it is discarded. The first chart covers decoding and events. The second chart covers jobs.
 
 ```mermaid
 flowchart LR
@@ -66,7 +66,13 @@ flowchart LR
   KEEP -->|"receives used up"| DL
 ```
 
-A `requeue` has five causes: a subscriber asked to be called again later, another worker holds the lease, the job was released on the stop signal, a handler error waits for its backoff, or a handler failed while the job was being canceled.
+A `requeue` has five causes:
+
+- A subscriber asked to be called again later
+- Another worker holds the lease
+- The job was released on the stop signal
+- A handler error waits for its backoff
+- A handler failed while the job was being canceled
 
 ### The states of an item
 
@@ -91,16 +97,16 @@ stateDiagram-v2
   canceled --> [*]: expires_at
 ```
 
-Two things follow for an operator.
+Two things follow for an operator:
 
-- An item that is not terminal has no `expires_at`. If its message is gone, because it moved to the dead-letter queue, passed the queue's retention or was deleted by hand, the item stays `running` and nothing lists it
-- Past the lease another worker takes the job over and both handlers run. The item is protected, since the old handler's writes fail with `ErrConflict`; what the handlers do elsewhere is not
+- An item that is not terminal has no `expires_at`. The item's message can be gone, because the message moved to the dead-letter queue, passed the queue's retention or was deleted by hand. The item then stays `running`, and nothing lists it
+- After the lease runs out, another worker takes the job over, and both handlers run. The item is protected, because the old handler's writes fail with `ErrConflict`. What the handlers do elsewhere is not protected
 
 ## What the telemetry shows
 
-Only `Loop.Run` and `Loop.Once` emit telemetry. `Registry.HandleEvent`, `Loop.Trigger`, `Loop.Rerun` and the store drivers emit none: their caller sees the returned error. `HandleEvent` returns an error wrapping `ErrInvalid` for an invalid body, for its caller to count and drop. A missing subscriber and a subscriber that asks to be called later come back as plain errors, which the caller cannot tell from a failure.
+Only `Loop.Run` and `Loop.Once` emit telemetry. `Registry.HandleEvent`, `Loop.Trigger`, `Loop.Rerun` and the store drivers emit none, and their caller sees the error that they return. For an invalid body, `HandleEvent` returns an error that wraps `ErrInvalid`, and its caller counts the body and drops it. A missing subscriber and a subscriber that asks to be called again later are returned as plain errors, and the caller cannot tell them apart from a failure.
 
-Every received message gives one `worker.handle` span and one record in the `worker.handle.duration` histogram, with the same attributes on both. An ended job gives one record in `job.duration`.
+Every received message gives one `worker.handle` span and one record in the `worker.handle.duration` histogram. The span and the record carry the same attributes. A job that has ended gives one record in `job.duration`.
 
 | Question | Signal |
 | --- | --- |
@@ -126,17 +132,17 @@ The values of `error` and `requeue_reason` are closed lists.
 How to read them:
 
 - Failures have no counter of their own. Count the records of a histogram by `error` or by `job.status`
-- `taken_over` marks the receive of a handler whose job another worker took over: its write was refused, or it returned without ending the item. It follows a lease expiry and is no fault of its own, so leave it out of the `keep` and `retry` alarms
-- A job that a takeover fails at the failure limit has `job.status` `failed` and no `error`: the lease expiry is counted in `worker.lease_expired`
-- A panic outside a handler, as in a codec or a driver, is recorded as `keep` with `error` `panic`
-- A job that never returns records no histogram, which is why `worker.lease_expired` and `worker.overdue` are counters
-- `job.duration` and `job.status` come from the receive that ended the job. A handler whose job was taken over reports neither, and a job canceled before it was taken records nothing
-- `last_receive` needs the queue to report a receive limit. On a queue that reports none it is never set
-- No metric carries the job ID or the tenant; the spans do
+- `taken_over` marks the receive of a handler whose job another worker took over. Either the handler's write was refused, or the handler returned without ending the item. `taken_over` follows a lease expiry and is not the handler's own fault, so leave it out of the `keep` and `retry` alarms
+- A job that a takeover fails at the failure limit has `job.status` `failed` and no `error`. The lease expiry is counted in `worker.lease_expired`
+- A panic outside a handler, for example in a codec or a driver, is recorded as `keep` with `error` `panic`
+- A job that never returns records no histogram. This is why `worker.lease_expired` and `worker.overdue` are counters
+- `job.duration` and `job.status` come from the receive that ended the job. A handler whose job was taken over reports neither. A job that was canceled before it was taken records nothing
+- `last_receive` needs the queue to report a receive limit. On a queue that reports no limit, `last_receive` is never set
+- No metric carries the job ID or the tenant. The spans carry both
 - The `worker.job.overdue` span is sent on every heartbeat past the timeout, so count jobs with the counter
-- A span has no error status; filter on the `error` attribute
+- A span has no error status. Filter on the `error` attribute
 
-Log messages and keys are not a contract, apart from the few that tests fix. These lines are the ones worth searching for:
+Log messages and keys are not a contract, apart from the few that tests fix. These are the lines worth searching for:
 
 | Message | Level | Meaning |
 | --- | --- | --- |
@@ -156,21 +162,19 @@ Log messages and keys are not a contract, apart from the few that tests fix. The
 
 ## What an operator can do
 
-| Need | How |
-| --- | --- |
-| Read one job | `Get` on the store with the partition and the job ID: status, failure reason, progress, attempt and lease |
-| List the failed jobs | `Failed` on the store with the service and a time: the jobs that failed at or after it, newest first. With `dynamostore` it needs the index `failed`; see [dynamostore](deployment.md#dynamostore). A job that failed before the driver wrote `failed_in` is not listed, and a rerun job stays listed |
-| Run a failed job again | `Loop.Rerun(ctx, partition, jobID)`. Only a `failed` job of a kind marked `Rerunnable`; it is sent as a new job whose ID derives from the old one |
-| Run a scheduled task again | `<binary> schedule <name> <scheduled time> --attempt <n>` for a failed run, within `RetryWindow`. Pass the scheduled time alone to run a missed period |
-| Stop a job | `Cancel` on the store. A job not taken yet gets a `canceled` item. A running one becomes `canceling`, and `Task.Step` ends it as `canceled` at the next step; a handler that never reaches a step or a checkpoint is not stopped |
-| Deploy or scale in | Cancel the context given to `Run`. Running jobs are released and sent again without counting a failure; see [Stopping](deployment.md#stopping) |
-| Empty the dead-letter queue | Fix the cause first, then use the [SQS redrive](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html). A message kept for a missing handler comes straight back until the handler is deployed. A redriven job message is handled as any redelivery: a terminal item deletes it, and an expired lease is taken over |
+- To read one job, call `Get` on the store with the partition and the job ID. The item shows the status, the failure reason, the progress, the attempt and the lease
+- To list the failed jobs, call `Failed` on the store with the service and a time. `Failed` lists the jobs that failed at or after that time, newest first. With `dynamostore`, `Failed` needs the index `failed`; see [dynamostore](deployment.md#dynamostore). A job that failed before the driver wrote `failed_in` is not listed, and a job that was rerun stays listed
+- To run a failed job again, call `Loop.Rerun(ctx, partition, jobID)`. `Rerun` takes only a `failed` job of a kind that is marked `Rerunnable`. The job is sent as a new job whose ID is derived from the old ID
+- To run a failed run of a scheduled task again, run `<binary> schedule <name> <scheduled time> --attempt <n>` within `RetryWindow`. To run a missed period, pass the scheduled time alone
+- To stop a job, call `Cancel` on the store. A job that no worker has taken yet gets a `canceled` item. A running job becomes `canceling`, and `Task.Step` ends it as `canceled` at the next step. A handler that never reaches a step or a checkpoint is not stopped
+- To deploy or scale in, cancel the context that was given to `Run`. Running jobs are released and sent again without counting a failure; see [Stopping](deployment.md#stopping)
+- To empty the dead-letter queue, fix the cause first, and then use the [SQS redrive](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html). A message that was kept for a missing handler comes straight back until the handler is deployed. A redriven job message is handled like any redelivery: a terminal item deletes the message, and an expired lease is taken over
 
-Not possible today: listing running jobs, and finding items left `running` without a message.
+Two things are not possible today: listing the running jobs, and finding items that were left `running` without a message.
 
 ## Alarms
 
-Alarm on a single occurrence for a signal that means a bug, and on a rate over a window for a signal that follows load. Counts by attribute are counts of `worker.handle.duration` records, or of `job.duration` records for `job.status`.
+For a signal that means a bug, alarm on a single occurrence. For a signal that follows load, alarm on a rate over a window. A count by attribute is a count of `worker.handle.duration` records, or of `job.duration` records for `job.status`.
 
 | Signal | Source | Threshold | Meaning |
 | --- | --- | --- | --- |
@@ -185,34 +189,34 @@ Alarm on a single occurrence for a signal that means a bug, and on a rate over a
 | `requeue_reason` is `released` | `worker.handle.duration` | Watch only | Jobs handed on by a deploy or scale-in |
 | `ApproximateAgeOfOldestMessage` of the source queue | SQS | The wait you accept | Backlog |
 
-Three properties of SQS matter here, all from the [SQS developer guide](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html):
+Three properties of SQS matter here. All three are from the [SQS developer guide](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html):
 
-- A message moved to the dead-letter queue automatically is not counted in `NumberOfMessagesSent`, which is why the alarm reads [`ApproximateNumberOfMessagesVisible`](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-available-cloudwatch-metrics.html)
-- A standard queue expires a message by its first enqueue time, also after the move. Give the dead-letter queue a longer retention than the source queue
-- With a `maxReceiveCount` above 3, a message received three times moves to the back of the queue and `ApproximateAgeOfOldestMessage` then reports the next one. A requeue also sends a new message. The age therefore measures untouched backlog only
+- A message that is moved to the dead-letter queue automatically is not counted in `NumberOfMessagesSent`. This is why the alarm reads [`ApproximateNumberOfMessagesVisible`](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-available-cloudwatch-metrics.html)
+- A standard queue expires a message by the time of its first enqueue, and this also holds after the move. Give the dead-letter queue a longer retention than the source queue
+- With a `maxReceiveCount` above 3, a message that was received three times moves to the back of the queue, and `ApproximateAgeOfOldestMessage` then reports the next message. A requeue also sends a new message. The age therefore measures only the backlog that no worker has touched
 
 ## The OpenTelemetry messaging conventions
 
-`Options.Semconv` adds the OpenTelemetry [messaging conventions](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/messaging/messaging-spans.md) to the library's own names. Off, which is the default, none of this is emitted.
+`Options.Semconv` adds the OpenTelemetry [messaging conventions](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/messaging/messaging-spans.md) to the library's own names. `Semconv` is off by default. When it is off, none of the following is emitted.
 
-- The `worker.handle` span is named `process <queue name>` instead. A filter on the old name stops matching; the library's own attributes stay, so filter on those
+- The `worker.handle` span is named `process <queue name>` instead. A filter on the old name stops matching. The library's own attributes stay, so filter on those
 - The span gains `messaging.system.name`, `messaging.operation.name` and `messaging.operation.type` (both `process`), `messaging.destination.name` (the configured queue name) and `messaging.message.id`
-- A receive with an `error` attribute also gets `error.type` with the same value, and the span an error status
-- Two metrics are added: `messaging.process.duration` and `messaging.client.consumed.messages`, with the operation name, the system name, the destination name and `error.type`
-- The queue driver supplies the system name: `aws.sqs` for `sqsqueue`. `Run` refuses to start with `Semconv` on a queue that reports none
+- A receive with an `error` attribute also gets `error.type` with the same value, and its span gets an error status
+- Two metrics are added: `messaging.process.duration` and `messaging.client.consumed.messages`. They carry the operation name, the system name, the destination name and `error.type`
+- The queue driver supplies the system name, which is `aws.sqs` for `sqsqueue`. `Run` refuses to start with `Semconv` on a queue that reports no system name
 
-The conventions are in Development status and have renamed attributes between releases, so the names follow one release and are written as literals, not imported. Moving to a newer release changes them, and the release notes say so. `OTEL_SEMCONV_STABILITY_OPT_IN` is not read: it is for instrumentations that emitted the conventions of v1.24.0 or earlier. The buckets the conventions advise for `messaging.process.duration` end at 10 seconds, so read long jobs from `job.duration`.
+The conventions are in Development status, and their attributes have been renamed between releases. The library therefore follows the names of one release and writes them as literals instead of importing them. Moving to a newer release changes the names, and the release notes say so. The library does not read `OTEL_SEMCONV_STABILITY_OPT_IN`. That variable is for instrumentations that emitted the conventions of v1.24.0 or earlier. The buckets that the conventions advise for `messaging.process.duration` end at 10 seconds, so read long jobs from `job.duration`.
 
 ## Not verified
 
 - The alarm thresholds have not been tried on a running service
-- `Failed` was run against LocalStack, where the index is up to date at once. How far the index of DynamoDB itself trails the table was not measured
-- The last receive is the one whose count equals `maxReceiveCount`: the SQS API reference says a message is moved when its count exceeds it, and LocalStack behaves so. It has not been measured on SQS itself
-- The charts were rendered with mermaid-cli and read; how GitHub renders them was not checked
+- `Failed` was run against LocalStack, where the index is up to date at once. How far the index of DynamoDB itself trails the table has not been measured
+- The last receive is taken to be the receive whose count equals `maxReceiveCount`. The SQS API reference says that a message is moved when its count exceeds `maxReceiveCount`, and LocalStack behaves that way. This has not been measured on SQS itself
+- The charts were rendered with mermaid-cli and read. How GitHub renders them was not checked
 
 ## Versions
 
-Versions `go.mod` holds are not listed.
+Versions that `go.mod` holds are not listed.
 
 | Subject | Version | Note |
 | --- | --- | --- |
