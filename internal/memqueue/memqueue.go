@@ -17,14 +17,15 @@ const (
 	DefaultMaxDelay       = 15 * time.Minute
 	DefaultMaxVisibility  = 12 * time.Hour
 	DefaultMaxReceiveWait = 20 * time.Second
+	DefaultSystem         = "memqueue"
 )
 
 // Options configure a Queue. Zero fields take the defaults.
 type Options struct {
 	// Visibility is how long a received message stays hidden. At or below zero it is DefaultVisibility.
 	Visibility time.Duration
-	// Limits are returned by Queue.Limits. Zero is DefaultMaxDelay, DefaultMaxVisibility and
-	// DefaultMaxReceiveWait.
+	// Limits are returned by Queue.Limits. Zero is DefaultMaxDelay, DefaultMaxVisibility,
+	// DefaultMaxReceiveWait and DefaultSystem.
 	Limits worker.QueueLimits
 	// Now decides when messages are visible; nil is time.Now. Waiting in Receive uses real timers.
 	Now func() time.Time
@@ -62,7 +63,7 @@ func New(o Options) *Queue {
 		o.Visibility = DefaultVisibility
 	}
 	if o.Limits == (worker.QueueLimits{}) {
-		o.Limits = worker.QueueLimits{MaxDelay: DefaultMaxDelay, MaxVisibility: DefaultMaxVisibility, MaxReceiveWait: DefaultMaxReceiveWait}
+		o.Limits = worker.QueueLimits{MaxDelay: DefaultMaxDelay, MaxVisibility: DefaultMaxVisibility, MaxReceiveWait: DefaultMaxReceiveWait, System: DefaultSystem}
 	}
 	if o.Now == nil {
 		o.Now = time.Now

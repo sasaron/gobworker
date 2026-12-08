@@ -25,6 +25,9 @@ const (
 	MaxReceiveWait = 20 * time.Second
 )
 
+// System is the name the OpenTelemetry messaging conventions give SQS.
+const System = "aws.sqs"
+
 // API is the part of *sqs.Client the queue calls.
 type API interface {
 	SendMessage(context.Context, *sqs.SendMessageInput, ...func(*sqs.Options)) (*sqs.SendMessageOutput, error)
@@ -98,7 +101,7 @@ func (q *Queue) URL() string { return q.url }
 
 // Limits are the SQS maximums and the redrive policy's maxReceiveCount.
 func (q *Queue) Limits() worker.QueueLimits {
-	return worker.QueueLimits{MaxDelay: MaxDelay, MaxVisibility: MaxVisibility, MaxReceiveWait: MaxReceiveWait, MaxReceives: q.maxReceives}
+	return worker.QueueLimits{MaxDelay: MaxDelay, MaxVisibility: MaxVisibility, MaxReceiveWait: MaxReceiveWait, MaxReceives: q.maxReceives, System: System}
 }
 
 // Send rejects a delay over MaxDelay before calling SQS.

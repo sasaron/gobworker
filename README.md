@@ -185,6 +185,7 @@ Build one `Options` value and pass the same one to the loop (`Deps.Options`) and
 | `TimeLayout` | RFC 3339 |
 | `Prefix` | `gobworker` |
 | `TriggerPrefix` | `schedule:` |
+| `Semconv` | off |
 
 - `ReceiveWait` is the long-polling wait of one receive. Zero takes the default, so short polling cannot be chosen. `sqsqueue` rounds a wait up to whole seconds
 - `ReceiveRetry` is the wait after a failed receive
@@ -202,6 +203,13 @@ Metric names and span attributes start with `Options.Prefix`:
 - Attributes `<prefix>.worker.error` (`handler`, `permanent`, `panic`, `not_terminal`, `store`, `subscriber`, `unreadable`, `no_handler`, `invalid` or `taken_over`), `.worker.requeue_reason` (`later`, `lease_held`, `released`, `backoff` or `canceling`) and the flag `.worker.last_receive`, set on a `retry` or `keep` at the last receive the queue allows
 - Attributes `<prefix>.job.kind`, `.job.id` and `.job.status`, and the flags `.job.lease_expired` and `.job.overdue` (always `true` when present)
 - `.worker.handle.duration` carries the service, queue, event type, job kind, outcome, error, requeue reason, last-receive flag and job status; `.job.duration` the service, job kind and job status. Neither carries the job ID
+
+`Options.Semconv` adds the OpenTelemetry messaging conventions of v1.45.0, which are in development and may be renamed by a later release:
+
+- The handle span is named `process <queue name>` instead of `worker.handle`, and gains `messaging.system.name` (from the queue driver, `aws.sqs` for `sqsqueue`), `messaging.operation.name` and `messaging.operation.type` (both `process`), `messaging.destination.name` (the configured queue name) and `messaging.message.id`
+- A receive with `.worker.error` also gets `error.type` with the same value, and the span an error status
+- The metrics `messaging.process.duration` and `messaging.client.consumed.messages` are added
+- `Run` rejects `Semconv` on a queue that reports no messaging system
 
 Spans are named `worker.handle`, `worker.job.lease_expired` and `worker.job.overdue`. Logs use `log/slog` with snake_case keys. What each signal means for an operator, and what to alarm on, is in [docs/operability.md](docs/operability.md).
 

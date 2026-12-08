@@ -2,7 +2,7 @@
 
 This document says where a failed message or job ends up, which signal shows it, what an operator can do about it, and what to alarm on. An operator is whoever runs a service built on gobworker in production and handles its failures; that may be its developer.
 
-The names of the spans, attributes, counters and histograms are listed in the [README](../README.md#telemetry) and are not repeated here. Everything up to [Planned telemetry](#planned-telemetry) describes what the code does now. That last chapter describes changes that are not implemented.
+The names of the spans, attributes, counters and histograms are listed in the [README](../README.md#telemetry) and are not repeated here. Everything up to [Planned](#planned) describes what the code does now. That last chapter describes changes that are not implemented.
 
 ## Where a failure stays
 
@@ -188,20 +188,21 @@ Three properties of SQS matter here, all from the [SQS developer guide](https://
 - A standard queue expires a message by its first enqueue time, also after the move. Give the dead-letter queue a longer retention than the source queue
 - With a `maxReceiveCount` above 3, a message received three times moves to the back of the queue and `ApproximateAgeOfOldestMessage` then reports the next one. A requeue also sends a new message. The age therefore measures untouched backlog only
 
-## Planned telemetry
+## The OpenTelemetry messaging conventions
 
-Nothing in this chapter is implemented. [design.md](design.md) lists listing failed jobs as out of scope; this plan changes that when it lands.
-
-### Semantic conventions
-
-`Options.Semconv`, a bool, adds the OpenTelemetry [messaging conventions](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/messaging/messaging-spans.md) to the library's own names. Off, nothing changes.
+`Options.Semconv` adds the OpenTelemetry [messaging conventions](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/messaging/messaging-spans.md) to the library's own names. Off, which is the default, none of this is emitted.
 
 - The `worker.handle` span is named `process <queue name>` instead. A filter on the old name stops matching; the library's own attributes stay, so filter on those
-- The span gains `messaging.system.name`, `messaging.operation.name` and `messaging.operation.type` (both `process`), `messaging.destination.name`, `messaging.message.id`, and on failure `error.type` and an error status
-- Two metrics are added: `messaging.process.duration` and `messaging.client.consumed.messages`
-- The queue driver supplies the system name: `aws.sqs` for `sqsqueue`
+- The span gains `messaging.system.name`, `messaging.operation.name` and `messaging.operation.type` (both `process`), `messaging.destination.name` (the configured queue name) and `messaging.message.id`
+- A receive with an `error` attribute also gets `error.type` with the same value, and the span an error status
+- Two metrics are added: `messaging.process.duration` and `messaging.client.consumed.messages`, with the operation name, the system name, the destination name and `error.type`
+- The queue driver supplies the system name: `aws.sqs` for `sqsqueue`. `Run` refuses to start with `Semconv` on a queue that reports none
 
-The conventions are in Development status and have renamed attributes between releases, so the names follow one stated release and are written as literals, not imported. A newer release changes them, and the release notes say so. `OTEL_SEMCONV_STABILITY_OPT_IN` is not read: it is for instrumentations that emitted the conventions of v1.24.0 or earlier. The buckets the conventions advise for `messaging.process.duration` end at 10 seconds, so read long jobs from `job.duration`.
+The conventions are in Development status and have renamed attributes between releases, so the names follow one release and are written as literals, not imported. Moving to a newer release changes them, and the release notes say so. `OTEL_SEMCONV_STABILITY_OPT_IN` is not read: it is for instrumentations that emitted the conventions of v1.24.0 or earlier. The buckets the conventions advise for `messaging.process.duration` end at 10 seconds, so read long jobs from `job.duration`.
+
+## Planned
+
+Nothing in this chapter is implemented. [design.md](design.md) lists listing failed jobs as out of scope; this plan changes that when it lands.
 
 ### Listing failed jobs
 
@@ -230,4 +231,4 @@ Versions `go.mod` holds are not listed.
 | Subject | Version | Note |
 | --- | --- | --- |
 | LocalStack | 4.4.0 | The emulator the queue cases ran on |
-| OpenTelemetry semantic conventions | v1.45.0 | The release the planned names follow. `messaging.system.name` was `messaging.system` up to v1.44.0 |
+| OpenTelemetry semantic conventions | v1.45.0 | The release the names of `Options.Semconv` follow. `messaging.system.name` was `messaging.system` up to v1.44.0 |
