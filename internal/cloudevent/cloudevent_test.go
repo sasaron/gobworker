@@ -382,82 +382,10 @@ func TestDecode_DataAndBinaryData_Invalid(t *testing.T) {
 	}
 }
 
-func TestKey_SourceIDAndSubscriber_SHA256OfLengthPrefixedParts(t *testing.T) {
-	got, err := cloudevent.Key("/orders", "order-42-created", "billing")
+func TestEvent_SourceAndID_IdentifyItForEventKey(t *testing.T) {
+	got, ok, err := worker.EventKey(cloudevent.Event{ID: "order-42-created", Source: "/orders", Type: "com.example.order.created"}, "billing")
 
-	if want := "b83485e4efc924495af1e2d973438aae6dce0303553d26a9714fc6184e2dc376"; err != nil || got != want {
-		t.Errorf("Key() = %s, %v, want %s", got, err, want)
-	}
-}
-
-func TestKey_OtherSource_OtherKey(t *testing.T) {
-	got, err := cloudevent.Key("/invoices", "order-42-created", "billing")
-
-	if want := "1c16012e204397f527d8beed51adceeb391b34203a701a119e07ac0ae50b7664"; err != nil || got != want {
-		t.Errorf("Key() = %s, %v, want %s", got, err, want)
-	}
-}
-
-func TestKey_OtherID_OtherKey(t *testing.T) {
-	got, err := cloudevent.Key("/orders", "order-43-created", "billing")
-
-	if want := "4d43425f32ead8f3b7e68f578f3f88e29ed918e371b7e1e8b9052c77946e671e"; err != nil || got != want {
-		t.Errorf("Key() = %s, %v, want %s", got, err, want)
-	}
-}
-
-func TestKey_OtherSubscriber_OtherKey(t *testing.T) {
-	got, err := cloudevent.Key("/orders", "order-42-created", "shipping")
-
-	if want := "95718414e430d4f055be2aa7c7a319492e3cd15f7b34b1aebe2745c06c61bcb6"; err != nil || got != want {
-		t.Errorf("Key() = %s, %v, want %s", got, err, want)
-	}
-}
-
-// The same bytes split at another place must not give the same key.
-func TestKey_BoundaryBetweenSourceAndIDMoved_OtherKey(t *testing.T) {
-	first, err1 := cloudevent.Key("ab", "c", "billing")
-	second, err2 := cloudevent.Key("a", "bc", "billing")
-
-	want1, want2 := "f9490ef25a7d2f5ae780fccf9e2a2719ad764a814be8765407b367c601905786", "33d04412c88495ef15107730a229910a00fef1f6b75e7d725a8bcecd5f913f3f"
-	if err1 != nil || err2 != nil || first != want1 || second != want2 {
-		t.Errorf("Key() = %s, %v and %s, %v, want %s and %s", first, err1, second, err2, want1, want2)
-	}
-}
-
-func TestKey_BoundaryBetweenIDAndSubscriberMoved_OtherKey(t *testing.T) {
-	first, err1 := cloudevent.Key("/orders", "a", "bc")
-	second, err2 := cloudevent.Key("/orders", "ab", "c")
-
-	want1, want2 := "c924311ff8dccf87028dad27783ccb127279b222fd986937380d88196e4e35bd", "37b1ac8e591c7571cade61e1a03d859c4fc61fb7d9ebd6f4cf1d9251d49a46f7"
-	if err1 != nil || err2 != nil || first != want1 || second != want2 {
-		t.Errorf("Key() = %s, %v and %s, %v, want %s and %s", first, err1, second, err2, want1, want2)
-	}
-}
-
-func TestKey_SeparatorMovedBetweenSourceAndID_OtherKey(t *testing.T) {
-	first, err1 := cloudevent.Key("a#b", "c", "billing")
-	second, err2 := cloudevent.Key("a", "b#c", "billing")
-
-	want1, want2 := "b12dbb4e1c6e09e1a68438e8e70e21a6de385828f4fce9e3832c627ab3273e54", "50c55514a0bb0de76d27f3c35c2f3fdd8045ab99efdc72ea6b49e454adbb0a04"
-	if err1 != nil || err2 != nil || first != want1 || second != want2 {
-		t.Errorf("Key() = %s, %v and %s, %v, want %s and %s", first, err1, second, err2, want1, want2)
-	}
-}
-
-func TestKey_EmptyPart_Rejected(t *testing.T) {
-	cases := map[string][3]string{
-		"cloudevent: key without source":     {"", "order-42-created", "billing"},
-		"cloudevent: key without id":         {"/orders", "", "billing"},
-		"cloudevent: key without subscriber": {"/orders", "order-42-created", ""},
-	}
-	for want, parts := range cases {
-		t.Run(want, func(t *testing.T) {
-			got, err := cloudevent.Key(parts[0], parts[1], parts[2])
-
-			if got != "" || err == nil || err.Error() != want {
-				t.Errorf("Key() = %q, %v, want %s", got, err, want)
-			}
-		})
+	if want := "b83485e4efc924495af1e2d973438aae6dce0303553d26a9714fc6184e2dc376"; err != nil || !ok || got != want {
+		t.Errorf("EventKey() = %s, %v, %v, want %s", got, ok, err, want)
 	}
 }

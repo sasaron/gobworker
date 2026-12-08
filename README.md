@@ -27,7 +27,7 @@ The packages to import are under `pkg/`:
 - `github.com/sasaron/gobworker/pkg/sqsqueue`: Amazon SQS queues
 - `github.com/sasaron/gobworker/pkg/ecsprotect`: Amazon ECS task scale-in protection
 - `github.com/sasaron/gobworker/pkg/memstore` and `github.com/sasaron/gobworker/pkg/memqueue`: in-memory drivers for tests
-- `github.com/sasaron/gobworker/pkg/cloudevent`: optional, events as CloudEvents and a subscriber's idempotency key
+- `github.com/sasaron/gobworker/pkg/cloudevent`: optional, events in the JSON format of CloudEvents
 
 Their types are aliases of the implementation under `internal/`, whose doc comments describe the fields and methods.
 
@@ -125,9 +125,55 @@ return queue.Send(ctx, body, 0)
 
 The job ID is the unit of deduplication: a second request with the same ID finds the item and is dropped. This holds while the item exists, until the job ends and for `Retention` after.
 
+### Idempotent subscribers
+
+A message can be delivered twice, and when several registries of one queue subscribe to the same key, one failure delivers the message again to all of them. A subscriber therefore has to recognize an event it has already handled. The library records nothing for it, but derives the key to record, whatever your message format is.
+
+An event value says which event it is by implementing `gobworker.Identified`:
+
+```go
+type Identified interface {
+	EventSource() string
+	EventID() string
+}
+```
+
+The source and the ID together must be unique per event. An event sent again, after a failed send or from an outbox, must keep both; another event from the same source needs another ID. Your own event type implements the two methods:
+
+```go
+type OrderCreated struct {
+	MessageID string `json:"message_id"`
+	Order     int    `json:"order"`
+}
+
+func (OrderCreated) EventSource() string { return "orders" }
+func (e OrderCreated) EventID() string   { return e.MessageID }
+```
+
+`Codec.Decode` puts the value in `Envelope.Value`, and the subscriber passes what it gets, with its own name, to `gobworker.EventKey`:
+
+```go
+_ = reg.Subscribe("order.created", func(ctx context.Context, value any) (time.Duration, error) {
+	key, ok, err := gobworker.EventKey(value, "billing")
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, errors.New("event without a source and an ID")
+	}
+	return 0, chargeOnce(ctx, key, value)
+})
+```
+
+- `ok` is false, without an error, when the value does not implement `Identified`. The library then has no key to offer, and the application makes its own or does without
+- An empty source, ID or subscriber name is an error
+- The key is 64 hexadecimal characters: the SHA-256 of the source, the ID and the name, each after its length in bytes as a 64-bit big-endian integer. Stored keys depend on it, so changing it would be a breaking change
+
+The library stores no key and checks none. Write the key in the same transaction as the subscriber's own writes, on the condition that it is not there yet, and treat a key that is there as an event already handled. A key written apart from those writes leaves a duplicate or a lost event when the process dies between the two. The name tells the subscribers of one event apart, such as two registries of one queue subscribed to the same key, and must stay the same once keys are stored.
+
 ### Events as CloudEvents
 
-The loop reads no event format; `Codec.Decode` is yours. `pkg/cloudevent` is an optional format that a publisher and its subscribers can share: the JSON event format of CloudEvents 1.0.2, with the whole event in the message body. Its `source` and `id` identify the event, so every subscriber can derive a key for it and skip an event it has already handled.
+The loop reads no event format; `Codec.Decode` is yours. `pkg/cloudevent` is one optional format that a publisher and its subscribers can share: the JSON event format of CloudEvents 1.0.2, with the whole event in the message body. Its `Event` implements `gobworker.Identified` with the `source` and the `id`, so a subscriber derives its key as above. A service with its own format does not need the package.
 
 The publisher writes the body and sends it itself. The library has no function that publishes an event.
 
@@ -156,7 +202,7 @@ func (codec) Decode(body []byte) (gobworker.Envelope[Job], error) {
 
 The envelope is an event with the `id` as `ID`, the `type` as `Type` and as `Key`, and the `cloudevent.Event` as `Value`. Subscribe by type, or by a prefix of it. To route by source as well, set the envelope's `Key` yourself before returning it.
 
-The subscriber derives its key from the event and its own name:
+The subscriber gets the `cloudevent.Event` and derives its key from it:
 
 ```go
 _ = reg.Subscribe("com.example.order.created", func(ctx context.Context, value any) (time.Duration, error) {
@@ -164,17 +210,13 @@ _ = reg.Subscribe("com.example.order.created", func(ctx context.Context, value a
 	if !ok {
 		return 0, errors.New("not a CloudEvent")
 	}
-	key, err := cloudevent.Key(e.Source, e.ID, "billing")
+	key, _, err := gobworker.EventKey(e, "billing")
 	if err != nil {
 		return 0, err
 	}
 	return 0, chargeOnce(ctx, key, e.Data)
 })
 ```
-
-The library stores no key and checks none. Write the key in the same transaction as the subscriber's own writes, on the condition that it is not there yet, and treat a key that is there as an event already handled. A key written apart from those writes leaves a duplicate or a lost event when the process dies between the two. The name tells the subscribers of one event apart, such as two registries of one queue subscribed to the same key, and must stay the same once keys are stored.
-
-`Key` returns 64 hexadecimal characters: the SHA-256 of the source, the id and the name, each after its length in bytes as a 64-bit big-endian integer. An empty source, id or name is rejected.
 
 `Decode` returns these errors:
 
@@ -370,7 +412,7 @@ The loop needs no ECS. Without `ECS_AGENT_URI`, `ecsprotect.FromEnv` returns fal
 
 What the library promises and requires, whatever the drivers:
 
-- Delivery is at least once. A message can be handled twice, so handlers must be idempotent. The library does not record which events a subscriber has handled; `pkg/cloudevent` only derives the key the subscriber stores
+- Delivery is at least once. A message can be handled twice, so handlers must be idempotent. The library does not record which events a subscriber has handled; `EventKey` only derives the key the subscriber stores
 - `Options.Location` must have a fixed offset. A location whose offset changes between 1970 and 2100 is rejected, including one that has since dropped daylight saving time. Stores compare lease times as strings
 - With a concurrency above 1 or several queues, handlers, subscribers, the codecs, `Now` and `Rand` must be safe for concurrent use
 - A job handler must checkpoint more often than its lease. Past the lease another worker takes the job over, and both run at the same time. A short scheduled task writes no checkpoint, so it must end within the lease given to `AddScheduledFunc` (`Options.Lease` when zero)

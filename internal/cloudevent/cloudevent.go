@@ -1,13 +1,10 @@
-// Package cloudevent writes and reads events in the JSON format of CloudEvents 1.0, and derives
-// the idempotency key of one subscriber for one event. The loop does not need it: a Codec calls it
-// when publisher and subscribers agree on this format.
+// Package cloudevent writes and reads events in the JSON format of CloudEvents 1.0. The loop does
+// not need it: a Codec calls it when publisher and subscribers agree on this format. Its Event is
+// one worker.Identified among others, so a subscriber derives its key with worker.EventKey.
 package cloudevent
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +32,14 @@ type Event struct {
 	// that is not JSON, it is a JSON string holding the content.
 	Data json.RawMessage
 }
+
+var _ worker.Identified = Event{}
+
+// EventSource is the source attribute.
+func (e Event) EventSource() string { return e.Source }
+
+// EventID is the id attribute.
+func (e Event) EventID() string { return e.ID }
 
 // body fixes the order of the members Encode writes.
 type body struct {
@@ -108,8 +113,8 @@ func checkData(e Event) error {
 }
 
 // Decode reads a structured-mode queue body for Codec.Decode. The envelope is an event with the
-// id as ID, the type as Type and as Key, and the Event as Value, so that a subscriber has the
-// source and the id for Key. A caller that routes by source sets its own Key.
+// id as ID, the type as Type and as Key, and the Event as Value, which EventKey takes in a
+// subscriber. A caller that routes by source sets its own Key.
 //
 // The error wraps ErrUnreadable for a body that is not a CloudEvent of version 1.0: one that is
 // not a JSON object, or whose specversion is absent, null, not a string or not "1.0". A job body
@@ -180,26 +185,4 @@ func attribute(members map[string]json.RawMessage, name string, required bool) (
 		return "", fmt.Errorf("%w: CloudEvent has no %s", worker.ErrInvalid, name)
 	}
 	return "", nil
-}
-
-// Key returns the idempotency key of one subscriber for one event: equal for every delivery of
-// the event to that subscriber, and different for another event or another subscriber. The
-// subscriber stores it with its own writes, in one transaction, and skips an event whose key is
-// stored. The library stores nothing.
-//
-// The key is the SHA-256, in lowercase hexadecimal, of source, id and subscriber, each after its
-// length in bytes as a 64-bit big-endian integer. Stored keys depend on it, so it does not change.
-// An empty source, id or subscriber is rejected.
-func Key(source, id, subscriber string) (string, error) {
-	var b []byte
-	for _, p := range [...]struct{ name, value string }{{"source", source}, {"id", id}, {"subscriber", subscriber}} {
-		if p.value == "" {
-			return "", fmt.Errorf("cloudevent: key without %s", p.name)
-		}
-		// The length keeps "ab" and "c" apart from "a" and "bc", whatever the parts contain.
-		b = binary.BigEndian.AppendUint64(b, uint64(len(p.value)))
-		b = append(b, p.value...)
-	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), nil
 }

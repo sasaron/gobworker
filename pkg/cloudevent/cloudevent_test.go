@@ -46,7 +46,7 @@ func TestHandleEvent_EncodedEvent_SubscriberDerivesItsKey(t *testing.T) {
 			return 0, errors.New("not a CloudEvent")
 		}
 		data = string(e.Data)
-		key, err = cloudevent.Key(e.Source, e.ID, "billing")
+		key, _, err = gobworker.EventKey(value, "billing")
 		return 0, err
 	})
 	if err != nil {

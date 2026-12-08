@@ -87,3 +87,21 @@ func TestLoop_JobOnMemoryDrivers_Succeeds(t *testing.T) {
 		t.Errorf("item = %s %q, want succeeded \"done\"", it.Status, it.Result)
 	}
 }
+
+// itemChanged is an application's own event value, in no format the library knows.
+type itemChanged struct{ Item string }
+
+func (itemChanged) EventSource() string { return "inventory" }
+
+func (e itemChanged) EventID() string { return e.Item + "-changed" }
+
+var _ gobworker.Identified = itemChanged{}
+
+// A subscriber derives its key from an application's own event value through the public package.
+func TestEventKey_OwnEventType_KeyOfSourceIDAndSubscriber(t *testing.T) {
+	got, ok, err := gobworker.EventKey(itemChanged{Item: "item-7"}, "search-index")
+
+	if want := "90dd9aa31881727691e8c4fb2b14244eb4374e43d0d9cd706e6828a2c811571c"; err != nil || !ok || got != want {
+		t.Errorf("EventKey() = %s, %v, %v, want %s", got, ok, err, want)
+	}
+}
