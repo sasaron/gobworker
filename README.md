@@ -138,7 +138,7 @@ type Identified interface {
 }
 ```
 
-The source and the ID together must be unique per event. An event sent again, after a failed send or from an outbox, must keep both; another event from the same source needs another ID. Your own event type implements the two methods:
+The source and the ID together must be unique per event. An event sent again, after a failed send or from an outbox, must keep both; another event from the same source needs another ID. To have subscribers handle an event once more on purpose, send it with a new ID: they skip one whose ID they have seen. Your own event type implements the two methods:
 
 ```go
 type OrderCreated struct {
@@ -168,6 +168,18 @@ _ = reg.Subscribe("order.created", func(ctx context.Context, value any) (time.Du
 - `ok` is false, without an error, when the value does not implement `Identified`. The library then has no key to offer, and the application makes its own or does without
 - An empty source, ID or subscriber name is an error
 - The key is 64 hexadecimal characters: the SHA-256 of the source, the ID and the name, each after its length in bytes as a 64-bit big-endian integer. Stored keys depend on it, so changing it would be a breaking change
+
+The key is built from exactly these three parts, so what `EventID` returns decides which messages count as one event. A subscriber that wants something else to decide it, such as the order number, so that two messages about one order are handled once, passes `EventKey` a value of its own type:
+
+```go
+type byOrder struct{ OrderCreated }
+
+func (e byOrder) EventID() string { return strconv.Itoa(e.Order) }
+
+key, _, err := gobworker.EventKey(byOrder{created}, "billing")
+```
+
+`EventKey` has no fourth part. A subscriber that needs one, such as a tenant beside the source, joins it into the source or the ID, in a way that two different pairs can never give the same string.
 
 The library stores no key and checks none. Write the key in the same transaction as the subscriber's own writes, on the condition that it is not there yet, and treat a key that is there as an event already handled. A key written apart from those writes leaves a duplicate or a lost event when the process dies between the two. The name tells the subscribers of one event apart, such as two registries of one queue subscribed to the same key, and must stay the same once keys are stored.
 
@@ -199,6 +211,8 @@ func (codec) Decode(body []byte) (gobworker.Envelope[Job], error) {
 	return decodeJob(body)
 }
 ```
+
+The probe sends every body without `specversion` to `decodeJob`. On a queue that other senders write to as well, such as Amazon S3 event notifications or Amazon EventBridge, `decodeJob` gets their bodies too. It has to tell them from jobs, and return an envelope of kind `DropEnvelope` for a body to delete without handling it, or an error wrapping `ErrUnreadable` for one to keep.
 
 The envelope is an event with the `id` as `ID`, the `type` as `Type` and as `Key`, and the `cloudevent.Event` as `Value`. Subscribe by type, or by a prefix of it. To route by source as well, set the envelope's `Key` yourself before returning it.
 

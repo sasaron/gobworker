@@ -105,3 +105,16 @@ func TestEventKey_OwnEventType_KeyOfSourceIDAndSubscriber(t *testing.T) {
 		t.Errorf("EventKey() = %s, %v, %v, want %s", got, ok, err, want)
 	}
 }
+
+// byItem makes every event about one item the same event to a subscriber.
+type byItem struct{ itemChanged }
+
+func (e byItem) EventID() string { return e.Item }
+
+func TestEventKey_WrapperOverridingEventID_KeyOfTheWrappersID(t *testing.T) {
+	got, ok, err := gobworker.EventKey(byItem{itemChanged{Item: "item-7"}}, "search-index")
+
+	if want := "dc46483764e03ca6f1af4e5cc27590c18367c51c0163b6e2e83acf27c91a92c9"; err != nil || !ok || got != want {
+		t.Errorf("EventKey() = %s, %v, %v, want %s", got, ok, err, want)
+	}
+}
