@@ -654,6 +654,7 @@ func TestLoop_StoreFails_ExtendsVisibility(t *testing.T) {
 		"can't read the item at the end": {fail: "get", handler: complete},
 	} {
 		t.Run(name, func(t *testing.T) {
+			sr := recordSpans(t)
 			m := message()
 			f := newFixture(t, jobBody(t, m))
 			f.queue.counts["m-0"] = 2
@@ -675,6 +676,9 @@ func TestLoop_StoreFails_ExtendsVisibility(t *testing.T) {
 			}
 			if got := f.deleted(); len(got) != 0 || len(f.requeued()) != 0 {
 				t.Errorf("deleted = %v, requeued = %v", got, f.requeued())
+			}
+			if got := asStrings(spanAttr(sr, "worker.handle", "gobworker.worker.error")); !slices.Equal(got, []string{"store"}) {
+				t.Errorf("span error = %v, want [store]", got)
 			}
 		})
 	}

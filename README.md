@@ -196,9 +196,12 @@ Build one `Options` value and pass the same one to the loop (`Deps.Options`) and
 
 Metric names and span attributes start with `Options.Prefix`:
 
-- Counters `<prefix>.worker.discarded` and `<prefix>.worker.redelivered`
+- Counters `<prefix>.worker.discarded`, `<prefix>.worker.redelivered`, `<prefix>.worker.lease_expired` (a takeover that counts a failure) and `<prefix>.worker.overdue` (once per take of a job past its timeout)
+- Histograms in seconds: `<prefix>.worker.handle.duration`, one record per received message, and `<prefix>.job.duration`, from a job's first take to its end
 - Attributes `<prefix>.worker.service`, `.worker.queue` (the configured queue name), `.worker.event_type`, `.worker.receive_count` (an integer) and `.worker.outcome` (`ack`, `requeue`, `keep` or `retry`)
+- Attributes `<prefix>.worker.error` (`handler`, `permanent`, `panic`, `not_terminal`, `store`, `subscriber`, `unreadable`, `no_handler`, `invalid` or `taken_over`), `.worker.requeue_reason` (`later`, `lease_held`, `released`, `backoff` or `canceling`) and the flag `.worker.last_receive`, set on a `retry` or `keep` at the last receive the queue allows
 - Attributes `<prefix>.job.kind`, `.job.id` and `.job.status`, and the flags `.job.lease_expired` and `.job.overdue` (always `true` when present)
+- `.worker.handle.duration` carries the service, queue, event type, job kind, outcome, error, requeue reason, last-receive flag and job status; `.job.duration` the service, job kind and job status. Neither carries the job ID
 
 Spans are named `worker.handle`, `worker.job.lease_expired` and `worker.job.overdue`. Logs use `log/slog` with snake_case keys. What each signal means for an operator, and what to alarm on, is in [docs/operability.md](docs/operability.md).
 
