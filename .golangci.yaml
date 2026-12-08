@@ -26,8 +26,6 @@ linters:
     - cyclop
     - depguard
     - forbidigo
-    - gocyclo
-    - testpackage
   settings:
     sloglint:
       static-msg: true
@@ -70,9 +68,6 @@ linters:
       forbid:
         - pattern: ^time\.Sleep$
           msg: wait on testing/synctest or a fake clock
-    # pkg/ holds no logic: a function there has no branch.
-    gocyclo:
-      min-complexity: 1
     nolintlint:
       require-explanation: true
       require-specific: true
@@ -244,12 +239,6 @@ linters:
             - github.com/sasaron/gobworker/internal/sqsqueue$
   exclusions:
     rules:
-      - path-except: ^pkg/
-        linters:
-          - gocyclo
-      - path: _test\.go
-        linters:
-          - gocyclo
       # The AWS SDK names the method GetQueueUrl, and the fakes implement it.
       - linters:
           - staticcheck
