@@ -17,8 +17,8 @@ type Event = cloudevent.Event
 func Encode(e Event) ([]byte, error) { return cloudevent.Encode(e) }
 
 // Decode reads a queue body for Codec.Decode: an event envelope with the type as Key and the Event
-// as Value. The error wraps ErrInvalid for a missing required attribute and ErrUnreadable for a
-// body that is not a JSON object.
+// as Value. The error wraps ErrUnreadable for a body that is not a CloudEvent of version 1.0, and
+// ErrInvalid for one that is but lacks its id, source or type.
 func Decode[M gobworker.Message](body []byte) (gobworker.Envelope[M], error) {
 	return cloudevent.Decode[M](body)
 }

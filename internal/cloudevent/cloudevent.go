@@ -111,11 +111,12 @@ func checkData(e Event) error {
 // id as ID, the type as Type and as Key, and the Event as Value, so that a subscriber has the
 // source and the id for Key. A caller that routes by source sets its own Key.
 //
-// The error wraps ErrUnreadable for a body that is not a JSON object, for a specversion other than
-// "1.0" and for binary data (data_base64), which Event does not hold. It wraps ErrInvalid for a
-// specversion, id, source or type that is absent, null, empty or not a string. A JSON object that
-// is not a CloudEvent is therefore invalid, and the loop deletes it: call Decode only on bodies
-// meant to be CloudEvents. With either error the envelope still has the ID and Type that were read.
+// The error wraps ErrUnreadable for a body that is not a CloudEvent of version 1.0: one that is
+// not a JSON object, or whose specversion is absent, null, not a string or not "1.0". A job body
+// passed by mistake and an Amazon SNS notification are among these, and the loop keeps them. It
+// also wraps ErrUnreadable for binary data (data_base64), which Event does not hold. For a body
+// with specversion "1.0" it wraps ErrInvalid when the id, source or type is absent, null, empty
+// or not a string. With either error the envelope still has the ID and Type that were read.
 func Decode[M worker.Message](body []byte) (worker.Envelope[M], error) {
 	e, err := parse(body)
 	if err != nil {
@@ -133,7 +134,7 @@ func parse(body []byte) (Event, error) {
 	if members == nil {
 		return Event{}, fmt.Errorf("%w: body is not a JSON object", worker.ErrUnreadable)
 	}
-	version, versionErr := attribute(members, "specversion", true)
+	version, versionErr := attribute(members, "specversion", false)
 	var e Event
 	var errs [4]error
 	e.ID, errs[0] = attribute(members, "id", true)
@@ -141,8 +142,9 @@ func parse(body []byte) (Event, error) {
 	e.Type, errs[2] = attribute(members, "type", true)
 	e.DataContentType, errs[3] = attribute(members, "datacontenttype", false)
 	switch {
-	case versionErr != nil:
-		return e, versionErr
+	// Without a specversion nothing says the body is a CloudEvent, so it is kept, not deleted.
+	case versionErr != nil || version == "":
+		return e, fmt.Errorf("%w: body has no CloudEvents specversion", worker.ErrUnreadable)
 	case version != specVersion:
 		return e, fmt.Errorf("%w: CloudEvents specversion %q, not %q", worker.ErrUnreadable, version, specVersion)
 	}

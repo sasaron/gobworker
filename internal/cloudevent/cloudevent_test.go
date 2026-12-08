@@ -229,10 +229,9 @@ func TestDecode_NullOptionalAttributes_Unset(t *testing.T) {
 
 func TestDecode_RequiredAttributeAbsent_Invalid(t *testing.T) {
 	cases := map[string]string{
-		"gobworker: invalid message: CloudEvent has no specversion": `{"id":"e-1","source":"/orders","type":"t"}`,
-		"gobworker: invalid message: CloudEvent has no id":          `{"specversion":"1.0","source":"/orders","type":"t"}`,
-		"gobworker: invalid message: CloudEvent has no source":      `{"specversion":"1.0","id":"e-1","type":"t"}`,
-		"gobworker: invalid message: CloudEvent has no type":        `{"specversion":"1.0","id":"e-1","source":"/orders"}`,
+		"gobworker: invalid message: CloudEvent has no id":     `{"specversion":"1.0","source":"/orders","type":"t"}`,
+		"gobworker: invalid message: CloudEvent has no source": `{"specversion":"1.0","id":"e-1","type":"t"}`,
+		"gobworker: invalid message: CloudEvent has no type":   `{"specversion":"1.0","id":"e-1","source":"/orders"}`,
 	}
 	for want, body := range cases {
 		t.Run(want, func(t *testing.T) {
@@ -264,7 +263,6 @@ func TestDecode_RequiredAttributeEmpty_Invalid(t *testing.T) {
 func TestDecode_AttributeNotString_Invalid(t *testing.T) {
 	cases := map[string]string{
 		"gobworker: invalid message: CloudEvent attribute id is not a string":              `{"specversion":"1.0","id":42,"source":"/orders","type":"t"}`,
-		"gobworker: invalid message: CloudEvent attribute specversion is not a string":     `{"specversion":1.0,"id":"e-1","source":"/orders","type":"t"}`,
 		"gobworker: invalid message: CloudEvent attribute datacontenttype is not a string": `{"specversion":"1.0","id":"e-1","source":"/orders","type":"t","datacontenttype":{}}`,
 	}
 	for want, body := range cases {
@@ -296,7 +294,7 @@ func TestDecode_InvalidEvent_EnvelopeKeepsIDAndType(t *testing.T) {
 }
 
 // With raw message delivery off, Amazon SNS wraps the published body in a notification like this.
-func TestDecode_SNSNotification_Invalid(t *testing.T) {
+func TestDecode_SNSNotification_Unreadable(t *testing.T) {
 	_, err := cloudevent.Decode[msg]([]byte(`{
 		"Type" : "Notification",
 		"MessageId" : "63a3f6b6-d533-4a47-aef9-fcf5cf758c76",
@@ -309,8 +307,31 @@ func TestDecode_SNSNotification_Invalid(t *testing.T) {
 		"UnsubscribeURL" : "https://sns.us-west-2.amazonaws.com/?Action=Unsubscribe"
 	}`))
 
-	if want := "gobworker: invalid message: CloudEvent has no specversion"; !errors.Is(err, worker.ErrInvalid) || err.Error() != want {
+	want := "gobworker: unreadable message: body has no CloudEvents specversion"
+	if !errors.Is(err, worker.ErrUnreadable) || errors.Is(err, worker.ErrInvalid) || err.Error() != want {
 		t.Errorf("Decode() error = %v, want %s", err, want)
+	}
+}
+
+func TestDecode_NoSpecVersion_Unreadable(t *testing.T) {
+	cases := map[string]string{
+		"absent":       `{"id":"e-1","source":"/orders","type":"t"}`,
+		"null":         `{"specversion":null,"id":"e-1","source":"/orders","type":"t"}`,
+		"empty":        `{"specversion":"","id":"e-1","source":"/orders","type":"t"}`,
+		"not a string": `{"specversion":1.0,"id":"e-1","source":"/orders","type":"t"}`,
+		"in uppercase": `{"SpecVersion":"1.0","id":"e-1","source":"/orders","type":"t"}`,
+		"job body":     `{"tenant":"t-1","kind":"import","payload":{}}`,
+		"empty object": `{}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := cloudevent.Decode[msg]([]byte(body))
+
+			want := "gobworker: unreadable message: body has no CloudEvents specversion"
+			if !errors.Is(err, worker.ErrUnreadable) || errors.Is(err, worker.ErrInvalid) || err.Error() != want {
+				t.Errorf("Decode() error = %v, want %s", err, want)
+			}
+		})
 	}
 }
 
