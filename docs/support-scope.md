@@ -54,7 +54,7 @@ Registration (`AddJob`, `Subscribe`, `SubscribePrefix`, `AddScheduledFunc`, `Add
 - `Spec.Protect` outside the protector's limits (ECS: 1 minute to 48 hours). Trigger kinds are checked too. Without a protector the limits are not checked
 - A listed schedule without a handler
 - Periods without a `RunCodec`
-- Job kinds or schedules that were registered after `New`. The routes of `Trigger` and `Rerun` would miss them, because `New` keeps its own copy of `Deps.Queues`. Event subscriptions may still be added
+- Job kinds or schedules that were registered after `New`. The routes of `Trigger` and `Rerun` would miss them. `New` keeps its own copy of `Deps.Queues`. Event subscriptions may still be added
 
 `Trigger` and `Rerun` reject a missing `RunCodec` and wrong arguments before they touch the store or the queue. `dynamostore.New` also rejects the `Options` that `New` would reject.
 

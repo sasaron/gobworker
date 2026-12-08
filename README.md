@@ -5,9 +5,13 @@
 [![ci](https://img.shields.io/github/actions/workflow/status/sasaron/gobworker/ci.yml?branch=main&label=ci&logo=github)](https://github.com/sasaron/gobworker/actions/workflows/ci.yml)
 [![openssf scorecard](https://api.scorecard.dev/projects/github.com/sasaron/gobworker/badge)](https://scorecard.dev/viewer/?uri=github.com/sasaron/gobworker)
 
-Run long jobs, event handlers and scheduled tasks from one message queue, with each job's state kept in a key-value store.
+gobworker runs long jobs, event handlers and scheduled tasks from one message queue. It keeps the state of each job in a key-value store.
 
-A job message creates a job item, which the worker holds with a lease while the handler runs and renews from the handler's checkpoints. A crashed worker's lease runs out and another worker takes the job over; a failed job is retried with backoff up to a limit. Event messages go to subscribers, and scheduled tasks run once per period under a job ID derived from the period, so a second trigger for the same period is dropped. Drivers are provided for Amazon SQS, Amazon DynamoDB, Amazon ECS task scale-in protection, and in-memory ones for tests.
+A job message creates a job item in the store. The worker holds the item with a lease while the handler runs, and renews the lease from the handler's checkpoints. When a worker crashes, its lease runs out and another worker takes the job over. A job that fails is retried with backoff, up to a limit.
+
+Event messages go to subscribers. A scheduled task runs once per period. Its job ID is derived from the period, so a second trigger for the same period is dropped.
+
+The library has drivers for Amazon SQS, Amazon DynamoDB and Amazon ECS task scale-in protection, and in-memory drivers for tests.
 
 ## Requirements
 
@@ -29,11 +33,11 @@ The packages to import are under `pkg/`:
 - `github.com/sasaron/gobworker/pkg/memstore` and `github.com/sasaron/gobworker/pkg/memqueue`: in-memory drivers for tests
 - `github.com/sasaron/gobworker/pkg/cloudevent`: optional, events in the JSON format of CloudEvents
 
-Their types are aliases of the implementation under `internal/`, whose doc comments describe the fields and methods.
+The types in these packages are aliases of the implementation under `internal/`. The doc comments there describe the fields and the methods.
 
 ## Usage
 
-The library is generic over your job message type. The type tells the library its partition (for example a tenant), job ID and kind; a `Codec` turns queue bodies into messages and back, and an `ItemCodec` turns messages into stored fields. A service with scheduled tasks or reruns also gives a `RunCodec`, which builds the jobs the library starts itself, triggers, units of long scheduled tasks and reruns, and derives their job IDs.
+The library is generic over your job message type. Your type tells the library three things about a job: its partition (for example a tenant), its job ID and its kind.
 
 ```go
 type Job struct {
@@ -45,6 +49,12 @@ func (j Job) JobRef() gobworker.Ref {
 	return gobworker.Ref{Partition: j.Tenant, ID: j.ID, Kind: j.Kind}
 }
 ```
+
+You also give the library codecs:
+
+- A `Codec` turns queue bodies into messages and back
+- An `ItemCodec` turns messages into stored fields
+- A `RunCodec` is needed only by a service with scheduled tasks or reruns. It builds the jobs that the library starts itself, which are triggers, units of long scheduled tasks and reruns, and it derives their job IDs
 
 Register job kinds, event subscriptions and scheduled tasks, then run the loop:
 
@@ -107,9 +117,13 @@ if len(os.Args) > 1 && os.Args[1] == "schedule" {
 return loop.Run(ctx)
 ```
 
-A scheduler (for example a cron task) starts the same binary with `schedule <name> [<scheduled time> [--attempt <n>]]`, and `Loop.Trigger` sends the job that runs the task once. `Loop.Rerun(ctx, partition, jobID)` sends a failed job of a kind marked `Rerunnable` again under a new job ID. `New` opens nothing: `Run` and `Once` open the queues, and `Trigger` and `Rerun` open a queue only for the job they send, after every check has passed, so a command refused by its checks touches no queue. A scheduler process may build its registries with the periods alone, without handlers, so that it opens nothing the handlers need. Its `Parts` may then name schedules only: a part that names a job kind is rejected unless that process registers the kind too.
+A scheduler, for example a cron task, starts the same binary with `schedule <name> [<scheduled time> [--attempt <n>]]`. `Loop.Trigger` then sends the job that runs the scheduled task once. `Loop.Rerun(ctx, partition, jobID)` sends a failed job again under a new job ID. The kind of that job must be marked `Rerunnable`.
 
-By default `Trigger`, `Rerun` and the units of long scheduled tasks go to the queue that takes the job's kind, through a whole registry or a part. Set `Deps.Dispatch` to route them yourself, for example through your own outbox.
+`New` opens nothing. `Run` and `Once` open the queues. `Trigger` and `Rerun` open a queue only for the job that they send, and only after every check has passed. A command that is refused by its checks therefore touches no queue.
+
+A scheduler process may build its registries with the periods alone, without handlers, so that it opens nothing that the handlers need. The `Parts` of that process may then name schedules only. A part that names a job kind is rejected unless the process registers that kind too.
+
+By default, the jobs of `Trigger` and `Rerun` and the units of long scheduled tasks go to the queue that takes the job's kind, through a whole registry or through a part. Set `Deps.Dispatch` to route these jobs yourself, for example through your own outbox.
 
 ## Guides
 
