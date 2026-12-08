@@ -237,7 +237,7 @@ _ = reg.Subscribe("com.example.order.created", func(ctx context.Context, value a
 - An error wrapping `ErrUnreadable`, for a body that is not a CloudEvent of version 1.0: one that is not a JSON object, or whose `specversion` is missing, null, not a string or not `1.0`. Binary data (`data_base64`) is unreadable too. The loop keeps the message for the dead-letter queue
 - An error wrapping `ErrInvalid`, for a body with `specversion` `1.0` whose `id`, `source` or `type` is missing, null, empty or not a string, or that has both `data` and `data_base64`. The loop counts the message and deletes it
 
-A body without `specversion` was never a CloudEvent, so it is kept and not deleted. A job body passed to `Decode` by mistake is one, and so is the notification that Amazon SNS wraps a message in when it delivers to an SQS queue without raw message delivery. Such a message is received up to the queue's receive limit and ends in the dead-letter queue. For SNS, turn raw message delivery on for the subscription, or take the `Message` member out of the notification before calling `Decode`.
+A body without `specversion` was never a CloudEvent, so it is kept and not deleted. A job body passed to `Decode` by mistake is one, and so is the notification that Amazon SNS wraps a message in when it delivers to an SQS queue without raw message delivery. Such a message is received up to the queue's receive limit and ends in the dead-letter queue. For SNS, turn raw message delivery on for the subscription, or take the `Message` member out of the notification before calling `Decode`. Raw message delivery is for subscriptions of Amazon SQS queues, Firehose streams and HTTP/S endpoints. A Lambda function subscribed to a topic gets each message as `Records[].Sns.Message` of its event, and passes that string to `HandleEvent`.
 
 Not supported: binary data, the JSON batch format, the optional attributes `subject`, `time` and `dataschema`, and extension attributes. `Encode` writes none of them. `Decode` ignores those attributes, and a batch is unreadable, as binary data is.
 
@@ -381,7 +381,7 @@ Enable TTL on `expires_at` to delete finished items. IAM actions on the table: `
 
 ### sqsqueue
 
-IAM actions on the queue: `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility`, plus `sqs:GetQueueUrl` and `sqs:GetQueueAttributes` for `Resolve`. A process that only sends, such as a scheduler, needs `sqs:SendMessage` and the two actions of `Resolve`.
+IAM actions on the queue: `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility`, plus `sqs:GetQueueUrl` and `sqs:GetQueueAttributes` for `Resolve`. A process that only sends, such as a scheduler, needs `sqs:SendMessage` and the two actions of `Resolve`. On a queue encrypted with a customer managed KMS key, a process that sends also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key, and one that receives needs `kms:Decrypt`. The loop does both: it sends a message again after a `requeueAfter`.
 
 The queue needs:
 
