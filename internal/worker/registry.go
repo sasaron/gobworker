@@ -70,7 +70,8 @@ func (r *Registry[M]) Spec(kind string) (Spec[M], bool) {
 // requeueAfter sends the message again after that wait, capped at the queue's maximum delay, and
 // deletes this one instead of holding the worker. From the loop, ctx is not canceled by the stop
 // signal and has no deadline: bound fn's own calls. HandleEvent passes its caller's ctx. The loop's
-// workers call subscribers concurrently.
+// workers call subscribers concurrently. When several registries of a queue subscribe to an
+// event, the loop calls each in turn, and one failure redelivers the event to all of them.
 func (r *Registry[M]) Subscribe(key string, fn func(ctx context.Context, value any) (requeueAfter time.Duration, err error)) error {
 	if key == "" {
 		return errors.New("gobworker: empty event key")

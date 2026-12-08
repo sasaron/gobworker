@@ -87,3 +87,31 @@ func TestLoop_JobOnMemoryDrivers_Succeeds(t *testing.T) {
 		t.Errorf("item = %s %q, want succeeded \"done\"", it.Status, it.Result)
 	}
 }
+
+type itemChanged struct{ Item string }
+
+func (itemChanged) EventSource() string { return "inventory" }
+
+func (e itemChanged) EventID() string { return e.Item + "-changed" }
+
+var _ gobworker.Identified = itemChanged{}
+
+func TestEventKey_OwnEventType_KeyOfSourceIDAndSubscriber(t *testing.T) {
+	got, ok, err := gobworker.EventKey(itemChanged{Item: "item-7"}, "search-index")
+
+	if want := "90dd9aa31881727691e8c4fb2b14244eb4374e43d0d9cd706e6828a2c811571c"; err != nil || !ok || got != want {
+		t.Errorf("EventKey() = %s, %v, %v, want %s", got, ok, err, want)
+	}
+}
+
+type byItem struct{ itemChanged }
+
+func (e byItem) EventID() string { return e.Item }
+
+func TestEventKey_WrapperOverridingEventID_KeyOfTheWrappersID(t *testing.T) {
+	got, ok, err := gobworker.EventKey(byItem{itemChanged{Item: "item-7"}}, "search-index")
+
+	if want := "dc46483764e03ca6f1af4e5cc27590c18367c51c0163b6e2e83acf27c91a92c9"; err != nil || !ok || got != want {
+		t.Errorf("EventKey() = %s, %v, %v, want %s", got, ok, err, want)
+	}
+}

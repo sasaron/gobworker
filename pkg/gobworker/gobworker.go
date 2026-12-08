@@ -82,6 +82,14 @@ const (
 // Envelope is a decoded queue body.
 type Envelope[M Message] = worker.Envelope[M]
 
+// Identified is an event value that names its source and its ID, which together identify the event.
+type Identified = worker.Identified
+
+// EventKey returns a subscriber's key for an Identified event value; ok is false for any other value.
+func EventKey(value any, subscriber string) (key string, ok bool, err error) {
+	return worker.EventKey(value, subscriber)
+}
+
 // Received is one received message.
 type Received = worker.Received
 

@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
-	"strings"
 )
 
 // config is Deps.Queues with its checks.
@@ -82,23 +81,9 @@ func (p Part[M]) selection() selection[M] {
 	return s
 }
 
-func (s selection[M]) exact() map[string]subscriber {
-	if !s.events {
-		return nil
-	}
-	return s.registry.exact
-}
-
-func (s selection[M]) prefixes() map[string]subscriber {
-	if !s.events {
-		return nil
-	}
-	return s.registry.prefixes
-}
-
 // validate requires at least one queue, each with a unique name, a concurrency that is not negative
-// and at least one registry or part. Registries of one queue must not share a job kind, a period
-// name, an event key or overlapping event key prefixes, since either could take the message. A job
+// and at least one registry or part. Registries of one queue must not share a job kind or a period
+// name, since either could take the message; they may share an event key, which goes to each. A job
 // kind or a schedule must not be on two queues, since the jobs the library sends would have two
 // destinations, and one of a registry listed in Parts must not be on none.
 func (c config[M]) validate() error {
@@ -221,13 +206,14 @@ func (q QueueConfig[M]) validate() error {
 
 // contents are what the registries of one queue have added so far.
 type contents struct {
-	kinds, periods, keys, prefixes map[string]bool
+	kinds, periods map[string]bool
 }
 
-// add rejects what s shares with the registries added before, since either could take the message.
+// add rejects a job kind or a schedule s shares with the registries added before, since either
+// could take the message. Event keys may be shared.
 func add[M Message](c *contents, s selection[M]) error {
 	if c.kinds == nil {
-		c.kinds, c.periods, c.keys, c.prefixes = map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+		c.kinds, c.periods = map[string]bool{}, map[string]bool{}
 	}
 	for kind := range s.jobs {
 		if c.kinds[kind] {
@@ -240,22 +226,6 @@ func add[M Message](c *contents, s selection[M]) error {
 			return fmt.Errorf("schedule %s is in two registries", name)
 		}
 		c.periods[name] = true
-	}
-	for key := range s.exact() {
-		if c.keys[key] {
-			return fmt.Errorf("event key %s is in two registries", key)
-		}
-		c.keys[key] = true
-	}
-	for p := range s.prefixes() {
-		for other := range c.prefixes {
-			if strings.HasPrefix(p, other) || strings.HasPrefix(other, p) {
-				return fmt.Errorf("event key prefix %s overlaps %s in another registry", p, other)
-			}
-		}
-	}
-	for p := range s.prefixes() {
-		c.prefixes[p] = true
 	}
 	return nil
 }
@@ -328,21 +298,17 @@ func laneJobs[M Message](q QueueConfig[M], dispatch func(ctx context.Context, m 
 	return jobs, nil
 }
 
-// subscriber looks for an exact subscription in every registry before any prefix, as one registry
-// does, among the registries whose events the lane handles.
-func (ln *lane[M]) subscriber(key string) (subscriber, bool) {
-	for _, s := range ln.selections {
-		if fn, ok := s.exact()[key]; ok {
-			return fn, true
-		}
-	}
+// subscribers lists the one subscriber each registry has for key, in the order of the queue's
+// registries and then its parts, among those whose events the lane handles.
+func (ln *lane[M]) subscribers(key string) []subscriber {
+	var fns []subscriber
 	for _, s := range ln.selections {
 		if !s.events {
 			continue
 		}
 		if fn, ok := s.registry.subscriber(key); ok {
-			return fn, true
+			fns = append(fns, fn)
 		}
 	}
-	return nil, false
+	return fns
 }

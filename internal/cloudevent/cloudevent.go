@@ -1,0 +1,174 @@
+// Package cloudevent writes and reads events in the JSON format of CloudEvents 1.0.
+package cloudevent
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"mime"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/sasaron/gobworker/internal/worker"
+)
+
+// The specversion attribute names the major and minor version only.
+const specVersion = "1.0"
+
+// Event is a CloudEvent whose data is a JSON value.
+type Event struct {
+	// ID identifies the event within Source. An event sent again must keep its ID.
+	ID string
+	// Source is the context the event happened in, a URI-reference.
+	Source string
+	// Type names the kind of occurrence.
+	Type string
+	// DataContentType is the media type of Data. Empty means application/json.
+	DataContentType string
+	// Data is the data member of the body. Under a non-JSON DataContentType it is a JSON string.
+	Data json.RawMessage
+}
+
+var _ worker.Identified = Event{}
+
+// EventSource is the source attribute.
+func (e Event) EventSource() string { return e.Source }
+
+// EventID is the id attribute.
+func (e Event) EventID() string { return e.ID }
+
+// body fixes the order of the members Encode writes.
+type body struct {
+	SpecVersion     string          `json:"specversion"`
+	ID              string          `json:"id"`
+	Source          string          `json:"source"`
+	Type            string          `json:"type"`
+	DataContentType string          `json:"datacontenttype,omitempty"`
+	Data            json.RawMessage `json:"data,omitempty"`
+}
+
+// Encode writes e as a queue body, and rejects an Event that the JSON event format does not allow.
+func Encode(e Event) ([]byte, error) {
+	for _, a := range [...]struct{ name, value string }{{"id", e.ID}, {"source", e.Source}, {"type", e.Type}} {
+		if a.value == "" {
+			return nil, fmt.Errorf("cloudevent: no %s", a.name)
+		}
+		if !allowed(a.value) {
+			return nil, fmt.Errorf("cloudevent: %s %q has a character CloudEvents does not allow", a.name, a.value)
+		}
+	}
+	if err := checkData(e); err != nil {
+		return nil, err
+	}
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	// The escapes &, < and > would only obscure a source such as a URL with a query.
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(body{specVersion, e.ID, e.Source, e.Type, e.DataContentType, e.Data}); err != nil {
+		return nil, fmt.Errorf("cloudevent: %w", err)
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
+}
+
+// The CloudEvents String type excludes control characters and noncharacters.
+func allowed(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		control := r <= 0x1F || (r >= 0x7F && r <= 0x9F)
+		noncharacter := (r >= 0xFDD0 && r <= 0xFDEF) || r&0xFFFE == 0xFFFE
+		if control || noncharacter {
+			return false
+		}
+	}
+	return true
+}
+
+func checkData(e Event) error {
+	isJSON := true
+	if e.DataContentType != "" {
+		media, _, err := mime.ParseMediaType(e.DataContentType)
+		_, subtype, found := strings.Cut(media, "/")
+		if err != nil || !found {
+			return fmt.Errorf("cloudevent: datacontenttype %q is not a media type", e.DataContentType)
+		}
+		isJSON = subtype == "json" || strings.HasSuffix(subtype, "+json")
+	}
+	switch {
+	case len(e.Data) == 0:
+		return nil
+	case !json.Valid(e.Data):
+		return errors.New("cloudevent: data is not JSON")
+	case !isJSON && !bytes.HasPrefix(bytes.TrimLeft(e.Data, " \t\r\n"), []byte(`"`)):
+		return fmt.Errorf("cloudevent: data under datacontenttype %q is not a JSON string", e.DataContentType)
+	}
+	return nil
+}
+
+// Decode reads a queue body for Codec.Decode; its error wraps ErrUnreadable or ErrInvalid.
+func Decode[M worker.Message](body []byte) (worker.Envelope[M], error) {
+	e, err := parse(body)
+	if err != nil {
+		return worker.Envelope[M]{ID: e.ID, Type: e.Type}, err
+	}
+	return worker.Envelope[M]{Kind: worker.EventEnvelope, ID: e.ID, Type: e.Type, Key: e.Type, Value: e}, nil
+}
+
+func parse(body []byte) (Event, error) {
+	// A map matches member names exactly; a struct would also take "ID" for id.
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(body, &members); err != nil {
+		return Event{}, fmt.Errorf("%w: body is not a JSON object: %w", worker.ErrUnreadable, err)
+	}
+	if members == nil {
+		return Event{}, fmt.Errorf("%w: body is not a JSON object", worker.ErrUnreadable)
+	}
+	version, versionErr := attribute(members, "specversion", false)
+	var e Event
+	var errs [4]error
+	e.ID, errs[0] = attribute(members, "id", true)
+	e.Source, errs[1] = attribute(members, "source", true)
+	e.Type, errs[2] = attribute(members, "type", true)
+	e.DataContentType, errs[3] = attribute(members, "datacontenttype", false)
+	switch {
+	// Without a specversion nothing says the body is a CloudEvent, so it is kept, not deleted.
+	case versionErr != nil || version == "":
+		return e, fmt.Errorf("%w: body has no CloudEvents specversion", worker.ErrUnreadable)
+	case version != specVersion:
+		return e, fmt.Errorf("%w: CloudEvents specversion %q, not %q", worker.ErrUnreadable, version, specVersion)
+	}
+	for _, err := range errs {
+		if err != nil {
+			return e, err
+		}
+	}
+	_, hasData := members["data"]
+	switch encoded := string(members["data_base64"]); {
+	case encoded == "" || encoded == "null":
+	case hasData:
+		return e, fmt.Errorf("%w: CloudEvent has both data and data_base64", worker.ErrInvalid)
+	default:
+		return e, fmt.Errorf("%w: CloudEvent has binary data (data_base64)", worker.ErrUnreadable)
+	}
+	e.Data = members["data"]
+	return e, nil
+}
+
+// A null is an unset attribute, as the JSON format says.
+func attribute(members map[string]json.RawMessage, name string, required bool) (string, error) {
+	var s *string
+	if raw, ok := members[name]; ok {
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return "", fmt.Errorf("%w: CloudEvent attribute %s is not a string", worker.ErrInvalid, name)
+		}
+	}
+	switch {
+	case s != nil && *s != "":
+		return *s, nil
+	case required:
+		return "", fmt.Errorf("%w: CloudEvent has no %s", worker.ErrInvalid, name)
+	}
+	return "", nil
+}

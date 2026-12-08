@@ -179,20 +179,36 @@ func (d *delivery[M]) describe(env Envelope[M]) {
 	d.span.SetAttributes(env.Attributes...)
 }
 
+// handleEvent calls every subscriber, also after one fails, so that one registry's failure does not
+// keep the event from the others. The first failure settles the message, else the longest requeueAfter.
 func (l *Loop[M]) handleEvent(ctx context.Context, d *delivery[M], env Envelope[M]) {
-	fn, ok := d.ln.subscriber(env.Key)
-	if !ok {
+	fns := d.ln.subscribers(env.Key)
+	if len(fns) == 0 {
 		d.keep(ctx, failNoHandler, "no subscriber")
 		return
 	}
 	// Like a job handler, a subscriber finishes the message it has on the stop signal.
 	sctx := context.WithoutCancel(ctx)
 	var after time.Duration
-	err := l.invoke(sctx, d.logger, func() (err error) {
-		after, err = fn(sctx, env.Value)
-		return err
-	})
-	d.settle(ctx, after, err)
+	var failed error
+	for _, fn := range fns {
+		var a time.Duration
+		err := l.invoke(sctx, d.logger, func() (err error) {
+			a, err = fn(sctx, env.Value)
+			return err
+		})
+		switch {
+		case err == nil:
+			after = max(after, a)
+		case failed == nil:
+			failed = err
+		case errors.Is(err, ErrUnreadable):
+			d.logger.WarnContext(ctx, "another subscriber can't read the body")
+		default:
+			d.logger.WarnContext(ctx, "another subscriber failed too", "error", err)
+		}
+	}
+	d.settle(ctx, after, failed)
 }
 
 func (d *delivery[M]) settle(ctx context.Context, after time.Duration, err error) {
