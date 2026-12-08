@@ -144,6 +144,8 @@ Log messages and keys are not a contract, apart from the few that tests fix. The
 | `discarded an invalid message` | Error | A message was deleted unhandled |
 | `waiting for redelivery` | Warn | `keep`, with the reason |
 | `extending visibility; waiting for redelivery` | Warn | `retry`, with the reason and the visibility |
+| `another subscriber failed too` | Warn | A subscriber of another registry failed after the one that settled the message, with its error |
+| `another subscriber can't read the body` | Warn | The same, for `ErrUnreadable` |
 | `job handler failed` | Warn | A handler error, with the failure count |
 | `failures reached the limit` | Warn | A takeover failed the job |
 | `job still running past its timeout` | Error | Overdue, on every heartbeat |
