@@ -24,7 +24,7 @@ An event has no item. An event whose subscriber keeps failing is therefore found
 
 Whether the receives are ever used up depends on the queue. At start, `Run` logs a warning for a queue that reports no receive limit, such as an SQS queue without a redrive policy. On such a queue, a message that the loop keeps comes back until the queue's retention ends.
 
-With the defaults, a job fails for good at its fifth failure, after backoffs of 1, 2, 4 and 8 minutes. That is about 15 minutes after the first failure. When something that the handler calls is down for longer than that, the jobs end as `failed` items, and someone then has to run them again.
+With the defaults, a job fails for good at its fifth failure, after backoffs of 1, 2, 4 and 8 minutes. That is about 15 minutes after the first failure. An outage of something that the handler calls, if it lasts longer than that, leaves `failed` items. Someone then has to run those jobs again.
 
 ### How a received message ends
 
@@ -99,12 +99,12 @@ stateDiagram-v2
 
 Two things follow for an operator:
 
-- An item that is not terminal has no `expires_at`. The item's message can be gone, because the message moved to the dead-letter queue, passed the queue's retention or was deleted by hand. The item then stays `running`, and nothing lists it
+- An item that is not terminal has no `expires_at`. If the item's message is gone, the item stays `running` and nothing lists it. A message can be gone because it moved to the dead-letter queue, passed the queue's retention or was deleted by hand
 - After the lease runs out, another worker takes the job over, and both handlers run. The item is protected, because the old handler's writes fail with `ErrConflict`. What the handlers do elsewhere is not protected
 
 ## What the telemetry shows
 
-Only `Loop.Run` and `Loop.Once` emit telemetry. `Registry.HandleEvent`, `Loop.Trigger`, `Loop.Rerun` and the store drivers emit none, and their caller sees the error that they return. For an invalid body, `HandleEvent` returns an error that wraps `ErrInvalid`, and its caller counts the body and drops it. A missing subscriber and a subscriber that asks to be called again later are returned as plain errors, and the caller cannot tell them apart from a failure.
+Only `Loop.Run` and `Loop.Once` emit telemetry. `Registry.HandleEvent`, `Loop.Trigger`, `Loop.Rerun` and the store drivers emit none, and their caller sees the error that they return. For an invalid body, `HandleEvent` returns an error that wraps `ErrInvalid`, so that its caller can count the message and drop it. A missing subscriber and a subscriber that asks to be called again later are returned as plain errors, and the caller cannot tell them apart from a failure.
 
 Every received message gives one `worker.handle` span and one record in the `worker.handle.duration` histogram. The span and the record carry the same attributes. A job that has ended gives one record in `job.duration`.
 
@@ -164,8 +164,8 @@ Log messages and keys are not a contract, apart from the few that tests fix. The
 
 - To read one job, call `Get` on the store with the partition and the job ID. The item shows the status, the failure reason, the progress, the attempt and the lease
 - To list the failed jobs, call `Failed` on the store with the service and a time. `Failed` lists the jobs that failed at or after that time, newest first. With `dynamostore`, `Failed` needs the index `failed`; see [dynamostore](deployment.md#dynamostore). A job that failed before the driver wrote `failed_in` is not listed, and a job that was rerun stays listed
-- To run a failed job again, call `Loop.Rerun(ctx, partition, jobID)`. `Rerun` takes only a `failed` job of a kind that is marked `Rerunnable`. The job is sent as a new job whose ID is derived from the old ID
-- To run a failed run of a scheduled task again, run `<binary> schedule <name> <scheduled time> --attempt <n>` within `RetryWindow`. To run a missed period, pass the scheduled time alone
+- To run a failed job again, call `Loop.Rerun(ctx, partition, jobID)`. `Rerun` accepts only a `failed` job of a kind that is marked `Rerunnable`. The job is sent as a new job whose ID is derived from the old ID
+- To repeat a failed run of a scheduled task, use `<binary> schedule <name> <scheduled time> --attempt <n>` within `RetryWindow`. To run a missed period, pass the scheduled time alone
 - To stop a job, call `Cancel` on the store. A job that no worker has taken yet gets a `canceled` item. A running job becomes `canceling`, and `Task.Step` ends it as `canceled` at the next step. A handler that never reaches a step or a checkpoint is not stopped
 - To deploy or scale in, cancel the context that was given to `Run`. Running jobs are released and sent again without counting a failure; see [Stopping](deployment.md#stopping)
 - To empty the dead-letter queue, fix the cause first, and then use the [SQS redrive](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html). A message that was kept for a missing handler comes straight back until the handler is deployed. A redriven job message is handled like any redelivery: a terminal item deletes the message, and an expired lease is taken over
@@ -193,7 +193,7 @@ Three properties of SQS matter here. All three are from the [SQS developer guide
 
 - A message that is moved to the dead-letter queue automatically is not counted in `NumberOfMessagesSent`. This is why the alarm reads [`ApproximateNumberOfMessagesVisible`](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-available-cloudwatch-metrics.html)
 - A standard queue expires a message by the time of its first enqueue, and this also holds after the move. Give the dead-letter queue a longer retention than the source queue
-- With a `maxReceiveCount` above 3, a message that was received three times moves to the back of the queue, and `ApproximateAgeOfOldestMessage` then reports the next message. A requeue also sends a new message. The age therefore measures only the backlog that no worker has touched
+- With a `maxReceiveCount` above 3, a message that was received three times moves to the back of the queue, and `ApproximateAgeOfOldestMessage` then reports the next message. A requeue also sends a new message. The age therefore measures untouched backlog only
 
 ## The OpenTelemetry messaging conventions
 

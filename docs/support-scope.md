@@ -4,11 +4,11 @@ The library promises and requires the following, whatever the drivers are:
 
 - Delivery is at least once. A message can be handled twice, so handlers must be idempotent. The library does not record which events a subscriber has handled. `EventKey` only derives the key that the subscriber stores
 - `Options.Location` must have a fixed offset, because stores compare lease times as strings. A location whose offset changes between 1970 and 2100 is rejected. That includes a location that has since dropped daylight saving time
-- With a concurrency above 1, or with several queues, handlers, subscribers, the codecs, `Now` and `Rand` must be safe for concurrent use
-- A job handler must write a checkpoint more often than its lease. After the lease runs out, another worker takes the job over, and both workers run the job at the same time. A short scheduled task writes no checkpoint, so it must end within the lease given to `AddScheduledFunc` (`Options.Lease` when that lease is zero)
+- Handlers, subscribers, the codecs, `Now` and `Rand` must be safe for concurrent use when a queue has a concurrency above 1 or when there are several queues
+- A job handler must write each checkpoint before its lease runs out. After the lease runs out, another worker takes the job over, and both workers run the job at the same time. A short scheduled task writes no checkpoint, so it must end within the lease given to `AddScheduledFunc` (`Options.Lease` when that lease is zero)
 - The queue needs a redrive policy and a visibility timeout that is longer than the longest subscriber, as described under [sqsqueue](deployment.md#sqsqueue)
 - A handler that runs past `Timeout` is not stopped. The job is marked as overdue in the telemetry
-- When the store fails, the message's receives are used up, and the message can move to the dead-letter queue
+- A store that keeps failing uses up the message's receives, and the message can move to the dead-letter queue
 - The API may change before v1
 
 The current drivers have the limits below. Another driver can widen each of them:
@@ -39,7 +39,9 @@ Registration (`AddJob`, `Subscribe`, `SubscribePrefix`, `AddScheduledFunc`, `Add
 - A repeated queue name, or a negative concurrency
 - Registries of one queue that share a job kind or a schedule
 - A job kind or a schedule on two queues
-- A part with no registry, a part that takes nothing, and a part that names a job kind or schedule that its registry lacks or that names one twice
+- A part with no registry, or a part that takes nothing
+- A part that names a job kind or a schedule that its registry lacks
+- A part that names the same job kind or schedule twice
 - A job kind or schedule of a registry listed in `Parts` that no queue takes
 - A job kind that is the trigger kind of a schedule, on its own queue or on another
 - Without `Deps.Dispatch`, a long scheduled task whose unit kind no queue handles
@@ -58,7 +60,7 @@ Registration (`AddJob`, `Subscribe`, `SubscribePrefix`, `AddScheduledFunc`, `Add
 
 `Trigger` and `Rerun` reject a missing `RunCodec` and wrong arguments before they touch the store or the queue. `dynamostore.New` also rejects the `Options` that `New` would reject.
 
-The loop rejects the following at run time, on each message:
+The following are rejected at run time, on each message:
 
 - A decoded job whose ID is empty or contains `#`, or whose kind is empty. The loop counts the message in `<prefix>.worker.discarded` and deletes it
 - A job without a partition, or a job with meta keys that collide with the store's own attributes. The take fails, the message is retried, and the message ends in the dead-letter queue

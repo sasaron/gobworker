@@ -2,7 +2,7 @@
 
 ## Idempotent subscribers
 
-A queue can deliver a message more than once. When several registries on one queue subscribe to the same event key, the loop also delivers the message to all of them again after any one of them fails. A subscriber therefore has to recognize an event that it has already handled.
+A queue can deliver a message more than once. When several registries on one queue subscribe to the same event key, a failure of one subscriber means that the message is delivered again to all of them. A subscriber therefore has to recognize an event that it has already handled.
 
 The library does not record which events a subscriber has handled. It derives the key that the subscriber records, and it does so for any message format.
 
@@ -130,7 +130,7 @@ _ = reg.Subscribe("com.example.order.created", func(ctx context.Context, value a
 `Decode` returns these errors:
 
 - An error that wraps `ErrUnreadable`, for a body that is not a CloudEvent of version 1.0. That is a body that is not a JSON object, or a body whose `specversion` is missing, null, not a string or not `1.0`. A body with binary data (`data_base64`) is unreadable too. The loop keeps the message until the dead-letter queue takes it
-- An error that wraps `ErrInvalid`, for a body with `specversion` `1.0` whose `id`, `source` or `type` is missing, null, empty or not a string, or for a body that has both `data` and `data_base64`. The loop counts the message and deletes it
+- An error that wraps `ErrInvalid`, for a body with `specversion` `1.0` that has one of two faults: its `id`, `source` or `type` is missing, null, empty or not a string, or it has both `data` and `data_base64`. The loop counts the message and deletes it
 
 A body without `specversion` was never a CloudEvent, so the loop keeps it and does not delete it. Two examples are a job body that was passed to `Decode` by mistake, and the notification that Amazon SNS wraps a message in when it delivers to an SQS queue without raw message delivery. The queue delivers such a message until the queue's receive limit is reached, and the message then goes to the dead-letter queue.
 

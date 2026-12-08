@@ -38,7 +38,7 @@ Several registries on one queue may subscribe to the same event key, or to prefi
 
 The first failure in that order decides whether the loop extends the message's visibility or leaves it as it is. When no subscriber fails, the longest `requeueAfter` that a subscriber returned sends the message again, once. Because the subscribers of one key run one after another, the queue's visibility timeout and the stop timeout have to cover all of them together, not only the longest one.
 
-`Run` starts as many workers on a queue as the queue's concurrency. Each worker receives one message and handles it to the end. A queue therefore never handles more messages at once than its concurrency, and a queue whose workers are busy with long jobs does not hold up the other queues. With several workers, handlers, subscribers, the codecs, `Now` and `Rand` are called from several goroutines at once.
+`Run` starts as many workers on a queue as the queue's concurrency. Each worker receives one message and handles it to the end. A queue therefore never handles more messages at once than its concurrency, and a queue whose workers are busy with long jobs does not hold up the other queues. Handlers, subscribers, the codecs, `Now` and `Rand` are then called from several goroutines at once.
 
 `Loop.Once` handles one message, as one turn of a `Run` worker does. `Once` needs a loop with one queue and refuses a loop with several queues. Tests use `Once` to step a loop. `Registry.Spec` returns a job kind as it was registered, for example to read `Rerunnable`.
 
@@ -71,7 +71,7 @@ Build one `Options` value. Pass the same value to the loop (`Deps.Options`) and 
 - `ReceiveWait` is the long-polling wait of one receive. Zero takes the default, so short polling cannot be chosen. `sqsqueue` rounds a wait up to whole seconds
 - `ReceiveRetry` is the wait after a failed receive
 - `Heartbeat` must be shorter than `Lease`. The loop sets a message's visibility from the lease and extends the visibility only on a heartbeat. `Heartbeat` is not compared with a `Spec.Lease` or with the lease of a short scheduled task
-- `RedeliveryBase` is the visibility of a message that the loop keeps after a transient failure. The visibility doubles with each receive, up to `RedeliveryMax`. Below that cap it is jittered by 10%
+- `RedeliveryBase` is the visibility of a message that the loop keeps after a transient failure. The visibility doubles with each receive, up to `RedeliveryMax`. It is jittered by 10% and never goes above that cap
 - `CallTimeout` bounds each call that the loop makes itself: the store, queue and protector calls, the `Finalize` and `Finish` of the scheduled-task handlers, each `Dispatch` of a unit, each `OpenQueue` call, and the calls of `Trigger` and `Rerun`. A call that a handler makes through `Task` uses the handler's context
 
 ## Telemetry

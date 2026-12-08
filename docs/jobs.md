@@ -12,7 +12,7 @@ if err != nil {
 return queue.Send(ctx, body, 0)
 ```
 
-The library removes duplicates by job ID. A second request with the same ID finds the item of the first request and is dropped. This holds for as long as the item exists: until the job ends, and for `Retention` after that.
+The library removes duplicates by job ID. A second request with the same ID finds the existing item and is dropped. This holds for as long as the item exists: until the job ends, and for `Retention` after that.
 
 ## Canceling jobs
 

@@ -46,14 +46,14 @@ The library installs no signal handler. Cancel the context that you gave to `Run
 - A subscriber's context is not canceled either, and it has no deadline. The subscriber finishes the message that it has, and the message is then deleted or kept according to the subscriber's result. If the subscriber is stopped before it returns, its message is not deleted. The message becomes visible again after the queue's visibility timeout, is handled from the start, and uses up one of the receives before the dead-letter queue
 - `Run` returns after every running handler has returned. There is no time limit
 
-Give the process manager a stop timeout that is longer than the sum of these parts:
+Give the process manager a stop timeout that is longer than this estimate, which is the sum of these parts:
 
 - The longest of these three: one step of a job, a subscriber, and a short scheduled task
 - Two `Options.CallTimeout` (10 seconds each by default), for releasing the job and for requeueing its message
 - At most one more `CallTimeout` for removing protection, or the protector's own call timeout when that is shorter (10 seconds in `ecsprotect`)
 - Up to two more `CallTimeout` when a heartbeat is running at the moment the handler returns
 
-On ECS on Fargate, `stopTimeout` defaults to 30 seconds and is at most 120 seconds. The fixed parts of the sum use up the default 30 seconds, so set `stopTimeout` higher.
+On ECS on Fargate, `stopTimeout` defaults to 30 seconds and is at most 120 seconds. The fixed parts of the estimate use up the default 30 seconds, so set `stopTimeout` higher.
 
 A process that is killed before then, by SIGKILL or by running out of memory, leaves the job to its lease. After the lease runs out, the next worker that receives the message takes the job over and counts one failure.
 

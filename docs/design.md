@@ -6,7 +6,7 @@ A service that runs work in the background needs three things that a plain queue
 
 - A job can run for hours, which is longer than a message's visibility. A deploy or a scale-in can also stop the process in the middle of the job
 - A message is delivered at least once, so the same job request can arrive twice. Two workers must not run the same job at the same time
-- Someone has to see whether a job is running, finished or failed, and how far it got, also after the message is gone
+- After the message is gone, someone still has to see whether a job is running, finished or failed, and how far it got
 
 gobworker puts the state of each job in an item of a key-value store, and uses the queue only to deliver requests. The item decides who runs the job. The message only wakes a worker up.
 
@@ -43,7 +43,7 @@ Out of scope:
 - `cloudevent` follows CloudEvents 1.0.2: the core specification and its JSON event format
 - The store has conditional writes on one item and strongly consistent reads
 - The store compares lease times as strings. `Options.Location` must therefore have a fixed offset (no change between 1970 and 2100), and every writer must use the same location
-- Other programs read the DynamoDB attributes, and the names and values of the metrics and attributes. Tests fix these with literal values, and they change only as a breaking change
+- Other programs read the DynamoDB attributes, the metric names, and the attribute names and their values. Tests fix these with literal values, and they change only as a breaking change
 
 ## Overview
 
@@ -80,7 +80,7 @@ The same `Options` value also goes to `dynamostore.New`. Only a zero field takes
 The user's message type `M` is a type parameter everywhere a message appears. The library reads only `M.JobRef()`, which gives the partition, the job ID and the kind. Everything else about a message goes through codecs:
 
 - `Codec` reads and writes queue bodies, and gives a job its context and its span attributes
-- `RunCodec` builds the messages that the library starts itself (scheduled units, triggers and reruns) and derives their job IDs. Each job ID is a pure function of the arguments. `RunCodec` is a separate interface, so that a service with jobs and events alone does not implement it. `Run` refuses a registry that has periods when there is no `RunCodec`
+- `RunCodec` builds the messages that the library starts itself (scheduled units, triggers and reruns) and derives their job IDs. Each job ID is a pure function of the arguments of the method that builds the message. `RunCodec` is a separate interface, so that a service with jobs and events alone does not implement it. `Run` refuses a registry that has periods when there is no `RunCodec`
 - `ItemCodec` turns a message into string metadata and a byte payload for the store, and back
 
 ## Detailed design
@@ -91,7 +91,7 @@ The user's message type `M` is a type parameter everywhere a message appears. Th
 
 `New` opens nothing, so a process that only calls `Trigger` or `Rerun` opens no queue that it does not send to. `Run` and `Once` open every queue before they build any lane. A lane is one configured queue as the loop reads it. Each queue is opened through `Deps.OpenQueue`, within `Options.CallTimeout`. `Run` and `Once` open the queues through the same opener as the default dispatcher, and that opener keeps every queue that it opened. A queue that `Trigger` opened, or that was opened in a start that then failed, is therefore not opened again.
 
-If any queue cannot be opened, `Run` refuses to start. It names all of those queues in one single-line error that wraps each cause, so one deploy shows every missing queue. A missing queue is found in this way only when the opener checks that the queue exists. `sqsqueue.Resolve` checks this. `sqsqueue.New` with a URL does not.
+If any queue cannot be opened, `Run` or `Once` refuses to start. It names all of those queues in one single-line error that wraps each cause, so one deploy shows every missing queue. A missing queue is found in this way only when the opener checks that the queue exists. `sqsqueue.Resolve` checks this. `sqsqueue.New` with a URL does not.
 
 Concurrency is set per queue. Nothing is shared across queues, and no queue is read before another. A concurrency of zero means 1, just as a zero `Options` field takes a default. A negative concurrency is rejected.
 
@@ -136,7 +136,7 @@ When `Deps.Dispatch` is nil, the loop uses its default dispatcher, which `New` b
 
 - It encodes the job with `Codec`
 - It maps every job kind, and the trigger kind of every schedule, to its queue. It refuses a kind that no queue handles
-- It opens a queue on the first job for that queue, and keeps the queue. A `Trigger` or a `Rerun` that is refused by its checks therefore opens no queue. `Run` opens its queues through the same opener, so those queues are not opened again
+- It opens a queue on the first job for that queue, and keeps the queue. A `Trigger` or a `Rerun` that is refused by its checks therefore opens no queue. `Run` opens its queues through the dispatcher's opener, so those queues are not opened again
 - It opens a queue outside the dispatcher's lock. A slow open holds up only the jobs for that queue, each until its own context ends. A failed open is tried again on the next job
 
 With the default dispatcher, `New` rejects a long scheduled task whose unit kind is not a job kind of some queue. A caller's own `Dispatch` is not held to that check, because an outbox may route a kind elsewhere. To find out whether a failed job is rerunnable, `Rerun` looks the job's kind up in the registries of `Deps.Queues`.
@@ -153,7 +153,7 @@ Each worker receives one message, decodes it, and ends it in one of four ways:
 | `keep` | None | An unreadable body, or a job kind or an event key without a handler |
 
 - For a `requeue` behind another worker's lease, the delay is the rest of that lease, and at least a second. The delay of a `requeue` is capped at the queue's maximum delay
-- For a `retry`, the visibility doubles from `RedeliveryBase` with each receive, up to `RedeliveryMax`. Below that cap it is jittered by 10%
+- For a `retry`, the visibility doubles from `RedeliveryBase` with each receive, up to `RedeliveryMax`. It is jittered by 10% and never goes above that cap
 - For a `keep`, only a code fix helps. The dead-letter queue takes the message at the maximum receive count
 
 `Decode` returns a job, an event or a drop. An error that wraps `ErrUnreadable` keeps the message. An error that wraps `ErrInvalid` makes the loop count the message in `<prefix>.worker.discarded` and delete it. A drop lets the codec delete messages that it recognizes but has no use for.
@@ -168,7 +168,7 @@ A decoded job must have an ID without `#`, and a kind. The loop treats a job wit
 - A live lease: another worker is running the job, and the loop sends the message again after the rest of the lease
 - An expired lease: the loop takes the job over with `Retake`
 
-`Retake` is conditional on the attempt and the failure count that the loop read, so two workers that see the same expired lease cannot both take the job. A takeover counts as a failure when the earlier attempt was neither released nor failed, because the worker was then killed or the handler stopped between steps. At `MaxErrors` the job fails.
+`Retake` is conditional on the attempt and the failure count that the loop read, so two workers that see the same expired lease cannot both take the job. A takeover counts as a failure when the earlier attempt was neither released nor failed, because in that case the worker was killed or the handler stopped between steps. At `MaxErrors` the job fails.
 
 While the handler runs, the loop reads the item every `Heartbeat`, keeps the message invisible for the rest of the lease, and reports the job as overdue past `Timeout`. `New` rejects a `Heartbeat` that is not shorter than `Options.Lease`. With such a heartbeat, the visibility that is set from the lease would run out before the first heartbeat, and the message would come back while its job still holds the lease.
 
@@ -176,11 +176,7 @@ The handler extends the lease through `Task.Checkpoint` or `Task.Step`. Both als
 
 A handler ends the job with `Finalize` and then `Finish`. `Finalize` moves the item to `finalizing`. After that, a cancel request no longer applies. `Finish` accepts only a finalizing item. A finalizing item whose lease runs out goes back to `running` when it is taken over.
 
-A handler can also return in these ways:
-
-- It returns nil without a terminal item. The loop leaves the message to redelivery
-- It returns an error. The loop counts a failure and requeues the message after the kind's backoff. A `Permanent` error fails the job at once
-- On the stop signal, `Step` and `Parallel` return `ErrReleased`. The loop writes `Release`, and the next worker takes the job without counting a failure
+A handler that returns nil without a terminal item leaves the message to redelivery. When a handler returns an error, the loop counts a failure and requeues the message after the kind's backoff. A `Permanent` error fails the job at once. On the stop signal, `Step` and `Parallel` return `ErrReleased`. The loop then writes `Release`, and the next worker takes the job without counting a failure.
 
 `Spec.Protect` asks the `Protector` to keep the process from scale-in for that long while the job runs. `Spec.Protect` must be at least the kind's timeout, so that the protection does not end while the job is expected to run. `Run` checks every kind, including the trigger kinds, against `Protector.Limits`. The bounds belong to the driver (ECS allows 1 minute to 48 hours). Without a protector nothing is checked.
 
@@ -320,7 +316,7 @@ Failures have no counter. They are counted from the histograms by attribute, so 
 - The DynamoDB and SQS drivers have been run only against an emulator (LocalStack 4.4.0), not against AWS. The `dynamostore` wire tests fix the requests that `Take` and `Get` send. `sqsqueue` has no wire tests.
 - SQS hides a message for at most 12 hours from its first receive. A job that runs longer keeps its item lease. Other workers, however, receive its message and send it again every few minutes, and the loop logs a warning on every heartbeat.
 - Event subscriptions that are added after `Run` opens the queues are not checked across the registries of a queue. They must not be added while `Run` reads them.
-- It is not decided whether to export the routes (job kind to queue) that `New` computes. Callers that write jobs through their own outbox need the destination that the loop uses. Not decided (2026-12-05, issue 21). The decision needs a caller with an outbox that cannot use `Deps.Dispatch` alone. It also needs a choice between a function of `Deps.Queues` and `Options`, and a method of `Loop`.
+- It is not decided whether to export the routes (job kind to queue) that `New` computes, for callers that write jobs through their own outbox and need the destination that the loop uses (2026-12-05, issue 21). The decision needs a caller with an outbox that cannot use `Deps.Dispatch` alone. It also needs a choice between a function of `Deps.Queues` and `Options`, and a method of `Loop`.
 - A body without `specversion` that reaches `cloudevent.Decode` is kept. One example is the notification that Amazon SNS wraps a message in when raw message delivery is off. Such a message uses up the queue's receives and ends in the dead-letter queue. On a queue without a redrive policy, it is received until its retention ends. The shape of the wrapper was read from the AWS documentation, and no test ran against SNS.
 - `EventKey` has no fourth part, such as a tenant in addition to the source. A caller that needs one joins it into the source or the ID, and has to keep that join unambiguous itself. The length prefixes do this only for the three parts. A list of further parts is not decided until a caller needs one. Adding such a list must leave the key of a call without further parts unchanged.
 - `cloudevent.Encode` does not check that `source` is a URI-reference, or that the body fits the queue's message size.
