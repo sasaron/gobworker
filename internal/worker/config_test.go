@@ -143,33 +143,6 @@ func TestConfig_Validate_Rejects(t *testing.T) {
 			regs := clashing(t, func(*worker.Registry[msg]) error { return nil }, hourly)
 			return []worker.QueueConfig[msg]{{Name: "jobs", Registries: regs}}
 		}, "gobworker: queue jobs: schedule hourly is in two registries"},
-		{"event key in two registries", func(t *testing.T) []worker.QueueConfig[msg] {
-			t.Helper()
-			regs := clashing(t, func(r *worker.Registry[msg]) error { return r.Subscribe("item.created", handled) })
-			return []worker.QueueConfig[msg]{{Name: "jobs", Registries: regs}}
-		}, "gobworker: queue jobs: event key item.created is in two registries"},
-		{"overlapping prefixes in two registries", func(t *testing.T) []worker.QueueConfig[msg] {
-			t.Helper()
-			a, b := worker.NewRegistry[msg](), worker.NewRegistry[msg]()
-			if err := a.SubscribePrefix("item.", handled); err != nil {
-				t.Fatal(err)
-			}
-			if err := b.SubscribePrefix("item.created", handled); err != nil {
-				t.Fatal(err)
-			}
-			return []worker.QueueConfig[msg]{{Name: "jobs", Registries: []*worker.Registry[msg]{a, b}}}
-		}, "gobworker: queue jobs: event key prefix item.created overlaps item. in another registry"},
-		{"longer prefix first", func(t *testing.T) []worker.QueueConfig[msg] {
-			t.Helper()
-			a, b := worker.NewRegistry[msg](), worker.NewRegistry[msg]()
-			if err := a.SubscribePrefix("item.created", handled); err != nil {
-				t.Fatal(err)
-			}
-			if err := b.SubscribePrefix("item.", handled); err != nil {
-				t.Fatal(err)
-			}
-			return []worker.QueueConfig[msg]{{Name: "jobs", Registries: []*worker.Registry[msg]{a, b}}}
-		}, "gobworker: queue jobs: event key prefix item. overlaps item.created in another registry"},
 		{"job kind on two queues", func(t *testing.T) []worker.QueueConfig[msg] {
 			t.Helper()
 			regs := clashing(t, func(r *worker.Registry[msg]) error {
@@ -306,8 +279,8 @@ func TestLoop_JobOfSecondRegistry_Handled(t *testing.T) {
 	}
 }
 
-// An exact subscription in a later registry takes the event before a matching prefix in an earlier one.
-func TestLoop_ExactKeyInLaterRegistry_BeatsPrefix(t *testing.T) {
+// Each registry looks the key up on its own, so a prefix in one and an exact key in another both match.
+func TestLoop_PrefixAndExactKeyInTwoRegistries_BothCalled(t *testing.T) {
 	f := newFixture(t, eventBody(t, "item.created", "a"))
 	var got []string
 	if err := f.reg.SubscribePrefix("item.", func(context.Context, any) (time.Duration, error) {
@@ -325,8 +298,156 @@ func TestLoop_ExactKeyInLaterRegistry_BeatsPrefix(t *testing.T) {
 	}
 	f.deps.Queues[0].Registries = append(f.deps.Queues[0].Registries, second)
 	f.once(t.Context(), 1)
-	if !slices.Equal(got, []string{"exact"}) {
-		t.Errorf("handled by %v, want [exact]", got)
+	if !slices.Equal(got, []string{"prefix", "exact"}) {
+		t.Errorf("handled by %v, want [prefix exact]", got)
+	}
+}
+
+func TestConfig_EventKeyInTwoRegistries_Accepted(t *testing.T) {
+	regs := clashing(t, func(r *worker.Registry[msg]) error { return r.Subscribe("item.created", handled) })
+	if err := worker.ValidateQueues([]worker.QueueConfig[msg]{{Name: "jobs", Registries: regs}}); err != nil {
+		t.Errorf("Validate() error = %v, want nil", err)
+	}
+}
+
+func TestConfig_OverlappingPrefixesInTwoRegistries_Accepted(t *testing.T) {
+	a, b := worker.NewRegistry[msg](), worker.NewRegistry[msg]()
+	if err := a.SubscribePrefix("item.", handled); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SubscribePrefix("item.created", handled); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.ValidateQueues([]worker.QueueConfig[msg]{{Name: "jobs", Registries: []*worker.Registry[msg]{a, b}}}); err != nil {
+		t.Errorf("Validate() error = %v, want nil", err)
+	}
+}
+
+type subscriberFunc = func(context.Context, any) (time.Duration, error)
+
+// twoSubscribers has the fixture's registry and a second one subscribe to item.created, and
+// returns the names of the subscribers called, in order.
+func twoSubscribers(t *testing.T, f *fixture, first, second subscriberFunc) *[]string {
+	t.Helper()
+	var called []string
+	other := worker.NewRegistry[msg]()
+	for _, s := range []struct {
+		reg  *worker.Registry[msg]
+		name string
+		fn   subscriberFunc
+	}{{f.reg, "first", first}, {other, "second", second}} {
+		err := s.reg.Subscribe("item.created", func(ctx context.Context, v any) (time.Duration, error) {
+			called = append(called, s.name)
+			return s.fn(ctx, v)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.deps.Queues[0].Registries = append(f.deps.Queues[0].Registries, other)
+	return &called
+}
+
+func boom(context.Context, any) (time.Duration, error) { return 0, errBoom }
+
+func TestLoop_EventKeyInTwoRegistries_BothCalledInOrder(t *testing.T) {
+	f := newFixture(t, eventBody(t, "item.created", "a"))
+	called := twoSubscribers(t, f, handled, handled)
+	f.once(t.Context(), 1)
+	if !slices.Equal(*called, []string{"first", "second"}) {
+		t.Errorf("called = %v, want [first second]", *called)
+	}
+}
+
+func TestLoop_EventKeyInTwoRegistries_DeletedAfterBoth(t *testing.T) {
+	f := newFixture(t, eventBody(t, "item.created", "a"))
+	twoSubscribers(t, f, handled, handled)
+	f.once(t.Context(), 1)
+	if got := f.deleted(); !slices.Equal(got, []string{"m-0"}) {
+		t.Errorf("deleted = %v, want [m-0]", got)
+	}
+}
+
+func TestLoop_FirstSubscriberFails_SecondStillCalled(t *testing.T) {
+	f := newFixture(t, eventBody(t, "item.created", "a"))
+	called := twoSubscribers(t, f, boom, handled)
+	f.once(t.Context(), 1)
+	if !slices.Equal(*called, []string{"first", "second"}) {
+		t.Errorf("called = %v, want [first second]", *called)
+	}
+}
+
+func TestLoop_OneOfTwoSubscribersFails_VisibilityExtended(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second subscriberFunc
+	}{
+		{"first", boom, handled},
+		{"second", handled, boom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, eventBody(t, "item.created", "a"))
+			twoSubscribers(t, f, tc.first, tc.second)
+			f.once(t.Context(), 1)
+			if got := f.visibility("m-0"); got != 30*time.Second {
+				t.Errorf("visibility = %v, want 30s", got)
+			}
+			if got := f.deleted(); len(got) != 0 {
+				t.Errorf("deleted = %v, want none", got)
+			}
+		})
+	}
+}
+
+// No success is recorded, so the subscriber that handled the event gets it again.
+func TestLoop_RedeliveredAfterOneSubscriberFailed_BothCalledAgain(t *testing.T) {
+	f := newFixture(t, eventBody(t, "item.created", "a"))
+	called := twoSubscribers(t, f, handled, boom)
+	f.once(t.Context(), 1)
+	f.clock.set(t0.Add(30 * time.Second))
+	f.once(t.Context(), 1)
+	if !slices.Equal(*called, []string{"first", "second", "first", "second"}) {
+		t.Errorf("called = %v, want [first second first second]", *called)
+	}
+}
+
+func TestLoop_OneSubscriberFailsOtherRequeues_NotRequeued(t *testing.T) {
+	f := newFixture(t, eventBody(t, "item.created", "a"))
+	twoSubscribers(t, f, boom, func(context.Context, any) (time.Duration, error) { return time.Minute, nil })
+	f.once(t.Context(), 1)
+	if got := f.requeued(); len(got) != 0 {
+		t.Errorf("requeue delays = %v, want none", got)
+	}
+}
+
+func TestLoop_TwoSubscribersRequeue_LongestWaitUsed(t *testing.T) {
+	f := newFixture(t, eventBody(t, "item.created", "a"))
+	twoSubscribers(t, f,
+		func(context.Context, any) (time.Duration, error) { return 2 * time.Minute, nil },
+		func(context.Context, any) (time.Duration, error) { return time.Minute, nil },
+	)
+	f.once(t.Context(), 1)
+	if got := f.requeued(); !slices.Equal(got, []time.Duration{2 * time.Minute}) {
+		t.Errorf("requeue delays = %v, want [2m0s]", got)
+	}
+}
+
+// The first failure settles the message: an unreadable body keeps it as received.
+func TestLoop_UnreadableThenFailure_VisibilityLeft(t *testing.T) {
+	f := newFixture(t, eventBody(t, "item.created", "a"))
+	twoSubscribers(t, f, func(context.Context, any) (time.Duration, error) { return 0, worker.ErrUnreadable }, boom)
+	f.once(t.Context(), 1)
+	if got := f.visibility("m-0"); got != receiveVisibility {
+		t.Errorf("visibility = %v, want 17s", got)
+	}
+}
+
+func TestLoop_TwoSubscribersFail_SecondFailureLogged(t *testing.T) {
+	f := newFixture(t, eventBody(t, "item.created", "a"))
+	twoSubscribers(t, f, boom, func(context.Context, any) (time.Duration, error) { return 0, errors.New("second failed") })
+	f.once(t.Context(), 1)
+	if log := f.log.String(); !strings.Contains(log, `msg="another subscriber failed too"`) || !strings.Contains(log, `error="second failed"`) {
+		t.Errorf("log = %s, want the second failure logged", log)
 	}
 }
 

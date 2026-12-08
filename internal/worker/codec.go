@@ -81,7 +81,7 @@ type Envelope[M Message] struct {
 	Attributes []attribute.KeyValue
 	// Job is the job of a JobEnvelope.
 	Job M
-	// Key is looked up among exact subscriptions first, then among prefix subscriptions.
+	// Key is looked up in each registry among exact subscriptions first, then among prefix subscriptions.
 	Key string
 	// Value is what the subscriber of an EventEnvelope gets.
 	Value any

@@ -37,11 +37,11 @@ flowchart LR
   DEC -->|"other error"| KEEP["keep: do nothing"]
   DEC -->|"drop"| ACK["ack: delete"]
   DEC -->|"job"| JOB["job (next chart)"]
-  DEC -->|"event"| SUB{"subscriber"}
-  SUB -->|"none, or ErrUnreadable"| KEEP
-  SUB -->|"nil"| ACK
-  SUB -->|"requeueAfter above zero"| REQ["requeue: send again, then delete"]
-  SUB -->|"error"| RETRY["retry: extend visibility"]
+  DEC -->|"event"| SUB{"subscribers, one per registry"}
+  SUB -->|"none, or first error is ErrUnreadable"| KEEP
+  SUB -->|"all nil"| ACK
+  SUB -->|"all nil, a requeueAfter above zero"| REQ["requeue: send again, then delete"]
+  SUB -->|"first error is another error"| RETRY["retry: extend visibility"]
   RETRY -->|"receives used up"| DL[("dead-letter queue")]
   KEEP -->|"receives used up"| DL
 ```

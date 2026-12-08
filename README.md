@@ -188,6 +188,8 @@ queues := []gobworker.QueueConfig[Job]{
 
 Every job kind and schedule of a registry listed in `Parts` must be on some queue. Its event subscriptions may be on several queues or on none.
 
+Several registries of one queue may subscribe to the same event key, or to prefixes that overlap. Each registry looks the key up on its own, an exact subscription before a prefix, and the loop calls every subscriber found, one after another, in the order of the queue's `Registries` and then its `Parts`. A subscriber that fails does not keep the later ones from being called. The message is deleted only when all of them return nil; otherwise it is delivered again to all of them, including those that had returned nil, so every subscriber must be idempotent. The first failure in that order decides whether the visibility is extended or left as is. With no failure, the longest `requeueAfter` sends the message again once. The queue's visibility timeout and the stop timeout then have to cover the subscribers of one key together, not the longest one alone.
+
 `Run` starts as many workers on a queue as its concurrency. Each worker receives one message and handles it to the end, so a queue never handles more than its concurrency, and a queue whose workers are busy with long jobs does not hold up the others. Handlers, subscribers, the codecs, `Now` and `Rand` are then called from several goroutines at once. `Once` handles one message and refuses a loop of several queues.
 
 ### Options
@@ -336,7 +338,7 @@ Rejected on registration (`AddJob`, `Subscribe`, `SubscribePrefix`, `AddSchedule
 Rejected by `New`, which knows the options but opens nothing:
 
 - `Options` with a negative duration or count, or with a `Location` whose offset changes between 1970 and 2100
-- A `Deps.Queues` with no queue, a queue without a name or with neither a registry nor a part, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, registries of one queue that share a job kind, a schedule, an event key or overlapping event key prefixes, or a job kind or a schedule on two queues
+- A `Deps.Queues` with no queue, a queue without a name or with neither a registry nor a part, a nil registry or one listed twice for a queue, a repeated queue name, a negative concurrency, registries of one queue that share a job kind or a schedule, or a job kind or a schedule on two queues
 - A part with no registry, one that takes nothing, or one that names a job kind or schedule its registry lacks or names one twice; a registry listed twice for a queue, whole or as a part; a job kind or schedule of a registry listed in `Parts` that no queue takes
 - A job kind that is the trigger kind of a schedule, on its own queue or on another
 - Without `Deps.Dispatch`, a long scheduled task whose unit kind no queue handles
