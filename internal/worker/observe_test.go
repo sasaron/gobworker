@@ -175,7 +175,7 @@ func TestLoop_OverdueSpanNames_Fixed(t *testing.T) {
 			later := t0.Add(2 * time.Hour)
 			f.clock.set(later)
 			f.store.edit(m, func(it *worker.Item[msg]) { it.LeaseUntil = later.Add(worker.DefaultLease) })
-			<-time.After(hb + hb/2)
+			f.store.awaitGets(1)
 			return worker.ErrReleased
 		}})
 

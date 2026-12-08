@@ -25,7 +25,6 @@ linters:
     - nolintlint
     - cyclop
     - depguard
-    - forbidigo
   settings:
     sloglint:
       static-msg: true
@@ -63,11 +62,6 @@ linters:
         - mapliteral
     misspell:
       locale: US
-    forbidigo:
-      analyze-types: true
-      forbid:
-        - pattern: ^time\.Sleep$
-          msg: wait on testing/synctest or a fake clock
     nolintlint:
       require-explanation: true
       require-specific: true

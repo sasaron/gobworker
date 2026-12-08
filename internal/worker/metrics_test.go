@@ -121,7 +121,7 @@ func TestLoop_OverdueOnTwoHeartbeats_CountsOverdueOnce(t *testing.T) {
 			later := t0.Add(2 * time.Hour)
 			f.clock.set(later)
 			f.store.edit(m, func(it *worker.Item[msg]) { it.LeaseUntil = later.Add(worker.DefaultLease) })
-			<-time.After(2*hb + hb/2)
+			f.store.awaitGets(2)
 			return worker.ErrReleased
 		}})
 
@@ -435,7 +435,7 @@ func TestLoop_HeartbeatSeesTheJobEnded_RecordsJobDurationOnce(t *testing.T) {
 		_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(ctx context.Context, task *worker.Task[msg]) error {
 			f.clock.set(t0.Add(45 * time.Second))
 			err := complete(ctx, task)
-			<-time.After(hb + hb/2)
+			f.store.awaitGets(1)
 			return err
 		}})
 
