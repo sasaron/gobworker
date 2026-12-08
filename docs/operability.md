@@ -22,7 +22,7 @@ A failure that can be written to the job item stays in the item. A failure that 
 
 An event has no item. An event whose subscriber keeps failing is therefore found only in the dead-letter queue.
 
-Whether the receives are ever used up depends on the queue. At start, `Run` logs a warning for a queue that reports no receive limit, such as an SQS queue without a redrive policy. On such a queue, a message that the loop keeps comes back until the queue's retention ends.
+Whether the receives are ever used up depends on the queue. At start, `Run` logs a warning for a queue that reports no receive limit, such as an SQS queue without a redrive policy. On such a queue, a message that the loop keeps comes back until the queue's retention ends. `Run` logs another warning when the driver could not read the limit, for example when the worker's role lacks `sqs:GetQueueAttributes`. The loop then cannot tell whether the queue has a limit.
 
 With the defaults, a job fails for good at its fifth failure, after backoffs of 1, 2, 4 and 8 minutes. That is about 15 minutes after the first failure. An outage of something that the handler calls, if it lasts longer than that, leaves `failed` items. Someone then has to run those jobs again.
 
@@ -137,7 +137,7 @@ How to read them:
 - A panic outside a handler, for example in a codec or a driver, is recorded as `keep` with `error` `panic`
 - A job that never returns records no histogram. This is why `worker.lease_expired` and `worker.overdue` are counters
 - `job.duration` and `job.status` come from the receive that ended the job. A handler whose job was taken over reports neither. A job that was canceled before it was taken records nothing
-- `last_receive` needs the queue to report a receive limit. On a queue that reports no limit, `last_receive` is never set
+- `last_receive` needs the queue to report a receive limit. On a queue that reports no limit, or whose limit the driver could not read, `last_receive` is never set
 - No metric carries the job ID or the tenant. The spans carry both
 - The `worker.job.overdue` span is sent on every heartbeat past the timeout, so count jobs with the counter
 - A span has no error status. Filter on the `error` attribute
@@ -147,6 +147,7 @@ Log messages and keys are not a contract, apart from the few that tests fix. The
 | Message | Level | Meaning |
 | --- | --- | --- |
 | `queue reports no receive limit; a kept message returns for as long as the queue retains it` | Warn | At start: nothing bounds a kept message on this queue |
+| `queue's receive limit is unknown; the last receive is not marked, and a queue without a limit is not reported` | Warn | At start: the driver could not read the limit, with the reason |
 | `discarded an invalid message` | Error | A message was deleted unhandled |
 | `waiting for redelivery` | Warn | `keep`, with the reason |
 | `extending visibility; waiting for redelivery` | Warn | `retry`, with the reason and the visibility |

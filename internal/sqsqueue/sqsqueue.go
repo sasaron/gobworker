@@ -1,12 +1,13 @@
 // Package sqsqueue sends and receives on one Amazon SQS standard queue. It doesn't read bodies.
 //
 // The driver calls SendMessage, ReceiveMessage, DeleteMessage and ChangeMessageVisibility, and
-// GetQueueUrl and GetQueueAttributes in Resolve.
+// GetQueueUrl and GetQueueAttributes in Resolve. Resolve works without GetQueueAttributes.
 package sqsqueue
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
+	"github.com/aws/smithy-go"
 
 	"github.com/sasaron/gobworker/internal/worker"
 )
@@ -49,6 +51,7 @@ type Queue struct {
 	api         API
 	url         string
 	maxReceives int
+	unknown     string
 }
 
 // New uses the queue at url and reports no receive limit.
@@ -56,24 +59,34 @@ func New(api API, url string) *Queue {
 	return &Queue{api: api, url: url}
 }
 
-// Resolve looks up the URL of the queue named name and reads its redrive policy.
+// Resolve looks up the URL of the queue named name and reads its redrive policy when it is allowed to.
 func Resolve(ctx context.Context, api Client, name string) (*Queue, error) {
 	out, err := api.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: &name})
 	if err != nil {
 		return nil, fmt.Errorf("sqsqueue: can't resolve queue %s: %w", name, err)
 	}
+	q := New(api, aws.ToString(out.QueueUrl))
 	attrs, err := api.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{
 		QueueUrl:       out.QueueUrl,
 		AttributeNames: []types.QueueAttributeName{types.QueueAttributeNameRedrivePolicy},
 	})
+	if denied(err) {
+		q.unknown = fmt.Sprintf("sqs:GetQueueAttributes is denied, so the redrive policy can't be read: %v", err)
+		return q, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("sqsqueue: can't read the redrive policy of queue %s with GetQueueAttributes: %w", name, err)
 	}
-	q := New(api, aws.ToString(out.QueueUrl))
 	if q.maxReceives, err = maxReceives(attrs.Attributes[string(types.QueueAttributeNameRedrivePolicy)]); err != nil {
 		return nil, fmt.Errorf("sqsqueue: queue %s: %w", name, err)
 	}
 	return q, nil
+}
+
+// Only a denial is passed over: it is the same at every start, and a throttle or a timeout is not.
+func denied(err error) bool {
+	e, ok := errors.AsType[smithy.APIError](err)
+	return ok && (e.ErrorCode() == "AccessDenied" || e.ErrorCode() == "AccessDeniedException")
 }
 
 // Policies are written with the count as a number or as a quoted number; json.Number reads both.
@@ -102,7 +115,7 @@ func (q *Queue) URL() string { return q.url }
 
 // Limits are the SQS maximums and the redrive policy's maxReceiveCount.
 func (q *Queue) Limits() worker.QueueLimits {
-	return worker.QueueLimits{MaxDelay: MaxDelay, MaxVisibility: MaxVisibility, MaxReceiveWait: MaxReceiveWait, MaxReceives: q.maxReceives, System: System}
+	return worker.QueueLimits{MaxDelay: MaxDelay, MaxVisibility: MaxVisibility, MaxReceiveWait: MaxReceiveWait, MaxReceives: q.maxReceives, MaxReceivesUnknown: q.unknown, System: System}
 }
 
 // Send rejects a delay over MaxDelay before calling SQS.

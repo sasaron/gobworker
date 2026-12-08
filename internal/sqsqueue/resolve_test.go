@@ -7,6 +7,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
+	"github.com/aws/smithy-go"
 
 	"github.com/sasaron/gobworker/internal/sqsqueue"
 )
@@ -36,7 +37,7 @@ const queueURL = "https://sqs.us-east-1.amazonaws.com/123456789012/imports"
 type existing struct {
 	sqsqueue.Client
 	attributes map[string]string
-	denied     error
+	fails      error
 	asked      *sqs.GetQueueAttributesInput
 }
 
@@ -46,8 +47,8 @@ func (*existing) GetQueueUrl(context.Context, *sqs.GetQueueUrlInput, ...func(*sq
 
 func (e *existing) GetQueueAttributes(_ context.Context, in *sqs.GetQueueAttributesInput, _ ...func(*sqs.Options)) (*sqs.GetQueueAttributesOutput, error) {
 	e.asked = in
-	if e.denied != nil {
-		return nil, e.denied
+	if e.fails != nil {
+		return nil, e.fails
 	}
 	return &sqs.GetQueueAttributesOutput{Attributes: e.attributes}, nil
 }
@@ -107,12 +108,77 @@ func TestResolve_ResolvedQueue_AsksForItsRedrivePolicyOnly(t *testing.T) {
 	}
 }
 
-func TestResolve_RedrivePolicyDenied_FailsNamingTheAction(t *testing.T) {
-	c := &existing{denied: errors.New("AccessDenied: not authorized")}
+func deniedWith(code string) *existing {
+	return &existing{fails: &smithy.OperationError{ServiceID: "SQS", OperationName: "GetQueueAttributes", Err: &smithy.GenericAPIError{Code: code, Message: "not authorized"}}}
+}
+
+func TestResolve_RedrivePolicyAccessDenied_ReportsTheReceiveLimitUnknown(t *testing.T) {
+	q, err := sqsqueue.Resolve(t.Context(), deniedWith("AccessDenied"), "imports")
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	want := "sqs:GetQueueAttributes is denied, so the redrive policy can't be read: operation error SQS: GetQueueAttributes, api error AccessDenied: not authorized"
+	if got := q.Limits().MaxReceivesUnknown; got != want {
+		t.Errorf("Limits().MaxReceivesUnknown = %s, want %s", got, want)
+	}
+}
+
+func TestResolve_RedrivePolicyAccessDeniedException_ReportsTheReceiveLimitUnknown(t *testing.T) {
+	q, err := sqsqueue.Resolve(t.Context(), deniedWith("AccessDeniedException"), "imports")
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	want := "sqs:GetQueueAttributes is denied, so the redrive policy can't be read: operation error SQS: GetQueueAttributes, api error AccessDeniedException: not authorized"
+	if got := q.Limits().MaxReceivesUnknown; got != want {
+		t.Errorf("Limits().MaxReceivesUnknown = %s, want %s", got, want)
+	}
+}
+
+func TestResolve_RedrivePolicyAccessDenied_ReportsNoReceiveLimit(t *testing.T) {
+	q, err := sqsqueue.Resolve(t.Context(), deniedWith("AccessDenied"), "imports")
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if got := q.Limits().MaxReceives; got != 0 {
+		t.Errorf("Limits().MaxReceives = %d, want 0", got)
+	}
+}
+
+func TestResolve_RedrivePolicyAccessDenied_UsesTheResolvedURL(t *testing.T) {
+	q, err := sqsqueue.Resolve(t.Context(), deniedWith("AccessDenied"), "imports")
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if got := q.URL(); got != queueURL {
+		t.Errorf("URL() = %s, want %s", got, queueURL)
+	}
+}
+
+func TestResolve_RedrivePolicyThrottled_FailsNamingTheAction(t *testing.T) {
+	c := &existing{fails: &smithy.GenericAPIError{Code: "RequestThrottled", Message: "slow down"}}
+	q, err := sqsqueue.Resolve(t.Context(), c, "imports")
+	want := "sqsqueue: can't read the redrive policy of queue imports with GetQueueAttributes: api error RequestThrottled: slow down"
+	if q != nil || err == nil || err.Error() != want {
+		t.Errorf("Resolve() = %v, %v, want no queue and %s", q, err, want)
+	}
+}
+
+func TestResolve_RedrivePolicyErrorWithoutACode_FailsNamingTheAction(t *testing.T) {
+	c := &existing{fails: errors.New("AccessDenied: not authorized")}
 	q, err := sqsqueue.Resolve(t.Context(), c, "imports")
 	want := "sqsqueue: can't read the redrive policy of queue imports with GetQueueAttributes: AccessDenied: not authorized"
 	if q != nil || err == nil || err.Error() != want {
 		t.Errorf("Resolve() = %v, %v, want no queue and %s", q, err, want)
+	}
+}
+
+func TestResolve_RedrivePolicyRead_ReportsTheReceiveLimitKnown(t *testing.T) {
+	q, err := sqsqueue.Resolve(t.Context(), &existing{}, "imports")
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if got := q.Limits().MaxReceivesUnknown; got != "" {
+		t.Errorf("Limits().MaxReceivesUnknown = %s, want it empty", got)
 	}
 }
 

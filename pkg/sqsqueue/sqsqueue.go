@@ -1,8 +1,8 @@
 // Package sqsqueue sends and receives on one Amazon SQS standard queue. It doesn't read bodies.
 //
 // The driver calls SendMessage, ReceiveMessage, DeleteMessage and ChangeMessageVisibility, and
-// GetQueueUrl and GetQueueAttributes in Resolve. Queue is an alias of the type in
-// internal/sqsqueue, which documents its methods.
+// GetQueueUrl and GetQueueAttributes in Resolve. Resolve works without GetQueueAttributes. Queue is
+// an alias of the type in internal/sqsqueue, which documents its methods.
 package sqsqueue
 
 import (

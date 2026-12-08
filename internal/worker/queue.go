@@ -27,6 +27,8 @@ type QueueLimits struct {
 	MaxReceiveWait time.Duration
 	// MaxReceives bounds how often a message is received before the queue gives it up.
 	MaxReceives int
+	// MaxReceivesUnknown says why the driver could not read MaxReceives, which is then zero.
+	MaxReceivesUnknown string
 	// System names the messaging system for Options.Semconv, as "aws.sqs".
 	System string
 }

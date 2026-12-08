@@ -22,7 +22,14 @@ Enable TTL on `expires_at` so that DynamoDB deletes finished items. The driver n
 
 ### sqsqueue
 
-The driver needs these IAM actions on the queue: `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility`. `Resolve` also needs `sqs:GetQueueUrl` and `sqs:GetQueueAttributes`. A process that only sends, such as a scheduler, needs `sqs:SendMessage` and the two actions of `Resolve`.
+The driver needs these IAM actions on the queue: `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility`. `Resolve` also needs `sqs:GetQueueUrl`, and it reads the redrive policy with `sqs:GetQueueAttributes`. A process that only sends, such as a scheduler, needs `sqs:SendMessage` and `sqs:GetQueueUrl`.
+
+`Resolve` works without `sqs:GetQueueAttributes`. When SQS denies the call, `Resolve` returns a queue whose receive limit is unknown, and `Run` logs a warning with the reason at start. A worker on such a queue loses two things:
+
+- `last_receive` is never set, so nothing shows that a message is about to be given up
+- `Run` cannot warn about a queue without a redrive policy
+
+The queue still moves a message to its dead-letter queue as the redrive policy says. Only a denial is passed over. Any other failure of the call, such as a throttle or a timeout, still fails `Resolve`, because it may not happen at the next start and the worker's telemetry would then differ from one start to the next.
 
 On a queue that is encrypted with a customer managed KMS key, a process that sends also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key, and a process that receives needs `kms:Decrypt`. The loop does both, because it sends a message again after a `requeueAfter`.
 
