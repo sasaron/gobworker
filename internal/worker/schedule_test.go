@@ -325,6 +325,35 @@ func TestRegistry_HandleEvent_ErrorsOnAnythingButSuccess(t *testing.T) {
 	}
 }
 
+func TestRegistry_HandleEventOfAnInvalidBody_ReturnsErrInvalid(t *testing.T) {
+	err := worker.NewRegistry[msg]().HandleEvent(t.Context(), codec{service: service}, []byte(mismatched(t)))
+	want := `gobworker: invalid event: gobworker: invalid message: sender "TENANT#t-2" differs from job tenant "TENANT#t-1"`
+	if !errors.Is(err, worker.ErrInvalid) || err.Error() != want {
+		t.Errorf("HandleEvent() error = %v, want %s", err, want)
+	}
+}
+
+func TestRegistry_HandleEventOfAnUnreadableBody_ReturnsErrUnreadable(t *testing.T) {
+	err := worker.NewRegistry[msg]().HandleEvent(t.Context(), codec{service: service}, []byte("{"))
+	if !errors.Is(err, worker.ErrUnreadable) || errors.Is(err, worker.ErrInvalid) {
+		t.Errorf("HandleEvent() error = %v, want ErrUnreadable and not ErrInvalid", err)
+	}
+}
+
+func TestRegistry_Subscribed_ReportsExactAndPrefixSubscriptions(t *testing.T) {
+	reg := worker.NewRegistry[msg]()
+	_ = reg.Subscribe("item.created", func(context.Context, any) (time.Duration, error) { return 0, nil })
+	_ = reg.SubscribePrefix("order.", func(context.Context, any) (time.Duration, error) { return 0, nil })
+
+	for key, want := range map[string]bool{
+		"item.created": true, "order.shipped": true, "item.deleted": false, "item": false, "": false,
+	} {
+		if got := reg.Subscribed(key); got != want {
+			t.Errorf("Subscribed(%q) = %v, want %v", key, got, want)
+		}
+	}
+}
+
 // rerunDeps are those of a loop whose queue "jobs" handles the rerunnable kind import.
 func rerunDeps(t *testing.T, s *memstore.Store[msg], q *memqueue.Queue) worker.Deps[msg] {
 	t.Helper()
