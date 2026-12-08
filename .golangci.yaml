@@ -93,6 +93,8 @@ linters:
               desc: only driver tests import storetest
             - pkg: github.com/sasaron/gobworker/internal/queuetest
               desc: only driver tests import queuetest
+            - pkg: github.com/sasaron/gobworker/internal/cloudevent
+              desc: internal/worker knows no message format
         drivers:
           list-mode: lax
           files:
@@ -157,6 +159,22 @@ linters:
             - github.com/sasaron/gobworker/internal/worker$
             - github.com/sasaron/gobworker/internal/sqsqueue$
             - github.com/sasaron/gobworker/internal/queuetest$
+        cloudevent:
+          list-mode: strict
+          files:
+            - "**/internal/cloudevent/*.go"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/sasaron/gobworker/internal/worker$
+        cloudevent-tests:
+          list-mode: strict
+          files:
+            - "**/internal/cloudevent/*_test.go"
+          allow:
+            - $gostd
+            - github.com/sasaron/gobworker/internal/worker$
+            - github.com/sasaron/gobworker/internal/cloudevent$
         facade:
           list-mode: strict
           files:
@@ -231,6 +249,24 @@ linters:
               desc: pkg/<driver> imports only internal/<driver> of the same name
           allow:
             - github.com/sasaron/gobworker/internal/sqsqueue$
+        pkg-cloudevent:
+          list-mode: strict
+          files:
+            - "**/pkg/cloudevent/*.go"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/sasaron/gobworker/internal/cloudevent$
+            - github.com/sasaron/gobworker/pkg/gobworker$
+        pkg-cloudevent-tests:
+          list-mode: lax
+          files:
+            - "**/pkg/cloudevent/*_test.go"
+          deny:
+            - pkg: github.com/aws
+              desc: pkg/cloudevent does not import AWS modules
+            - pkg: github.com/sasaron/gobworker/internal
+              desc: tests under pkg/ import other pkg/ packages, not internal/ ones
   exclusions:
     rules:
       # The AWS SDK names the method GetQueueUrl, and the fakes implement it.

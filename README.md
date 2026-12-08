@@ -27,6 +27,7 @@ The packages to import are under `pkg/`:
 - `github.com/sasaron/gobworker/pkg/sqsqueue`: Amazon SQS queues
 - `github.com/sasaron/gobworker/pkg/ecsprotect`: Amazon ECS task scale-in protection
 - `github.com/sasaron/gobworker/pkg/memstore` and `github.com/sasaron/gobworker/pkg/memqueue`: in-memory drivers for tests
+- `github.com/sasaron/gobworker/pkg/cloudevent`: optional, events as CloudEvents and a subscriber's idempotency key
 
 Their types are aliases of the implementation under `internal/`, whose doc comments describe the fields and methods.
 
@@ -123,6 +124,66 @@ return queue.Send(ctx, body, 0)
 ```
 
 The job ID is the unit of deduplication: a second request with the same ID finds the item and is dropped. This holds while the item exists, until the job ends and for `Retention` after.
+
+### Events as CloudEvents
+
+The loop reads no event format; `Codec.Decode` is yours. `pkg/cloudevent` is an optional format that a publisher and its subscribers can share: the JSON event format of CloudEvents 1.0.2, with the whole event in the message body. Its `source` and `id` identify the event, so every subscriber can derive a key for it and skip an event it has already handled.
+
+The publisher writes the body and sends it itself. The library has no function that publishes an event.
+
+```go
+body, err := cloudevent.Encode(cloudevent.Event{
+	ID: "order-42-created", Source: "/orders", Type: "com.example.order.created",
+	Data: json.RawMessage(`{"order":42}`),
+})
+```
+
+An event sent again, after a failed send or from an outbox, must keep its `ID`; another event from the same `Source` needs another one. `Data` is a JSON value and is written as it is, not as a string. `DataContentType` is written only when set; without it the data is `application/json`.
+
+`Codec.Decode` calls `cloudevent.Decode` on the bodies that are CloudEvents. On a loop that also takes jobs in your own format, tell the two apart first, for example by the `specversion` member:
+
+```go
+func (codec) Decode(body []byte) (gobworker.Envelope[Job], error) {
+	var probe struct {
+		SpecVersion string `json:"specversion"`
+	}
+	if json.Unmarshal(body, &probe) == nil && probe.SpecVersion != "" {
+		return cloudevent.Decode[Job](body)
+	}
+	return decodeJob(body)
+}
+```
+
+The envelope is an event with the `id` as `ID`, the `type` as `Type` and as `Key`, and the `cloudevent.Event` as `Value`. Subscribe by type, or by a prefix of it. To route by source as well, set the envelope's `Key` yourself before returning it.
+
+The subscriber derives its key from the event and its own name:
+
+```go
+_ = reg.Subscribe("com.example.order.created", func(ctx context.Context, value any) (time.Duration, error) {
+	e, ok := value.(cloudevent.Event)
+	if !ok {
+		return 0, errors.New("not a CloudEvent")
+	}
+	key, err := cloudevent.Key(e.Source, e.ID, "billing")
+	if err != nil {
+		return 0, err
+	}
+	return 0, chargeOnce(ctx, key, e.Data)
+})
+```
+
+The library stores no key and checks none. Write the key in the same transaction as the subscriber's own writes, on the condition that it is not there yet, and treat a key that is there as an event already handled. A key written apart from those writes leaves a duplicate or a lost event when the process dies between the two. The name tells the subscribers of one event apart, such as two registries of one queue subscribed to the same key, and must stay the same once keys are stored.
+
+`Key` returns 64 hexadecimal characters: the SHA-256 of the source, the id and the name, each after its length in bytes as a 64-bit big-endian integer. An empty source, id or name is rejected.
+
+`Decode` returns these errors:
+
+- An error wrapping `ErrInvalid`, for a `specversion`, `id`, `source` or `type` that is missing, null, empty or not a string, and for a body with both `data` and `data_base64`. The loop counts the message and deletes it
+- An error wrapping `ErrUnreadable`, for a body that is not a JSON object, a `specversion` other than `1.0`, and binary data (`data_base64`). The loop keeps the message for the dead-letter queue
+
+A JSON object that is not a CloudEvent lacks the required attributes, so it is invalid and deleted. This includes the notification that Amazon SNS wraps a message in when it delivers to an SQS queue without raw message delivery. Turn raw message delivery on for the subscription, or take the `Message` member out of the notification before calling `Decode`.
+
+Not supported: binary data, the JSON batch format, the optional attributes `subject`, `time` and `dataschema`, and extension attributes. `Encode` writes none of them. `Decode` ignores those attributes, and a batch is unreadable, as binary data is.
 
 ### Canceling jobs
 
@@ -309,7 +370,7 @@ The loop needs no ECS. Without `ECS_AGENT_URI`, `ecsprotect.FromEnv` returns fal
 
 What the library promises and requires, whatever the drivers:
 
-- Delivery is at least once. A message can be handled twice, so handlers must be idempotent
+- Delivery is at least once. A message can be handled twice, so handlers must be idempotent. The library does not record which events a subscriber has handled; `pkg/cloudevent` only derives the key the subscriber stores
 - `Options.Location` must have a fixed offset. A location whose offset changes between 1970 and 2100 is rejected, including one that has since dropped daylight saving time. Stores compare lease times as strings
 - With a concurrency above 1 or several queues, handlers, subscribers, the codecs, `Now` and `Rand` must be safe for concurrent use
 - A job handler must checkpoint more often than its lease. Past the lease another worker takes the job over, and both run at the same time. A short scheduled task writes no checkpoint, so it must end within the lease given to `AddScheduledFunc` (`Options.Lease` when zero)
