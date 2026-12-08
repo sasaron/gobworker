@@ -80,7 +80,7 @@ The same `Options` value also goes to `dynamostore.New`. Only a zero field takes
 The user's message type `M` is a type parameter everywhere a message appears. The library reads only `M.JobRef()`, which gives the partition, the job ID and the kind. Everything else about a message goes through codecs:
 
 - `Codec` reads and writes queue bodies, and gives a job its context and its span attributes
-- `RunCodec` builds the messages that the library starts itself (scheduled units, triggers and reruns) and derives their job IDs. Each job ID is a pure function of the arguments of the method that builds the message. `RunCodec` is a separate interface, so that a service with jobs and events alone does not implement it. `Run` refuses a registry that has periods when there is no `RunCodec`
+- `RunCodec` builds the messages that the library starts itself (scheduled units, triggers and reruns) and derives their job IDs. Each job ID is a pure function of the arguments of the method that builds the message. `RunCodec` is a separate interface, so that a service that has only jobs and events does not implement it. `Run` refuses a registry that has periods when there is no `RunCodec`
 - `ItemCodec` turns a message into string metadata and a byte payload for the store, and back
 
 ## Detailed design
@@ -105,16 +105,16 @@ These rules apply to parts:
 
 - The one-queue rule still holds for each job kind and each schedule, so `Trigger`, `Rerun` and the default dispatcher follow the parts
 - Every job kind and every schedule of a registry that is listed in `Parts` must be taken by some queue. The configuration check rejects one that no queue takes. Without this check, `Trigger` and `Rerun` would find no route for it, and only when they are called
-- Event subscriptions may stay on no queue, for a service that handles them elsewhere through `Registry.HandleEvent`. They may also be taken on several queues, as the subscriptions of a registry of events alone may be
+- Event subscriptions may stay on no queue, for a service that handles them elsewhere through `Registry.HandleEvent`. They may also be taken on several queues, as the subscriptions of a registry that has only events may be
 - A part must take something
 - A part may name only job kinds and schedules that its registry has, so that a typo is not read as a kind on no queue
 - A registry is listed at most once per queue, whole or as a part
 
-A scheduler process whose registry has periods alone can therefore list parts that name schedules only. A part that names a job kind needs that kind to be registered in the same process too.
+A scheduler process whose registry has only periods can therefore list parts that name schedules only. A part that names a job kind needs that kind to be registered in the same process too.
 
 The registries of one queue must not share a job kind or a schedule, because either registry could take the message. They may share an event key, and they may have event key prefixes that overlap (issue 23). Each registry looks the key up on its own, and uses an exact subscription before a prefix subscription. The loop calls every subscriber that was found, in the order of the queue's `Registries` and then its `Parts`. When one subscriber fails, the loop still calls the rest, so that the failure of one registry does not keep the event from the others.
 
-The loop keeps no record of which subscriber succeeded. A failure therefore redelivers the message to all of the subscribers, and each subscriber must be idempotent, as at-least-once delivery already requires. The first failure in that order settles the message. When no subscriber fails, the longest `requeueAfter` sends the message again, once. Spans and metrics do not name the subscriber. A failure after the first one is logged. The subscribers of one key run in turn within one receive, so the visibility timeout must cover all of them together.
+The loop keeps no record of which subscriber succeeded. A failure therefore redelivers the message to all of the subscribers, and each subscriber must be idempotent, as at-least-once delivery already requires. The first failure in that order settles the message. When no subscriber fails, the longest `requeueAfter` sends the message again, once. Spans and metrics do not name the subscriber. A failure after the first one is logged. The subscribers of one key run one after another within one receive, so the visibility timeout must cover all of them together.
 
 `Run` merges the job kinds of a queue's registries and checks them against the limits of that queue. Spans and metrics keep one `Options.Prefix` for every queue.
 
@@ -214,9 +214,9 @@ The library derives the key and does nothing more with it. The application store
 
 ### CloudEvents
 
-`cloudevent` is an optional package. It holds one format that a publisher and its subscribers can agree on, and it is apart from the loop. `internal/cloudevent` imports only `internal/worker` and the standard library, and `pkg/cloudevent` forwards it. `internal/worker`, `pkg/gobworker` and the drivers still know no message format. A service that has its own format does not import the package. The package name is a singular noun, so that `cloudevent.Event`, `cloudevent.Encode` and `cloudevent.Decode` read without repeating it. `Event` implements `Identified` with its `source` and `id`.
+`cloudevent` is an optional package. It holds one format that a publisher and its subscribers can agree on, and it is separate from the loop. `internal/cloudevent` imports only `internal/worker` and the standard library, and `pkg/cloudevent` forwards it. `internal/worker`, `pkg/gobworker` and the drivers still know no message format. A service that has its own format does not import the package. The package name is a singular noun, so that `cloudevent.Event`, `cloudevent.Encode` and `cloudevent.Decode` read without repeating it. `Event` implements `Identified` with its `source` and `id`.
 
-`Encode` writes an `Event` as a queue body in the JSON event format of CloudEvents 1.0.2. It does this by hand with `encoding/json` and adds no module dependency, because the format is six members. `Encode` works as follows:
+`Encode` writes an `Event` as a queue body in the JSON event format of CloudEvents 1.0.2. It does this by hand with `encoding/json` and adds no module dependency, because `Encode` writes only six members. `Encode` works as follows:
 
 - The members come in a fixed order: `specversion`, `id`, `source`, `type`, and then `datacontenttype` and `data` when they are set
 - `specversion` is `1.0`, because the attribute holds the major and the minor version only
@@ -227,11 +227,11 @@ The library derives the key and does nothing more with it. The application store
 
 The caller chooses the `id`, because only the caller knows whether a send repeats an event. A repeated event must carry the same `id`, and the specification makes `source` and `id` together unique for each event. The library has no function that publishes. The caller sends the body.
 
-The event travels in structured mode, which means that the whole event is in the message body. CloudEvents 1.0.2 defines protocol bindings for AMQP, HTTP, Kafka, MQTT, NATS and WebSockets, and none for SQS. No rule therefore maps attributes to SQS message attributes, and `sqsqueue` reads none. Structured mode needs no change to `Queue`, `Received` or the drivers. The media type `application/cloudevents+json` has no place on an SQS message and is not carried.
+The event travels in structured mode, which means that the whole event is in the message body. CloudEvents 1.0.2 defines protocol bindings for AMQP, HTTP, Kafka, MQTT, NATS and WebSockets, and none for SQS. No rule therefore maps attributes to SQS message attributes, and `sqsqueue` reads no message attributes. Structured mode needs no change to `Queue`, `Received` or the drivers. The media type `application/cloudevents+json` has no place on an SQS message and is not carried.
 
 `Decode` reads such a body for the user's `Codec.Decode` and returns the envelope. The envelope is an event with the `id` as `ID`, the `type` as both `Type` and `Key`, and the `Event` as `Value`.
 
-- The key is the type alone, because the specification names routing as a use of the type, and exact and prefix subscriptions fit reverse-DNS type names. A caller that routes by the source sets `Key` itself
+- The key is only the type, because the specification names routing as a use of the type, and exact and prefix subscriptions fit reverse-DNS type names. A caller that routes by the source sets `Key` itself
 - The value is the whole event and not its data, because the event is the `Identified` value that a subscriber passes to `EventKey`
 - `Decode` reads the members through a map, so that `ID` is not taken for `id`
 - `Decode` treats a null as unset, as the format says
@@ -243,11 +243,11 @@ A body that is not a JSON object, or whose `specversion` is unset, not a string 
 
 A body with `specversion` `1.0` is a CloudEvent. It gets an error that wraps `ErrInvalid` when its `id`, `source` or `type` is unset, empty or not a string, or when it has both `data` and `data_base64`, which the format excludes.
 
-Binary data alone (`data_base64`) gets an error that wraps `ErrUnreadable`. Such a body can be a valid event that this package does not read, and a subscriber that was handed the event without its data would lose the data.
+Binary data on its own (`data_base64`) gets an error that wraps `ErrUnreadable`. Such a body can be a valid event that this package does not read, and a subscriber that was handed the event without its data would lose the data.
 
 ### Scheduled tasks
 
-A `Period` names a scheduled task and gives its period. The period divides a day into whole minutes. `Loop.Trigger` reads the periods from the registries, which got them from `NewRegistry`. The scheduler process therefore builds the same loop, and may give it registries with periods alone. The scheduler calls `Trigger` with the schedule name and, optionally, a scheduled time and an attempt.
+A `Period` names a scheduled task and gives its period. The period divides a day into whole minutes. `Loop.Trigger` reads the periods from the registries, which got them from `NewRegistry`. The scheduler process therefore builds the same loop, and may give it registries that have only periods. The scheduler calls `Trigger` with the schedule name and, optionally, a scheduled time and an attempt.
 
 `Trigger` sends the job that `RunCodec.Trigger(service, kind, schedule, at, attempt, scheduledAt)` builds. The job's ID is derived from those arguments, so a second trigger for the same period finds the item and is dropped. `Trigger` refuses a time in the future and a time older than `Retention`. It also refuses a terminal run, unless `--attempt` asks for a retry within `RetryWindow`. `Trigger` checks the arguments before it reads the store, and the job goes to the dispatcher only after every check has passed, so a wrong command touches no queue. `Rerun` works in the same way: it checks the key, reads the store for the status and the kind, and dispatches last.
 
@@ -259,7 +259,7 @@ A long task is registered with `AddScheduledJobs`. It lists the units for the pe
 
 `dynamostore` keeps one item per job, at `pk = <partition>#JOB#<job ID>` and `sk = JOB`. The library's attributes have fixed names. The meta that `ItemCodec.Fields` returns adds string attributes, and it is rejected if one of its keys collides with a library attribute. Times use `2006-01-02T15:04:05.000000Z07:00` in `Options.Location`. This layout sorts as a string when the offset is fixed. Terminal writes set `expires_at` to the end time plus `Retention`, for DynamoDB TTL.
 
-Three writes fail a job: a permanent failure, a failure at the limit, and a takeover at the limit. Each of them also copies `service` into `failed_in`. A global secondary index on `failed_in` and `finished_at` then holds failed items alone, and `Failed` queries the index for one service, newest first. The index trails the table and projects keys only. `Failed` therefore reads each job back with a consistent read, and leaves out a job that is gone or is no longer failed.
+Three writes fail a job: a permanent failure, a failure at the limit, and a takeover at the limit. Each of them also copies `service` into `failed_in`. A global secondary index on `failed_in` and `finished_at` then holds only failed items, and `Failed` queries the index for one service, newest first. The index trails the table and projects keys only. `Failed` therefore reads each job back with a consistent read, and leaves out a job that is gone or is no longer failed.
 
 `Failed` is a method of the store drivers, as `Cancel` is, and not a method of `Store`. The loop does not call it, and a caller's own store does not need to have it. `storetest` fixes its behavior for `memstore` and `dynamostore`.
 
@@ -278,7 +278,7 @@ Failures have no counter. They are counted from the histograms by attribute, so 
 ## Alternatives considered
 
 - A message type defined by the library, with the application's fields in a map. Rejected because handlers would have to parse their own payload out of an untyped value on every call, and the application's existing message format would have to change. A type parameter keeps the application's type and its fields.
-- Using the queue's visibility alone as the lease, without a store. Rejected because others cannot read the visibility, the visibility ends with the message, and it has an upper bound (12 hours on SQS). A long job could then not be observed, canceled or taken over safely.
+- Using only the queue's visibility as the lease, without a store. Rejected because others cannot read the visibility, the visibility ends with the message, and it has an upper bound (12 hours on SQS). A long job could then not be observed, canceled or taken over safely.
 - One driver interface that covers both the queue and the store. Rejected because the queue and the store fail independently and are replaced independently. The in-memory drivers also test them separately.
 - Replacing the library's own telemetry names with the OpenTelemetry messaging conventions. Rejected because those conventions are in development and renamed `messaging.system` between two releases, so they cannot be the contract that dashboards rely on. `Options.Semconv` adds them beside the library's names, written out at one release. Only the handle span is renamed, because a span can have only one name.
 - Reading `OTEL_SEMCONV_STABILITY_OPT_IN`. Rejected because that variable is for instrumentations that emitted the conventions of v1.24.0 or earlier.
@@ -298,13 +298,13 @@ Failures have no counter. They are counted from the histograms by attribute, so 
 - Queue drivers in `Deps.Queues` instead of names. Rejected because the queues would then be opened before the loop can check them, and a missing queue could not be reported by its configured name.
 - A registry view, `Registry.Select(...)`, listed in `Registries` instead of `Parts`. Rejected because the view would be a `*Registry`, and its alias would expose `AddJob`, `Subscribe` and `HandleEvent` on something that is only a selection. `Part` is data and adds no method.
 - Leaving a job kind of a parted registry on no queue, and keeping its messages like those of a kind that no registry has. Rejected because the mistake would show only when `Trigger` or `Rerun` is called, or when the dead-letter queue fills. The configuration check can name the mistake at `New`.
-- Selecting events per key or per prefix in a part. Not done because the two cases in issue 21 need only events apart from jobs, and because it would redefine the exact-before-prefix lookup and the overlap check per queue. A part takes all of its registry's subscriptions or none of them.
+- Selecting events per key or per prefix in a part. Not done because the two cases in issue 21 only need events to be separate from jobs, and because it would redefine the exact-before-prefix lookup and the overlap check per queue. A part takes all of its registry's subscriptions or none of them.
 - Checking registrations across registries as they are made. Rejected because a registry does not know which queues it will serve. `New` and `Run` check the registries of each queue together.
-- Recording in the library which events a subscriber has handled, with a store interface, DynamoDB attributes and a TTL. Rejected for two reasons. First, a record needs a stable identity for each subscriber, and a registry has none: its place in `Registries` changes when the configuration changes. Second, a record that is written apart from the subscriber's side effect is wrong when the process dies between the two writes. If the record is written after the side effect, the event is handled twice. If it is written before, the event is lost. Only the application can put both in one transaction, in its own database.
+- Recording in the library which events a subscriber has handled, with a store interface, DynamoDB attributes and a TTL. Rejected for two reasons. First, a record needs a stable identity for each subscriber, and a registry has no such identity: its place in `Registries` changes when the configuration changes. Second, a record that is written separately from the subscriber's side effect is wrong when the process dies between the two writes. If the record is written after the side effect, the event is handled twice. If it is written before, the event is lost. Only the application can put both in one transaction, in its own database.
 - A name on `Registry` for the key. Rejected because the loop would not read it, and the caller can pass a name at the place where the key is made.
 - CloudEvents in binary mode, with the attributes as SQS message attributes. Rejected because the specification has no binding for SQS to follow, and because `Received` and both queue drivers would have to carry message attributes that the loop does not use.
 - A module dependency for the CloudEvents format. Rejected because the package writes six members and reads seven, which `encoding/json` does, and the module's dependencies stay as they are.
-- Unwrapping an Amazon SNS notification in `Decode`, or in a function beside it. Rejected for three reasons: `Decode` would have to guess the wrapper from the shape of the body, the wrapper is AWS knowledge in a package that has none, and raw message delivery on the subscription removes the wrapper. A caller that keeps the wrapper takes its `Message` member out with one `json.Unmarshal`.
+- Unwrapping an Amazon SNS notification in `Decode`, or in a function beside it. Rejected for three reasons: `Decode` would have to guess the wrapper from the shape of the body, the wrapper is AWS knowledge in a package that has no AWS knowledge, and raw message delivery on the subscription removes the wrapper. A caller that keeps the wrapper takes its `Message` member out with one `json.Unmarshal`.
 - A key that joins `source`, `id` and the name with a separator, or with escaping. Rejected because the parts may contain any separator, and because an escaped key varies in length and can hold the characters that a caller's own key scheme splits on. The hash is not readable. A caller that wants to read keys stores the source and the ID beside the key.
 - `ErrInvalid` for a JSON object without `specversion`, as for the other required attributes. Rejected because the loop deletes an invalid message, and a body without `specversion` was never a CloudEvent. It is a job body or an SNS notification, for example, and not a broken event. Such a body is kept as unreadable.
 - The event type as a part of the key. Rejected because the source and the ID identify an event, as in CloudEvents.
@@ -316,7 +316,7 @@ Failures have no counter. They are counted from the histograms by attribute, so 
 - The DynamoDB and SQS drivers have been run only against an emulator (LocalStack 4.4.0), not against AWS. The `dynamostore` wire tests fix the requests that `Take` and `Get` send. `sqsqueue` has no wire tests.
 - SQS hides a message for at most 12 hours from its first receive. A job that runs longer keeps its item lease. Other workers, however, receive its message and send it again every few minutes, and the loop logs a warning on every heartbeat.
 - Event subscriptions that are added after `Run` opens the queues are not checked across the registries of a queue. They must not be added while `Run` reads them.
-- It is not decided whether to export the routes (job kind to queue) that `New` computes, for callers that write jobs through their own outbox and need the destination that the loop uses (2026-12-05, issue 21). The decision needs a caller with an outbox that cannot use `Deps.Dispatch` alone. It also needs a choice between a function of `Deps.Queues` and `Options`, and a method of `Loop`.
+- It is not decided whether to export the routes (job kind to queue) that `New` computes, for callers that write jobs through their own outbox and need the destination that the loop uses (2026-12-05, issue 21). The decision needs a caller with an outbox for which `Deps.Dispatch` is not enough. It also needs a choice between a function of `Deps.Queues` and `Options`, and a method of `Loop`.
 - A body without `specversion` that reaches `cloudevent.Decode` is kept. One example is the notification that Amazon SNS wraps a message in when raw message delivery is off. Such a message uses up the queue's receives and ends in the dead-letter queue. On a queue without a redrive policy, it is received until its retention ends. The shape of the wrapper was read from the AWS documentation, and no test ran against SNS.
 - `EventKey` has no fourth part, such as a tenant in addition to the source. A caller that needs one joins it into the source or the ID, and has to keep that join unambiguous itself. The length prefixes do this only for the three parts. A list of further parts is not decided until a caller needs one. Adding such a list must leave the key of a call without further parts unchanged.
 - `cloudevent.Encode` does not check that `source` is a URI-reference, or that the body fits the queue's message size.
@@ -340,7 +340,7 @@ Failures have no counter. They are counted from the histograms by attribute, so 
     - The default dispatcher, `Trigger` and `Rerun` send each kind and each trigger to the queue whose part names it
     - `Run` handles a job or an event only on the queue that takes it, and keeps the others
     - A long scheduled task in one part sends its units to the queue of the other part
-    - A registry with periods alone routes `Trigger` through a part
+    - A registry that has only periods routes `Trigger` through a part
     - A job kind that is added after `New` to a parted registry stops `Run`
     - `New` copies the names of a part
     - Every rejection of a part is checked by its literal error
@@ -353,7 +353,7 @@ Failures have no counter. They are counted from the histograms by attribute, so 
     - A second failure is logged
   - A protection test with overlapping jobs shows that the protection is held until the last job ends and is removed once
 - `internal/storetest` is one conformance suite. It runs against `memstore` and, when `GOBWORKER_AWS_ENDPOINT` is set, against `dynamostore` on a fresh table. `internal/queuetest` is the same kind of suite for queues, and runs against `memqueue` and `sqsqueue`. It covers receive counts, showing a message again, deleting, requeueing, and giving a message up at the receive limit. The `dynamostore` and `sqsqueue` integration tests run only on a local emulator, not in CI.
-- `EventKey` tests in `internal/worker` fix the key with literal values, which were computed apart from the code with `shasum`. They show that the key differs when the source, the ID or the name differs, or when bytes move from one part to the next. They also show that an empty part is an error, and that a value that is not `Identified` gives no key and no error. A test under `pkg/gobworker` derives the key of an application's own event type.
+- `EventKey` tests in `internal/worker` fix the key with literal values, which were computed separately from the code with `shasum`. They show that the key differs when the source, the ID or the name differs, or when bytes move from one part to the next. They also show that an empty part is an error, and that a value that is not `Identified` gives no key and no error. A test under `pkg/gobworker` derives the key of an application's own event type.
 - `cloudevent` tests fix, with literal values, the body that `Encode` writes. A test under `pkg/cloudevent` runs an encoded event through `Registry.HandleEvent` to a subscriber that derives its key with `EventKey`. The other tests show the following:
   - An encoded event decodes to the same event
   - These bodies are `ErrUnreadable`: a body that is not a JSON object, a body without a `specversion` string (an SNS notification is one of them), a body with another `specversion`, and binary data

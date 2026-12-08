@@ -121,7 +121,7 @@ A scheduler, for example a cron task, starts the same binary with `schedule <nam
 
 `New` opens nothing. `Run` and `Once` open the queues. `Trigger` and `Rerun` open a queue only for the job that they send, and only after every check has passed. A command that is refused by its checks therefore touches no queue.
 
-A scheduler process may build its registries with the periods alone, without handlers, so that it opens nothing that the handlers need. The `Parts` of that process may then name schedules only. A part that names a job kind is rejected unless the process registers that kind too.
+A scheduler process may build its registries with only the periods, without handlers, so that it opens nothing that the handlers need. The `Parts` of that process may then name schedules only. A part that names a job kind is rejected unless the process registers that kind too.
 
 By default, the jobs of `Trigger` and `Rerun` and the units of long scheduled tasks go to the queue that takes the job's kind, through a whole registry or through a part. Set `Deps.Dispatch` to route these jobs yourself, for example through your own outbox.
 
