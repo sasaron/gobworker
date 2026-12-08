@@ -4,7 +4,7 @@
 
 ### dynamostore
 
-The table needs these keys. The item key is `pk = <partition>#JOB#<job ID>` and `sk = JOB`.
+The table needs the keys in the table below. Each job is one item, with the key `pk = <partition>#JOB#<job ID>` and `sk = JOB`.
 
 | Attribute | Type | Role |
 | --- | --- | --- |
@@ -14,48 +14,59 @@ The table needs these keys. The item key is `pk = <partition>#JOB#<job ID>` and 
 | `failed_in` | S | partition key of the index `failed`: the service, set on failed items only |
 | `finished_at` | S | sort key of the index `failed` |
 
-`Failed` needs a global secondary index named `failed` on `failed_in` and `finished_at` that projects keys only. Only failed items have `failed_in`, so the index holds nothing else and costs one index write per failed job. Without `Failed`, the index is not needed.
+`Failed` needs a global secondary index named `failed`. The index is on `failed_in` and `finished_at`, and it projects keys only. Only failed items have `failed_in`, so the index holds nothing but failed items and costs one index write for each failed job. A service that does not use `Failed` does not need the index.
 
-Other attributes are written by the driver: `service`, `kind`, `status`, `payload`, `created_at`, `finished_at`, `lease_until`, `attempt`, `failures`, `released_attempt`, `failure_attempt`, `failure_reason`, `result`, `total`, `succeeded`, `failed` and `failed_in`. `ItemCodec` may add string attributes through the meta that `Fields` returns; a key that collides with these is rejected. Times are written as `2006-01-02T15:04:05.000000Z07:00` in `Options.Location`.
+The driver writes these other attributes: `service`, `kind`, `status`, `payload`, `created_at`, `finished_at`, `lease_until`, `attempt`, `failures`, `released_attempt`, `failure_attempt`, `failure_reason`, `result`, `total`, `succeeded`, `failed` and `failed_in`. `ItemCodec` may add string attributes through the meta that `Fields` returns. A meta key that collides with one of the driver's attributes is rejected. Times are written as `2006-01-02T15:04:05.000000Z07:00` in `Options.Location`.
 
-Enable TTL on `expires_at` to delete finished items. IAM actions on the table: `dynamodb:PutItem`, `dynamodb:GetItem` and `dynamodb:UpdateItem`, and `dynamodb:Query` on the index for `Failed`.
+Enable TTL on `expires_at` so that DynamoDB deletes finished items. The driver needs these IAM actions on the table: `dynamodb:PutItem`, `dynamodb:GetItem` and `dynamodb:UpdateItem`. `Failed` also needs `dynamodb:Query` on the index.
 
 ### sqsqueue
 
-IAM actions on the queue: `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility`, plus `sqs:GetQueueUrl` and `sqs:GetQueueAttributes` for `Resolve`. A process that only sends, such as a scheduler, needs `sqs:SendMessage` and the two actions of `Resolve`. On a queue encrypted with a customer managed KMS key, a process that sends also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key, and one that receives needs `kms:Decrypt`. The loop does both: it sends a message again after a `requeueAfter`.
+The driver needs these IAM actions on the queue: `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility`. `Resolve` also needs `sqs:GetQueueUrl` and `sqs:GetQueueAttributes`. A process that only sends, such as a scheduler, needs `sqs:SendMessage` and the two actions of `Resolve`.
+
+On a queue that is encrypted with a customer managed KMS key, a process that sends also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key, and a process that receives needs `kms:Decrypt`. The loop does both, because it sends a message again after a `requeueAfter`.
 
 The queue needs:
 
-- A redrive policy to a dead-letter queue. Messages the loop keeps, such as an unreadable body or a kind without a handler, leave the queue only through it, or when the queue's retention period ends and the message is deleted. A job that fails is not one of them: it ends as a `failed` item and its message is deleted. `Resolve` reads the policy's `maxReceiveCount`, and `Run` logs a warning for a queue that reports no receive limit: one without a policy, or one built with `New`
-- A visibility timeout longer than the longest subscriber. Nothing extends the visibility while a subscriber runs; for jobs the loop sets it from the lease
-- A receive wait (`Options.ReceiveWait`) of at most 20 seconds, which `Run` checks
+- A redrive policy to a dead-letter queue. The loop keeps some messages, such as a message with an unreadable body or a job of a kind without a handler. A kept message leaves the queue only through the redrive policy, or when the queue's retention period ends and the message is deleted. A job that fails is not kept in this way: the job ends as a `failed` item and its message is deleted. `Resolve` reads the policy's `maxReceiveCount`. `Run` logs a warning for a queue that reports no receive limit, which is a queue without a policy or a queue built with `New`
+- A visibility timeout that is longer than the longest subscriber. Nothing extends the visibility while a subscriber runs. For jobs, the loop sets the visibility from the lease
+- A receive wait (`Options.ReceiveWait`) of at most 20 seconds. `Run` checks this
 
 ### ecsprotect
 
-Sets ECS task scale-in protection while any job runs, and removes it when the last one ends. Protection does not stop Fargate task retirement or Spot interruption; see [internal/ecsprotect/README.md](../internal/ecsprotect/README.md).
+`ecsprotect` sets ECS task scale-in protection while any job runs, and removes the protection when the last job ends. Protection does not stop Fargate task retirement or Spot interruption. See [internal/ecsprotect/README.md](../internal/ecsprotect/README.md).
 
 ## Stopping
 
-The library installs no signal handler. Cancel the context given to `Run` on SIGTERM and SIGINT, for example with `signal.NotifyContext`.
+The library installs no signal handler. Cancel the context that you gave to `Run` on SIGTERM and SIGINT, for example with `signal.NotifyContext`. After the context is canceled:
 
-- A waiting receive returns at once
-- Every running job gets the stop signal through `Task.Stopping`, `Step` and `Parallel`. Its context is not canceled. It finishes the current step, and the loop releases the job and sends it again without counting a failure
+- A receive that is waiting returns at once
+- Every running job gets the stop signal through `Task.Stopping`, `Step` and `Parallel`. The job's context is not canceled. The job finishes its current step. The loop then releases the job and sends its message again, without counting a failure
 - A handler that does not watch the stop signal, such as a short scheduled task, runs to its end
-- A subscriber's context is not canceled either, and has no deadline. It finishes the message it has, which is then deleted or kept by its result. A subscriber stopped before it returns leaves its message undeleted: it becomes visible again after the queue's visibility timeout, is handled from the start, and uses one of the receives before the dead-letter queue
-- `Run` returns after every running handler returns. There is no time limit
+- A subscriber's context is not canceled either, and it has no deadline. The subscriber finishes the message that it has, and the message is then deleted or kept according to the subscriber's result. If the subscriber is stopped before it returns, its message is not deleted. The message becomes visible again after the queue's visibility timeout, is handled from the start, and uses up one of the receives before the dead-letter queue
+- `Run` returns after every running handler has returned. There is no time limit
 
-Give the process manager a stop timeout longer than this estimate: the longest of a job's steps, a subscriber and a short scheduled task, plus two `Options.CallTimeout` (10 seconds each by default) for releasing the job and requeueing its message, plus at most one more `CallTimeout` for removing protection, or the protector's own call timeout when that is shorter (10 seconds in `ecsprotect`). A heartbeat running when the handler returns adds up to two more `CallTimeout`. On ECS on Fargate, `stopTimeout` defaults to 30 seconds and is at most 120 seconds; the fixed part of the estimate uses up the default 30 seconds, so set it higher. A process killed before that, by SIGKILL or out of memory, leaves the job to its lease: after the lease runs out, the next worker that receives the message takes the job over and counts one failure.
+Give the process manager a stop timeout that is longer than the sum of these parts:
+
+- The longest of these three: one step of a job, a subscriber, and a short scheduled task
+- Two `Options.CallTimeout` (10 seconds each by default), for releasing the job and for requeueing its message
+- At most one more `CallTimeout` for removing protection, or the protector's own call timeout when that is shorter (10 seconds in `ecsprotect`)
+- Up to two more `CallTimeout` when a heartbeat is running at the moment the handler returns
+
+On ECS on Fargate, `stopTimeout` defaults to 30 seconds and is at most 120 seconds. The fixed parts of the sum use up the default 30 seconds, so set `stopTimeout` higher.
+
+A process that is killed before then, by SIGKILL or by running out of memory, leaves the job to its lease. After the lease runs out, the next worker that receives the message takes the job over and counts one failure.
 
 ## Running outside ECS
 
-The loop needs no ECS. Without `ECS_AGENT_URI`, `ecsprotect.FromEnv` returns false; with a nil `Deps.Protector` nothing is protected and `Spec.Protect` is not checked against limits.
+The loop does not need ECS. Without `ECS_AGENT_URI`, `ecsprotect.FromEnv` returns false. With a nil `Deps.Protector`, nothing is protected, and `Spec.Protect` is not checked against limits.
 
-- systemd sends SIGKILL after `TimeoutStopSec` (90 seconds unless the manager's `DefaultTimeoutStopSec` says otherwise), and supervisord after `stopwaitsecs` (10 seconds by default). Raise both to the stop timeout above
-- A worker stopped by a signal exits with status 0. systemd's `Restart=` defaults to `no`, and supervisord's `autorestart` to `unexpected` with exit code 0 expected; use `Restart=always` and `autorestart=true` to keep workers running
-- Stop with SIGTERM or SIGINT, or whatever signal your program turns into the cancellation. A signal it does not handle, such as SIGHUP or SIGQUIT by default, ends the process at once, and the job is not released
-- Credentials and region come from the AWS SDK's default chain: environment variables, the shared config files, or an instance role. An EC2 instance profile gives credentials but not the region; set `AWS_REGION`
-- Start a scheduled task with `<binary> schedule <name>` from a systemd timer or cron at each period boundary in `Options.Location`. The job ID comes from the period, so a second trigger for the same period is dropped. Without a time the trigger runs the period that contains now; pass the scheduled time to run a missed period
-- A systemd timer fires anywhere within `AccuracySec` (1 minute by default) after its calendar time, so a task with a one-minute period can fire in the next period and skip one. Set it to a second:
+- systemd sends SIGKILL after `TimeoutStopSec`, which is 90 seconds unless the manager's `DefaultTimeoutStopSec` says otherwise. supervisord sends SIGKILL after `stopwaitsecs`, which is 10 seconds by default. Raise both to the stop timeout above
+- A worker that is stopped by a signal exits with status 0. systemd's `Restart=` defaults to `no`. supervisord's `autorestart` defaults to `unexpected`, with exit code 0 expected. To keep workers running, use `Restart=always` and `autorestart=true`
+- Stop the worker with SIGTERM or SIGINT, or with whatever signal your program turns into the cancellation. A signal that the program does not handle, such as SIGHUP or SIGQUIT by default, ends the process at once, and the job is not released
+- Credentials and the region come from the AWS SDK's default chain: environment variables, the shared config files, or an instance role. An EC2 instance profile gives credentials but not the region, so set `AWS_REGION`
+- Start a scheduled task with `<binary> schedule <name>` from a systemd timer or from cron, at each period boundary in `Options.Location`. The job ID is derived from the period, so a second trigger for the same period is dropped. Without a time argument, the trigger runs the period that contains the current time. Pass the scheduled time to run a period that was missed
+- A systemd timer fires anywhere within `AccuracySec` (1 minute by default) after its calendar time. A task with a one-minute period can therefore fire in the next period and skip one. Set `AccuracySec` to a second:
 
   ```ini
   [Timer]
