@@ -11,6 +11,7 @@ Go library for long-running jobs and event handlers on a message queue, with job
 - `pkg/gobworker` imports only `internal/worker` and the standard library.
 - `pkg/<driver>` imports only `internal/<driver>` of the same name, `pkg/gobworker`, the standard library and external modules. Tests under `pkg/` may also import other `pkg/` packages.
 - Nothing under `internal/` imports `pkg/`.
+- depguard checks the import rules above from `.golangci.yaml`. Change both together.
 - `pkg/` holds only type aliases, constants, variables and functions that call `internal/` in one statement: no logic. Export there only what callers need, plus the types that appear in those declarations.
 - An alias exposes every exported method and field of its type, so methods callers don't need stay unexported in `internal/`. Drivers reach such behavior through package functions of `internal/worker` that `pkg/` does not forward.
 - `internal/worker` and `pkg/gobworker` do not import AWS modules. Queue limits (delay, visibility, receive wait, receives) and protection limits come from the drivers through `Queue.Limits` and `Protector.Limits`, not from constants in `internal/worker`.

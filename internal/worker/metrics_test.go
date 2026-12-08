@@ -36,7 +36,11 @@ func histogram(t *testing.T, reader *sdkmetric.ManualReader, name string) []poin
 			if m.Name != name {
 				continue
 			}
-			for _, dp := range m.Data.(metricdata.Histogram[float64]).DataPoints {
+			h, ok := m.Data.(metricdata.Histogram[float64])
+			if !ok {
+				t.Fatalf("%s data = %T, want a float64 histogram", name, m.Data)
+			}
+			for _, dp := range h.DataPoints {
 				p := point{attrs: map[string]string{}, count: dp.Count, sum: dp.Sum, bounds: dp.Bounds, unit: m.Unit}
 				for _, kv := range dp.Attributes.ToSlice() {
 					p.attrs[string(kv.Key)] = kv.Value.String()

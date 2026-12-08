@@ -96,36 +96,15 @@ func New[M Message](d Deps[M]) (*Loop[M], error) {
 	if err := opts.validate(); err != nil {
 		return nil, err
 	}
-	// Copies keep a caller's later change to the slices from reaching Run.
-	d.Queues = slices.Clone(d.Queues)
-	for i := range d.Queues {
-		d.Queues[i].Registries = slices.Clone(d.Queues[i].Registries)
-		d.Queues[i].Parts = slices.Clone(d.Queues[i].Parts)
-		for j := range d.Queues[i].Parts {
-			p := &d.Queues[i].Parts[j]
-			p.Jobs, p.Schedules = slices.Clone(p.Jobs), slices.Clone(p.Schedules)
-		}
-	}
+	d.Queues = cloneQueues(d.Queues)
 	cfg := config[M]{Queues: d.Queues}
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 	n := newNames(opts.Prefix)
-	mp := d.MeterProvider
-	if mp == nil {
-		mp = otel.GetMeterProvider()
-	}
-	tp := d.TracerProvider
-	if tp == nil {
-		tp = otel.GetTracerProvider()
-	}
-	ins, err := newInstruments(mp.Meter(instrumentationName), n, opts.Semconv)
+	ins, err := newInstruments(orMeterProvider(d.MeterProvider).Meter(instrumentationName), n, opts.Semconv)
 	if err != nil {
 		return nil, err
-	}
-	r := d.Rand
-	if r == nil {
-		r = rand.Float64
 	}
 	var minProtect, maxProtect time.Duration
 	if d.Protector != nil {
@@ -151,10 +130,10 @@ func New[M Message](d Deps[M]) (*Loop[M], error) {
 		protection:  protection[M]{holds: map[*jobRun[M]]time.Time{}},
 		now:         now,
 		logger:      logger,
-		rand:        r,
+		rand:        orRand(d.Rand),
 		opts:        opts,
 		names:       n,
-		tracer:      tp.Tracer(instrumentationName),
+		tracer:      orTracerProvider(d.TracerProvider).Tracer(instrumentationName),
 		instruments: ins,
 	}
 	l.routes = routes
@@ -342,6 +321,41 @@ func orLogger(l *slog.Logger) *slog.Logger {
 		return slog.Default()
 	}
 	return l
+}
+
+func orMeterProvider(p metric.MeterProvider) metric.MeterProvider {
+	if p == nil {
+		return otel.GetMeterProvider()
+	}
+	return p
+}
+
+func orTracerProvider(p trace.TracerProvider) trace.TracerProvider {
+	if p == nil {
+		return otel.GetTracerProvider()
+	}
+	return p
+}
+
+func orRand(r func() float64) func() float64 {
+	if r == nil {
+		return rand.Float64
+	}
+	return r
+}
+
+// cloneQueues keeps a caller's later change to the slices from reaching Run.
+func cloneQueues[M Message](queues []QueueConfig[M]) []QueueConfig[M] {
+	queues = slices.Clone(queues)
+	for i := range queues {
+		queues[i].Registries = slices.Clone(queues[i].Registries)
+		queues[i].Parts = slices.Clone(queues[i].Parts)
+		for j := range queues[i].Parts {
+			p := &queues[i].Parts[j]
+			p.Jobs, p.Schedules = slices.Clone(p.Jobs), slices.Clone(p.Schedules)
+		}
+	}
+	return queues
 }
 
 // Run receives until ctx is canceled. Each queue has as many workers as its concurrency, and each

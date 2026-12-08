@@ -60,7 +60,11 @@ func sum(t *testing.T, reader *sdkmetric.ManualReader, name string, by attribute
 			if m.Name != name {
 				continue
 			}
-			for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
+			data, ok := m.Data.(metricdata.Sum[int64])
+			if !ok {
+				t.Fatalf("%s data = %T, want an int64 sum", name, m.Data)
+			}
+			for _, dp := range data.DataPoints {
 				v, _ := dp.Attributes.Value(by)
 				got[v.AsString()] += dp.Value
 			}

@@ -8,9 +8,11 @@ import (
 	"github.com/sasaron/gobworker/internal/worker"
 )
 
-const limit = 3
-const body = "body-1"
-const wait = time.Second
+const (
+	limit = 3
+	body  = "body-1"
+	wait  = time.Second
+)
 
 type fixture struct {
 	t     *testing.T

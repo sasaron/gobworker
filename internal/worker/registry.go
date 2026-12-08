@@ -262,7 +262,8 @@ func triggerSpec[M Message](p Period, s scheduledFunc, o Options, rc RunCodec[M]
 	if lease == 0 {
 		lease = o.Lease
 	}
-	return Spec[M]{Protect: protect, Timeout: protect, Lease: lease, MaxErrors: o.MaxErrors, Backoff: o.Backoff,
+	return Spec[M]{
+		Protect: protect, Timeout: protect, Lease: lease, MaxErrors: o.MaxErrors, Backoff: o.Backoff,
 		Handler: func(ctx context.Context, t *Task[M]) error {
 			v, err := rc.ScheduledAt(t.Message)
 			if err != nil {
@@ -287,5 +288,6 @@ func triggerSpec[M Message](p Period, s scheduledFunc, o Options, rc RunCodec[M]
 			}
 			logger.InfoContext(ctx, "finished scheduled task", "schedule", p.Name, "scheduled_at", o.format(at))
 			return nil
-		}}
+		},
+	}
 }

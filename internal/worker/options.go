@@ -51,7 +51,7 @@ type Options struct {
 }
 
 // withDefaults fills zero fields with the library defaults.
-func (o Options) withDefaults() Options {
+func (o Options) withDefaults() Options { //nolint:cyclop // one independent check per field
 	if o.Lease == 0 {
 		o.Lease = DefaultLease
 	}
@@ -183,7 +183,7 @@ func (p Period) validate() error {
 func (o Options) floor(p Period, t time.Time) time.Time {
 	t = t.In(o.Location)
 	midnight := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, o.Location)
-	return midnight.Add(t.Sub(midnight) / p.Every * p.Every)
+	return midnight.Add(t.Sub(midnight).Truncate(p.Every))
 }
 
 // parse reads a scheduled time in o.TimeLayout and rejects one off the period boundaries.
