@@ -25,18 +25,56 @@ linters:
     - nolintlint
     - cyclop
     - depguard
+    - forbidigo
+    - gocyclo
+    - inamedparam
+    - intrange
+    - testpackage
   settings:
     sloglint:
       static-msg: true
       key-naming-case: snake
       context: scope
+      no-global: all
+      msg-style: lowercased
     errcheck:
       check-type-assertions: true
     staticcheck:
       checks:
         - all
-        # The AWS SDK names methods such as GetQueueUrl, and the fakes implement them.
-        - -ST1003
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - style
+        - performance
+        - experimental
+        - opinionated
+      disabled-checks:
+        - hugeParam
+        - unnamedResult
+    spancheck:
+      checks:
+        - end
+        - record-error
+        - set-status
+    exhaustive:
+      check:
+        - switch
+        - mapliteral
+    misspell:
+      locale: US
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: ^time\.Sleep$
+          msg: wait on testing/synctest or a fake clock
+    # pkg/ holds no logic: a function there has no branch.
+    gocyclo:
+      min-complexity: 1
     nolintlint:
       require-explanation: true
       require-specific: true
@@ -208,15 +246,26 @@ linters:
             - github.com/sasaron/gobworker/internal/sqsqueue$
   exclusions:
     rules:
+      - path-except: ^pkg/
+        linters:
+          - gocyclo
       - path: _test\.go
         linters:
-          - cyclop
+          - gocyclo
+      # The AWS SDK names the method GetQueueUrl, and the fakes implement it.
+      - linters:
+          - staticcheck
+        text: "ST1003: method GetQueueUrl "
 
 formatters:
   enable:
     - gofumpt
     - goimports
   settings:
+    gofumpt:
+      extra:
+        group-params: true
+        clothe-returns: true
     goimports:
       local-prefixes:
         - github.com/sasaron/gobworker
