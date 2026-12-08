@@ -3,11 +3,12 @@
 package storetest
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"iter"
-	"math/rand/v2"
 	"slices"
 	"testing"
 	"time"
@@ -61,7 +62,7 @@ var Zone = time.FixedZone("UTC+9", 9*60*60)
 var t0 = time.Date(2026, 9, 21, 10, 0, 0, 0, Zone)
 
 // RandomID keeps cases apart in a shared table.
-func RandomID() string { return fmt.Sprintf("%016x", rand.Uint64()) } //nolint:gosec // IDs only need to differ between cases
+func RandomID() string { return rand.Text() }
 
 // NewMsg returns a message in its own partition.
 func NewMsg() Msg {
@@ -139,7 +140,7 @@ func takeOnce(f *fixture) {
 		t.Fatalf("second Take() error = %v, want ErrExists", err)
 	}
 	got := f.get(m)
-	if got.Message.Kind != m.Kind || got.Message.Actor != m.Actor || string(got.Message.Payload) != string(m.Payload) || got.Service != service ||
+	if got.Message.Kind != m.Kind || got.Message.Actor != m.Actor || !bytes.Equal(got.Message.Payload, m.Payload) || got.Service != service ||
 		got.Status != worker.StatusRunning || got.Attempt != 1 || got.Failures != 0 {
 		t.Errorf("item = %+v", got)
 	}
@@ -194,7 +195,7 @@ func retakeAfterExpiredLease(f *fixture) {
 	if it2.Attempt != 2 || it2.Failures != 1 || !it2.LeaseUntil.Equal(after.Add(lease)) || it2.Status != worker.StatusRunning {
 		t.Errorf("taken over item = %+v", it2)
 	}
-	if _, err := f.store.Retake(t.Context(), it, true, worker.DefaultMaxErrors, lease, after.Add(lease+time.Second)); !errors.Is(err, worker.ErrConflict) {
+	if _, err = f.store.Retake(t.Context(), it, true, worker.DefaultMaxErrors, lease, after.Add(lease+time.Second)); !errors.Is(err, worker.ErrConflict) {
 		t.Errorf("Retake() from a stale read error = %v, want ErrConflict", err)
 	}
 	it3, err := f.store.Retake(t.Context(), it2, false, worker.DefaultMaxErrors, lease, after.Add(lease+time.Second))
@@ -330,7 +331,7 @@ func failPermanent(f *fixture) {
 
 	canceling := NewMsg()
 	it = f.take(canceling, t0)
-	if _, err := f.store.Cancel(t.Context(), canceling.Tenant, canceling.ID, t0); err != nil {
+	if _, err = f.store.Cancel(t.Context(), canceling.Tenant, canceling.ID, t0); err != nil {
 		t.Fatalf("Cancel() error = %v", err)
 	}
 	got, err = f.store.Fail(t.Context(), worker.ClaimOf(it), "unreadable", true, worker.DefaultMaxErrors, at)
@@ -363,7 +364,7 @@ func finalizingFailAndRetake(f *fixture) {
 	if retaken.Status != worker.StatusRunning || retaken.Attempt != 2 || retaken.Failures != 1 {
 		t.Errorf("retaken item = %+v", retaken)
 	}
-	if err := f.store.Finalize(t.Context(), worker.ClaimOf(retaken), lease, at.Add(time.Minute)); err != nil {
+	if err = f.store.Finalize(t.Context(), worker.ClaimOf(retaken), lease, at.Add(time.Minute)); err != nil {
 		t.Fatalf("Finalize() after retake error = %v", err)
 	}
 	got, err = f.store.Fail(t.Context(), worker.ClaimOf(retaken), "unreadable", true, worker.DefaultMaxErrors, at.Add(time.Minute))
@@ -588,7 +589,7 @@ func failedListsEveryWay(f *fixture) {
 	if err != nil {
 		t.Fatalf("Take() error = %v", err)
 	}
-	if _, err := f.store.Fail(t.Context(), worker.ClaimOf(it), "broken", false, 1, t0.Add(2*time.Minute)); err != nil {
+	if _, err = f.store.Fail(t.Context(), worker.ClaimOf(it), "broken", false, 1, t0.Add(2*time.Minute)); err != nil {
 		t.Fatalf("Fail() at the limit error = %v", err)
 	}
 

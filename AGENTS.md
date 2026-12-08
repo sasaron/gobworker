@@ -17,7 +17,7 @@ Go library for long-running jobs and event handlers on a message queue, with job
 - `internal/worker` and `pkg/gobworker` do not import AWS modules. Queue limits (delay, visibility, receive wait, receives) and protection limits come from the drivers through `Queue.Limits` and `Protector.Limits`, not from constants in `internal/worker`.
 - What users and their dashboards read is fixed by tests with literal values: DynamoDB attribute names and time strings, telemetry names and values, log keys. Changing one is a breaking change. The names `Options.Semconv` adds follow the release of the OpenTelemetry semantic conventions the README names; moving to a newer release changes them and goes in the release notes.
 - Tests follow https://github.com/mavka-ai/unit-tests-skills: one behavior per test, names `TestUnit_Condition_Outcome`, literal expected values, public API first.
-- Tests do not call `time.Sleep`. Use `testing/synctest` or a fake clock. No tests that race goroutines against each other.
+- Tests wait for a call a fake sees, not for a duration. Where only time passing shows the behavior, they wait on the clock of `testing/synctest`; no test sleeps for real. No tests that race goroutines against each other.
 - Integration tests against DynamoDB and SQS skip unless `GOBWORKER_AWS_ENDPOINT` is set.
 - Package names are short lowercase nouns. Identifiers do not repeat the package name.
 - Code, comments, errors and logs are in English. Comments only say why, in one line, when the code can't.

@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"time"
 
@@ -191,5 +192,5 @@ func seconds(d time.Duration) int32 {
 	if d <= 0 {
 		return 0
 	}
-	return int32((d + time.Second - 1) / time.Second) //nolint:gosec // callers pass at most MaxVisibility
+	return int32(min((d+time.Second-1)/time.Second, math.MaxInt32))
 }

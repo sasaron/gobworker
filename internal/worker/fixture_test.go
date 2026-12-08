@@ -70,13 +70,33 @@ type store struct {
 	mu    sync.Mutex
 	calls []string
 	fail  map[string]error
+	gets  int
+	await map[int]chan struct{}
 }
 
 func (s *store) record(op string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, op)
+	if op == "get" {
+		s.gets++
+		if ch, ok := s.await[s.gets]; ok {
+			close(ch)
+		}
+	}
 	return s.fail[op]
+}
+
+// awaitGets blocks until the item is read n more times; a heartbeat reads it once.
+func (s *store) awaitGets(n int) {
+	s.mu.Lock()
+	ch := make(chan struct{})
+	if s.await == nil {
+		s.await = map[int]chan struct{}{}
+	}
+	s.await[s.gets+n] = ch
+	s.mu.Unlock()
+	<-ch
 }
 
 func (s *store) Take(ctx context.Context, svc string, m msg, lease time.Duration, now time.Time) (worker.Item[msg], error) {

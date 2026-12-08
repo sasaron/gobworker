@@ -75,7 +75,7 @@ func TestLoop_JobOnMemoryDrivers_Succeeds(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := loop.Once(t.Context()); err != nil {
+	if err = loop.Once(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 
