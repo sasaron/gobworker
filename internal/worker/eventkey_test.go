@@ -6,7 +6,6 @@ import (
 	"github.com/sasaron/gobworker/internal/worker"
 )
 
-// orderEvent is an application's own event value.
 type orderEvent struct{ source, id string }
 
 func (e orderEvent) EventSource() string { return e.source }
@@ -53,7 +52,6 @@ func TestEventKey_OtherSubscriber_OtherKey(t *testing.T) {
 	}
 }
 
-// The same bytes split at another place must not give the same key.
 func TestEventKey_BoundaryBetweenSourceAndIDMoved_OtherKey(t *testing.T) {
 	first, _, err1 := worker.EventKey(orderEvent{"ab", "c"}, "billing")
 	second, _, err2 := worker.EventKey(orderEvent{"a", "bc"}, "billing")
@@ -116,7 +114,6 @@ func TestEventKey_ValueNotIdentified_NotOKWithoutError(t *testing.T) {
 	}
 }
 
-// An empty subscriber is not reported for a value the application keys itself.
 func TestEventKey_ValueNotIdentifiedAndNoSubscriber_NotOKWithoutError(t *testing.T) {
 	got, ok, err := worker.EventKey("order 42 created", "")
 

@@ -1,6 +1,4 @@
-// Package cloudevent writes and reads events in the JSON format of CloudEvents 1.0. The loop does
-// not need it: a Codec calls it when publisher and subscribers agree on this format. Its Event is
-// one worker.Identified among others, so a subscriber derives its key with worker.EventKey.
+// Package cloudevent writes and reads events in the JSON format of CloudEvents 1.0.
 package cloudevent
 
 import (
@@ -28,8 +26,7 @@ type Event struct {
 	Type string
 	// DataContentType is the media type of Data. Empty means application/json.
 	DataContentType string
-	// Data is the data member as it stands in the body, nil without one. Under a DataContentType
-	// that is not JSON, it is a JSON string holding the content.
+	// Data is the data member of the body. Under a non-JSON DataContentType it is a JSON string.
 	Data json.RawMessage
 }
 
@@ -51,9 +48,7 @@ type body struct {
 	Data            json.RawMessage `json:"data,omitempty"`
 }
 
-// Encode writes e as a structured-mode queue body. It rejects an empty ID, Source or Type, a
-// control character or noncharacter in one of them, a DataContentType that is not a media type,
-// and Data that is not JSON or, under a DataContentType that is not JSON, not a JSON string.
+// Encode writes e as a queue body, and rejects an Event that the JSON event format does not allow.
 func Encode(e Event) ([]byte, error) {
 	for _, a := range [...]struct{ name, value string }{{"id", e.ID}, {"source", e.Source}, {"type", e.Type}} {
 		if a.value == "" {
@@ -76,7 +71,7 @@ func Encode(e Event) ([]byte, error) {
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }
 
-// allowed reports whether s is a CloudEvents String: no control character and no noncharacter.
+// The CloudEvents String type excludes control characters and noncharacters.
 func allowed(s string) bool {
 	if !utf8.ValidString(s) {
 		return false
@@ -112,16 +107,7 @@ func checkData(e Event) error {
 	return nil
 }
 
-// Decode reads a structured-mode queue body for Codec.Decode. The envelope is an event with the
-// id as ID, the type as Type and as Key, and the Event as Value, which EventKey takes in a
-// subscriber. A caller that routes by source sets its own Key.
-//
-// The error wraps ErrUnreadable for a body that is not a CloudEvent of version 1.0: one that is
-// not a JSON object, or whose specversion is absent, null, not a string or not "1.0". A job body
-// passed by mistake and an Amazon SNS notification are among these, and the loop keeps them. It
-// also wraps ErrUnreadable for binary data (data_base64), which Event does not hold. For a body
-// with specversion "1.0" it wraps ErrInvalid when the id, source or type is absent, null, empty
-// or not a string. With either error the envelope still has the ID and Type that were read.
+// Decode reads a queue body for Codec.Decode; its error wraps ErrUnreadable or ErrInvalid.
 func Decode[M worker.Message](body []byte) (worker.Envelope[M], error) {
 	e, err := parse(body)
 	if err != nil {
@@ -170,7 +156,7 @@ func parse(body []byte) (Event, error) {
 	return e, nil
 }
 
-// attribute reads a string attribute. A null is an unset attribute, as the JSON format says.
+// A null is an unset attribute, as the JSON format says.
 func attribute(members map[string]json.RawMessage, name string, required bool) (string, error) {
 	var s *string
 	if raw, ok := members[name]; ok {

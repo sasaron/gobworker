@@ -293,7 +293,6 @@ func TestDecode_InvalidEvent_EnvelopeKeepsIDAndType(t *testing.T) {
 	}
 }
 
-// With raw message delivery off, Amazon SNS wraps the published body in a notification like this.
 func TestDecode_SNSNotification_Unreadable(t *testing.T) {
 	_, err := cloudevent.Decode[msg]([]byte(`{
 		"Type" : "Notification",

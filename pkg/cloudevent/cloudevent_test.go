@@ -17,7 +17,6 @@ type msg struct{}
 
 func (msg) JobRef() gobworker.Ref { return gobworker.Ref{} }
 
-// codec reads every body as a CloudEvent.
 type codec struct{}
 
 func (codec) Decode(body []byte) (gobworker.Envelope[msg], error) {
@@ -30,7 +29,6 @@ func (codec) Context(ctx context.Context, _ msg) context.Context { return ctx }
 
 func (codec) Attributes(msg) []attribute.KeyValue { return nil }
 
-// A subscriber derives its key from the event a publisher encoded, through the public packages.
 func TestHandleEvent_EncodedEvent_SubscriberDerivesItsKey(t *testing.T) {
 	body, err := cloudevent.Encode(cloudevent.Event{
 		ID: "order-42-created", Source: "/orders", Type: "com.example.order.created", Data: json.RawMessage(`{"order":42}`),
@@ -61,7 +59,6 @@ func TestHandleEvent_EncodedEvent_SubscriberDerivesItsKey(t *testing.T) {
 	}
 }
 
-// A body without a required attribute is one the loop would count and delete.
 func TestHandleEvent_EventWithoutSource_Invalid(t *testing.T) {
 	reg := gobworker.NewRegistry[msg]()
 
