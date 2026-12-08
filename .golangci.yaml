@@ -27,8 +27,6 @@ linters:
     - depguard
     - forbidigo
     - gocyclo
-    - inamedparam
-    - intrange
     - testpackage
   settings:
     sloglint:

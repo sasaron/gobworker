@@ -175,7 +175,7 @@ func validName(v string) bool {
 	if v == "" {
 		return false
 	}
-	for i := range len(v) {
+	for i := 0; i < len(v); i++ {
 		c := v[i]
 		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
 			return false
