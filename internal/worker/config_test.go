@@ -472,7 +472,7 @@ func TestRun_JobKindAddedAfterNew_Rejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.reg.AddJob("export", worker.Spec[msg]{Handler: complete}); err != nil {
+	if err = f.reg.AddJob("export", worker.Spec[msg]{Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
 	err = worker.Start(t.Context(), l)
@@ -488,7 +488,7 @@ func TestRun_UnitKindOnNoQueueAddedAfterNew_Rejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.reg.AddScheduledJobs("hourly", "nowhere", func(context.Context, time.Time) ([]worker.Unit[msg], error) { return nil, nil }); err != nil {
+	if err = f.reg.AddScheduledJobs("hourly", "nowhere", func(context.Context, time.Time) ([]worker.Unit[msg], error) { return nil, nil }); err != nil {
 		t.Fatal(err)
 	}
 	err = worker.Start(t.Context(), l)

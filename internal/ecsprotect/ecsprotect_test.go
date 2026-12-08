@@ -16,14 +16,14 @@ import (
 var _ worker.Protector = (*ecsprotect.Protection)(nil)
 
 // agent stands in for the ECS agent: it records the request body and answers enabled.
-func agent(t *testing.T, enabled bool, got *map[string]any) *httptest.Server {
+func agent(t *testing.T, enabled bool, got map[string]any) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPut || r.URL.Path != "/task-protection/v1/state" {
 			t.Errorf("request = %s %s, want PUT /task-protection/v1/state", r.Method, r.URL.Path)
 		}
 		b, _ := io.ReadAll(r.Body)
-		if err := json.Unmarshal(b, got); err != nil {
+		if err := json.Unmarshal(b, &got); err != nil {
 			t.Errorf("can't read the request body: %v", err)
 		}
 		_, _ = fmt.Fprintf(w, `{"protection":{"ProtectionEnabled":%t}}`, enabled)
@@ -39,8 +39,8 @@ func TestProtection_Protect(t *testing.T) {
 		"not enabled": {false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			var got map[string]any
-			srv := agent(t, tt.enabled, &got)
+			got := map[string]any{}
+			srv := agent(t, tt.enabled, got)
 			err := ecsprotect.New(srv.URL).Protect(t.Context(), 90*time.Second)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Protect() error = %v, wantErr %t", err, tt.wantErr)
@@ -59,8 +59,8 @@ func TestProtection_Unprotect(t *testing.T) {
 		"not disabled": {true, true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			var got map[string]any
-			srv := agent(t, tt.enabled, &got)
+			got := map[string]any{}
+			srv := agent(t, tt.enabled, got)
 			err := ecsprotect.New(srv.URL).Unprotect(t.Context())
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Unprotect() error = %v, wantErr %t", err, tt.wantErr)

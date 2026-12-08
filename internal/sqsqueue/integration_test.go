@@ -2,8 +2,8 @@ package sqsqueue_test
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
-	"math/rand/v2"
 	"os"
 	"testing"
 	"time"
@@ -47,7 +47,7 @@ func newQueueWithLimit(t *testing.T, maxReceives int) (q, dead *sqsqueue.Queue) 
 		})
 		return *out.QueueUrl
 	}
-	name := fmt.Sprintf("gobworker-test-%016x", rand.Uint64()) //nolint:gosec // names only need to differ between tests
+	name := "gobworker-test-" + rand.Text()
 	attributes := map[string]string{"VisibilityTimeout": "30"}
 	if maxReceives > 0 {
 		deadURL := create(name+"-dead", nil)
@@ -127,7 +127,7 @@ func TestQueue_Requeue_Integration(t *testing.T) {
 	if err := q.Requeue(t.Context(), r, delay); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := receive(t, q, time.Second); ok {
+	if _, ok = receive(t, q, time.Second); ok {
 		t.Fatal("received during the delay")
 	}
 	again, ok := receive(t, q, 5*time.Second)

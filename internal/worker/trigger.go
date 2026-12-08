@@ -52,26 +52,9 @@ func trigger[M Message](ctx context.Context, args []string, e triggerEnv[M]) err
 	now := e.Now()
 	at := opts.floor(p, now)
 	if req.at != "" {
-		given, err := opts.parse(p, req.at)
-		if err != nil {
+		if at, err = givenTime(ctx, e, p, req, at, now); err != nil {
 			return err
 		}
-		if given.After(at) {
-			return fmt.Errorf("gobworker: scheduled time %s has not come", req.at)
-		}
-		// Past the retention the item is gone, and a finished run would run again.
-		if given.Before(now.Add(-opts.Retention)) {
-			return fmt.Errorf("gobworker: scheduled time %s is older than the item retention %v", req.at, opts.Retention)
-		}
-		if req.attempt > 0 {
-			if err := checkRetryable(ctx, e, opts, p, given, req.attempt, now); err != nil {
-				return err
-			}
-		}
-		if err := checkNotFinished(ctx, e, opts, p, given, req.attempt); err != nil {
-			return err
-		}
-		at = given
 	}
 	m, err := triggerMessage(e, opts, p.Name, at, req.attempt)
 	if err != nil {
@@ -84,6 +67,30 @@ func trigger[M Message](ctx context.Context, args []string, e triggerEnv[M]) err
 	e.Logger.InfoContext(ctx, "sent scheduled task", "schedule", p.Name, "scheduled_at", opts.format(at),
 		"attempt", req.attempt, "job_id", ref.ID)
 	return nil
+}
+
+func givenTime[M Message](ctx context.Context, e triggerEnv[M], p Period, req triggerRequest, latest, now time.Time) (time.Time, error) {
+	opts := e.Options
+	given, err := opts.parse(p, req.at)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if given.After(latest) {
+		return time.Time{}, fmt.Errorf("gobworker: scheduled time %s has not come", req.at)
+	}
+	// Past the retention the item is gone, and a finished run would run again.
+	if given.Before(now.Add(-opts.Retention)) {
+		return time.Time{}, fmt.Errorf("gobworker: scheduled time %s is older than the item retention %v", req.at, opts.Retention)
+	}
+	if req.attempt > 0 {
+		if err := checkRetryable(ctx, e, opts, p, given, req.attempt, now); err != nil {
+			return time.Time{}, err
+		}
+	}
+	if err := checkNotFinished(ctx, e, opts, p, given, req.attempt); err != nil {
+		return time.Time{}, err
+	}
+	return given, nil
 }
 
 func triggerMessage[M Message](e triggerEnv[M], opts Options, name string, at time.Time, attempt int) (M, error) {

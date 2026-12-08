@@ -138,7 +138,7 @@ func TestTask_Parallel_RunsAllWithinLimit(t *testing.T) {
 			n := running.Add(1)
 			for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
 			}
-			time.Sleep(time.Second)
+			<-time.After(time.Second)
 			running.Add(-1)
 			return nil
 		}, func(_ context.Context, n int) error {

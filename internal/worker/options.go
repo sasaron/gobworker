@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -51,55 +52,25 @@ type Options struct {
 }
 
 // withDefaults fills zero fields with the library defaults.
-func (o Options) withDefaults() Options { //nolint:cyclop // one independent check per field
-	if o.Lease == 0 {
-		o.Lease = DefaultLease
-	}
-	if o.Timeout == 0 {
-		o.Timeout = DefaultTimeout
-	}
-	if o.MaxErrors == 0 {
-		o.MaxErrors = DefaultMaxErrors
-	}
+func (o Options) withDefaults() Options {
+	o.Lease = cmp.Or(o.Lease, DefaultLease)
+	o.Timeout = cmp.Or(o.Timeout, DefaultTimeout)
+	o.MaxErrors = cmp.Or(o.MaxErrors, DefaultMaxErrors)
 	if len(o.Backoff) == 0 {
 		o.Backoff = slices.Clone(DefaultBackoff)
 	}
-	if o.Retention == 0 {
-		o.Retention = DefaultRetention
-	}
-	if o.RetryWindow == 0 {
-		o.RetryWindow = DefaultRetryWindow
-	}
-	if o.Heartbeat == 0 {
-		o.Heartbeat = DefaultHeartbeat
-	}
-	if o.RedeliveryBase == 0 {
-		o.RedeliveryBase = DefaultRedeliveryBase
-	}
-	if o.RedeliveryMax == 0 {
-		o.RedeliveryMax = DefaultRedeliveryMax
-	}
-	if o.ReceiveWait == 0 {
-		o.ReceiveWait = DefaultReceiveWait
-	}
-	if o.ReceiveRetry == 0 {
-		o.ReceiveRetry = DefaultReceiveRetry
-	}
-	if o.CallTimeout == 0 {
-		o.CallTimeout = DefaultCallTimeout
-	}
-	if o.Location == nil {
-		o.Location = time.UTC
-	}
-	if o.TimeLayout == "" {
-		o.TimeLayout = DefaultTimeLayout
-	}
-	if o.Prefix == "" {
-		o.Prefix = DefaultPrefix
-	}
-	if o.TriggerPrefix == "" {
-		o.TriggerPrefix = DefaultTriggerPrefix
-	}
+	o.Retention = cmp.Or(o.Retention, DefaultRetention)
+	o.RetryWindow = cmp.Or(o.RetryWindow, DefaultRetryWindow)
+	o.Heartbeat = cmp.Or(o.Heartbeat, DefaultHeartbeat)
+	o.RedeliveryBase = cmp.Or(o.RedeliveryBase, DefaultRedeliveryBase)
+	o.RedeliveryMax = cmp.Or(o.RedeliveryMax, DefaultRedeliveryMax)
+	o.ReceiveWait = cmp.Or(o.ReceiveWait, DefaultReceiveWait)
+	o.ReceiveRetry = cmp.Or(o.ReceiveRetry, DefaultReceiveRetry)
+	o.CallTimeout = cmp.Or(o.CallTimeout, DefaultCallTimeout)
+	o.Location = cmp.Or(o.Location, time.UTC)
+	o.TimeLayout = cmp.Or(o.TimeLayout, DefaultTimeLayout)
+	o.Prefix = cmp.Or(o.Prefix, DefaultPrefix)
+	o.TriggerPrefix = cmp.Or(o.TriggerPrefix, DefaultTriggerPrefix)
 	return o
 }
 
@@ -204,7 +175,7 @@ func validName(v string) bool {
 	if v == "" {
 		return false
 	}
-	for i := 0; i < len(v); i++ {
+	for i := range len(v) {
 		c := v[i]
 		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
 			return false

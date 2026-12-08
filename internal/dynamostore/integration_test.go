@@ -91,13 +91,13 @@ func TestTable_ExpiresAt_Integration(t *testing.T) {
 	now := time.Date(2026, 9, 21, 10, 0, 0, 0, storetest.Zone)
 	m := storetest.NewMsg()
 	raw := func() map[string]types.AttributeValue {
-		out, err := api.GetItem(t.Context(), &dynamodb.GetItemInput{
+		out, getErr := api.GetItem(t.Context(), &dynamodb.GetItemInput{
 			TableName:      aws.String(name),
 			Key:            map[string]types.AttributeValue{"pk": s(m.Tenant + "#JOB#" + m.ID), "sk": s("JOB")},
 			ConsistentRead: aws.Bool(true),
 		})
-		if err != nil {
-			t.Fatalf("GetItem() error = %v", err)
+		if getErr != nil {
+			t.Fatalf("GetItem() error = %v", getErr)
 		}
 		return out.Item
 	}
