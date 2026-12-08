@@ -4,7 +4,7 @@ A `gobworker.Protector` that sets Amazon ECS task scale-in protection through th
 
 - `FromEnv` reads `ECS_AGENT_URI` and reports false outside ECS
 - Protection works only for tasks started by an ECS service
-- The task role needs `ecs:GetTaskProtection` and `ecs:UpdateTaskProtection`. When the agent refuses a call, the loop logs a warning and the job runs unprotected
+- The task role needs `ecs:GetTaskProtection` and `ecs:UpdateTaskProtection`. When the agent refuses to set the protection, the loop logs a warning and the job runs unprotected
 
 ## What protection does not stop
 
