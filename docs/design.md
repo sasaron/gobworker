@@ -21,7 +21,7 @@ Out of scope:
 - Stores other than DynamoDB, and queues other than SQS, beyond the in-memory drivers
 - Stopping a handler that runs past its timeout
 - A forced stop: releasing a running job and returning once a stop deadline passes
-- Listing items stuck without a message, and listing failed jobs
+- Listing items stuck without a message, and listing running jobs
 - Continuing the sender's trace
 - Uniqueness by arguments and period at send time
 - Priorities, rate limits, batch completion and workflows
@@ -113,6 +113,8 @@ A short task, registered with `AddScheduledFunc`, runs inside the trigger job. I
 
 `dynamostore` keeps one item per job at `pk = <partition>#JOB#<job ID>` and `sk = JOB`. Library attributes are fixed names; The meta that `ItemCodec.Fields` returns adds string attributes and is rejected if a key collides with them. Times use `2006-01-02T15:04:05.000000Z07:00` in `Options.Location`, which sorts as a string when the offset is fixed. Terminal writes set `expires_at` to the end time plus `Retention` for DynamoDB TTL.
 
+The three writes that fail a job (a permanent failure, a failure at the limit, a takeover at the limit) also copy `service` into `failed_in`. A global secondary index on `failed_in` and `finished_at` then holds failed items alone, and `Failed` queries it for one service, newest first. The index trails the table and projects keys only, so `Failed` reads each job back with a consistent read and leaves out one that is gone or no longer failed. `Failed` is a method of the store drivers, as `Cancel` is, and not of `Store`: the loop does not call it, and a caller's own store need not have it. `storetest` fixes its behavior for `memstore` and `dynamostore`.
+
 ### Telemetry
 
 Names start with `Options.Prefix`. `<prefix>.worker.queue` and the `queue` log key carry the configured queue name. `<prefix>.job.lease_expired` and `<prefix>.job.overdue` are booleans set to `true`, `<prefix>.job.status` is the terminal status, `<prefix>.worker.outcome` is one of the four outcomes, and `<prefix>.worker.receive_count` is an integer. Log filters and alarms read these values, so tests fix them.
@@ -128,6 +130,9 @@ Each received message is one `worker.handle` span and one record of `<prefix>.wo
 - One driver interface covering both the queue and the store. Rejected because they fail independently and are replaced independently; the in-memory drivers also test them separately.
 - Replacing the library's own telemetry names with the OpenTelemetry messaging conventions. Rejected because those conventions are in development and renamed `messaging.system` between two releases, so they cannot be the contract dashboards rely on. `Options.Semconv` adds them beside the library's names, written out at one release; only the handle span, which can have one name, is renamed.
 - Reading `OTEL_SEMCONV_STABILITY_OPT_IN`. Rejected because that variable is for instrumentations that emitted the conventions of v1.24.0 or earlier.
+- Listing failed jobs with a Scan. Rejected because it reads the whole table for a handful of items.
+- A second item per failed job, written in a transaction, as the list. Rejected because it doubles the write and adds a transactional call to the driver's API for what an index does.
+- Indexing running items too, to list them. Rejected for now because it adds an index write when a job is taken and another when it ends, for every job, and no caller needs the list.
 - Hard-coding SQS limits in the loop. Rejected so that `internal/worker` has no AWS knowledge; `Queue.Limits` and `Protector.Limits` let each driver state its bounds and `Run` checks every job kind against them.
 - Options given to `NewRegistry`. Rejected because the loop's settings, such as `Heartbeat`, are known only when the loop is built, and two sources of options could disagree.
 - Publishing the backoff and redelivery calculations and the trigger handler. Rejected because `Loop.Once` shows their effects on the queue, which is what callers rely on; the formulas stay free to change.
