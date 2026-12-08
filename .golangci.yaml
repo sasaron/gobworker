@@ -19,8 +19,204 @@ linters:
     - wastedassign
     - sloglint
     - thelper
+    - usestdlibvars
+    - durationcheck
+    - spancheck
+    - nolintlint
+    - cyclop
+    - depguard
   settings:
     sloglint:
       static-msg: true
       key-naming-case: snake
       context: scope
+    errcheck:
+      check-type-assertions: true
+    staticcheck:
+      checks:
+        - all
+        # The AWS SDK names methods such as GetQueueUrl, and the fakes implement them.
+        - -ST1003
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    cyclop:
+      max-complexity: 15
+    # The import rules of AGENTS.md.
+    depguard:
+      rules:
+        worker:
+          list-mode: lax
+          files:
+            - "**/internal/worker/*.go"
+            - "!$test"
+          deny:
+            - pkg: github.com/aws
+              desc: internal/worker does not import AWS modules
+            - pkg: github.com/sasaron/gobworker/
+              desc: internal/worker imports no other package of this module
+        worker-tests:
+          list-mode: lax
+          files:
+            - "**/internal/worker/*_test.go"
+          deny:
+            - pkg: github.com/aws
+              desc: internal/worker does not import AWS modules
+            - pkg: github.com/sasaron/gobworker/pkg
+              desc: nothing under internal/ imports pkg/
+            - pkg: github.com/sasaron/gobworker/internal/storetest
+              desc: only driver tests import storetest
+            - pkg: github.com/sasaron/gobworker/internal/queuetest
+              desc: only driver tests import queuetest
+        drivers:
+          list-mode: lax
+          files:
+            - "**/internal/{dynamostore,ecsprotect,memqueue,memstore,queuetest,sqsqueue,storetest}/*.go"
+            - "!$test"
+          deny:
+            - pkg: github.com/sasaron/gobworker/
+              desc: a driver imports only internal/worker from this module
+          allow:
+            - github.com/sasaron/gobworker/internal/worker$
+        dynamostore-tests:
+          list-mode: lax
+          files:
+            - "**/internal/dynamostore/*_test.go"
+          deny:
+            - pkg: github.com/sasaron/gobworker/
+              desc: a driver's tests import only the driver, internal/worker and its conformance suite
+          allow:
+            - github.com/sasaron/gobworker/internal/worker$
+            - github.com/sasaron/gobworker/internal/dynamostore$
+            - github.com/sasaron/gobworker/internal/storetest$
+        ecsprotect-tests:
+          list-mode: lax
+          files:
+            - "**/internal/ecsprotect/*_test.go"
+          deny:
+            - pkg: github.com/sasaron/gobworker/
+              desc: a driver's tests import only the driver and internal/worker
+          allow:
+            - github.com/sasaron/gobworker/internal/worker$
+            - github.com/sasaron/gobworker/internal/ecsprotect$
+        memqueue-tests:
+          list-mode: lax
+          files:
+            - "**/internal/memqueue/*_test.go"
+          deny:
+            - pkg: github.com/sasaron/gobworker/
+              desc: a driver's tests import only the driver, internal/worker and its conformance suite
+          allow:
+            - github.com/sasaron/gobworker/internal/worker$
+            - github.com/sasaron/gobworker/internal/memqueue$
+            - github.com/sasaron/gobworker/internal/queuetest$
+        memstore-tests:
+          list-mode: lax
+          files:
+            - "**/internal/memstore/*_test.go"
+          deny:
+            - pkg: github.com/sasaron/gobworker/
+              desc: a driver's tests import only the driver, internal/worker and its conformance suite
+          allow:
+            - github.com/sasaron/gobworker/internal/worker$
+            - github.com/sasaron/gobworker/internal/memstore$
+            - github.com/sasaron/gobworker/internal/storetest$
+        sqsqueue-tests:
+          list-mode: lax
+          files:
+            - "**/internal/sqsqueue/*_test.go"
+          deny:
+            - pkg: github.com/sasaron/gobworker/
+              desc: a driver's tests import only the driver, internal/worker and its conformance suite
+          allow:
+            - github.com/sasaron/gobworker/internal/worker$
+            - github.com/sasaron/gobworker/internal/sqsqueue$
+            - github.com/sasaron/gobworker/internal/queuetest$
+        facade:
+          list-mode: strict
+          files:
+            - "**/pkg/gobworker/*.go"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/sasaron/gobworker/internal/worker$
+        facade-tests:
+          list-mode: lax
+          files:
+            - "**/pkg/gobworker/*_test.go"
+          deny:
+            - pkg: github.com/aws
+              desc: pkg/gobworker does not import AWS modules
+            - pkg: github.com/sasaron/gobworker/internal
+              desc: tests under pkg/ import other pkg/ packages, not internal/ ones
+          allow:
+            - github.com/sasaron/gobworker/internal/worker$
+        pkg-drivers:
+          list-mode: lax
+          files:
+            - "**/pkg/{dynamostore,ecsprotect,memqueue,memstore,sqsqueue}/*.go"
+            - "!$test"
+          deny:
+            - pkg: github.com/sasaron/gobworker/pkg
+              desc: pkg/<driver> imports only pkg/gobworker from pkg/
+          allow:
+            - github.com/sasaron/gobworker/pkg/gobworker$
+        pkg-dynamostore:
+          list-mode: lax
+          files:
+            - "**/pkg/dynamostore/*.go"
+          deny:
+            - pkg: github.com/sasaron/gobworker/internal
+              desc: pkg/<driver> imports only internal/<driver> of the same name
+          allow:
+            - github.com/sasaron/gobworker/internal/dynamostore$
+        pkg-ecsprotect:
+          list-mode: lax
+          files:
+            - "**/pkg/ecsprotect/*.go"
+          deny:
+            - pkg: github.com/sasaron/gobworker/internal
+              desc: pkg/<driver> imports only internal/<driver> of the same name
+          allow:
+            - github.com/sasaron/gobworker/internal/ecsprotect$
+        pkg-memqueue:
+          list-mode: lax
+          files:
+            - "**/pkg/memqueue/*.go"
+          deny:
+            - pkg: github.com/sasaron/gobworker/internal
+              desc: pkg/<driver> imports only internal/<driver> of the same name
+          allow:
+            - github.com/sasaron/gobworker/internal/memqueue$
+        pkg-memstore:
+          list-mode: lax
+          files:
+            - "**/pkg/memstore/*.go"
+          deny:
+            - pkg: github.com/sasaron/gobworker/internal
+              desc: pkg/<driver> imports only internal/<driver> of the same name
+          allow:
+            - github.com/sasaron/gobworker/internal/memstore$
+        pkg-sqsqueue:
+          list-mode: lax
+          files:
+            - "**/pkg/sqsqueue/*.go"
+          deny:
+            - pkg: github.com/sasaron/gobworker/internal
+              desc: pkg/<driver> imports only internal/<driver> of the same name
+          allow:
+            - github.com/sasaron/gobworker/internal/sqsqueue$
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - cyclop
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/sasaron/gobworker
