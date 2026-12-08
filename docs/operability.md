@@ -2,7 +2,7 @@
 
 This document says where a failed message or job ends up, which signal shows it, what an operator can do about it, and what to alarm on. An operator is whoever runs a service built on gobworker in production and handles its failures; that may be its developer.
 
-The names of the spans, attributes, counters and histograms are listed in the [README](../README.md#telemetry) and are not repeated here. Everything here describes what the code does now.
+The names of the spans, attributes, counters and histograms are listed under [Telemetry](configuration.md#telemetry) and are not repeated here. Everything here describes what the code does now.
 
 ## Where a failure stays
 
@@ -159,11 +159,11 @@ Log messages and keys are not a contract, apart from the few that tests fix. The
 | Need | How |
 | --- | --- |
 | Read one job | `Get` on the store with the partition and the job ID: status, failure reason, progress, attempt and lease |
-| List the failed jobs | `Failed` on the store with the service and a time: the jobs that failed at or after it, newest first. With `dynamostore` it needs the index `failed`; see the [README](../README.md#dynamostore). A job that failed before the driver wrote `failed_in` is not listed, and a rerun job stays listed |
+| List the failed jobs | `Failed` on the store with the service and a time: the jobs that failed at or after it, newest first. With `dynamostore` it needs the index `failed`; see [dynamostore](deployment.md#dynamostore). A job that failed before the driver wrote `failed_in` is not listed, and a rerun job stays listed |
 | Run a failed job again | `Loop.Rerun(ctx, partition, jobID)`. Only a `failed` job of a kind marked `Rerunnable`; it is sent as a new job whose ID derives from the old one |
 | Run a scheduled task again | `<binary> schedule <name> <scheduled time> --attempt <n>` for a failed run, within `RetryWindow`. Pass the scheduled time alone to run a missed period |
 | Stop a job | `Cancel` on the store. A job not taken yet gets a `canceled` item. A running one becomes `canceling`, and `Task.Step` ends it as `canceled` at the next step; a handler that never reaches a step or a checkpoint is not stopped |
-| Deploy or scale in | Cancel the context given to `Run`. Running jobs are released and sent again without counting a failure; see [Stopping](../README.md#stopping) |
+| Deploy or scale in | Cancel the context given to `Run`. Running jobs are released and sent again without counting a failure; see [Stopping](deployment.md#stopping) |
 | Empty the dead-letter queue | Fix the cause first, then use the [SQS redrive](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html). A message kept for a missing handler comes straight back until the handler is deployed. A redriven job message is handled as any redelivery: a terminal item deletes it, and an expired lease is taken over |
 
 Not possible today: listing running jobs, and finding items left `running` without a message.
