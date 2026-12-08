@@ -439,10 +439,14 @@ func finalizeAndFinish(f *fixture) {
 	}
 }
 
-// Canceling before the take makes a canceled item, which the take's conditional create then hits.
-// A running job becomes canceling, and canceling ends as canceled at a checkpoint or, after the
-// lease, on the next receive.
 func cancel(f *fixture) {
+	cancelBeforeTake(f)
+	cancelWhileRunning(f)
+	cancelAfterLease(f)
+}
+
+// Canceling before the take makes a canceled item, which the take's conditional create then hits.
+func cancelBeforeTake(f *fixture) {
 	t := f.t
 	m := NewMsg()
 	st, err := f.store.Cancel(t.Context(), m.Tenant, m.ID, t0)
@@ -462,8 +466,12 @@ func cancel(f *fixture) {
 	if st, err := f.store.Cancel(t.Context(), m.Tenant, m.ID, t0); err != nil || st != worker.StatusCanceled {
 		t.Errorf("second Cancel() = %s, %v", st, err)
 	}
+}
 
-	m = NewMsg()
+// A running job becomes canceling, and canceling ends as canceled at a checkpoint.
+func cancelWhileRunning(f *fixture) {
+	t := f.t
+	m := NewMsg()
 	f.take(m, t0)
 	if st, err := f.store.Cancel(t.Context(), m.Tenant, m.ID, t0); err != nil || st != worker.StatusCanceling {
 		t.Fatalf("Cancel() while running = %s, %v", st, err)
@@ -477,8 +485,12 @@ func cancel(f *fixture) {
 	if got := f.get(m); got.Status != worker.StatusCanceled || got.Progress.Succeeded != 5 {
 		t.Errorf("item ended at a checkpoint = %+v", got)
 	}
+}
 
-	m = NewMsg()
+// Without a checkpoint, canceling ends as canceled on the next receive after the lease.
+func cancelAfterLease(f *fixture) {
+	t := f.t
+	m := NewMsg()
 	it := f.take(m, t0)
 	if _, err := f.store.Cancel(t.Context(), m.Tenant, m.ID, t0); err != nil {
 		t.Fatal(err)
