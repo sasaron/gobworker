@@ -172,7 +172,10 @@ func (l *Loop[M]) start(ctx context.Context) error {
 		lanes = append(lanes, ln)
 	}
 	for _, ln := range lanes {
-		if ln.limits.MaxReceives == 0 {
+		switch {
+		case ln.limits.MaxReceivesUnknown != "":
+			l.logger.WarnContext(ctx, "queue's receive limit is unknown; the last receive is not marked, and a queue without a limit is not reported", "queue", ln.name, "reason", ln.limits.MaxReceivesUnknown)
+		case ln.limits.MaxReceives == 0:
 			l.logger.WarnContext(ctx, "queue reports no receive limit; a kept message returns for as long as the queue retains it", "queue", ln.name)
 		}
 	}
@@ -292,6 +295,9 @@ func checkLoopLimits(o Options, l QueueLimits) error {
 	}
 	if l.MaxReceives < 0 {
 		return fmt.Errorf("the queue's maximum receives %d is negative", l.MaxReceives)
+	}
+	if l.MaxReceives > 0 && l.MaxReceivesUnknown != "" {
+		return fmt.Errorf("the queue reports maximum receives %d and that it is unknown", l.MaxReceives)
 	}
 	if o.Semconv && l.System == "" {
 		return errors.New("the queue reports no messaging system, which Options.Semconv needs")

@@ -69,6 +69,8 @@ An alias is the same type as the type that it names. The internal types therefor
 
 The loop's own timings are `Options` fields too: `ReceiveWait`, `ReceiveRetry`, `RedeliveryMax` and `CallTimeout`. The queue bounds two of them, `ReceiveWait` and `RedeliveryMax`. `Run` checks these two against `QueueLimits`, which the driver returns together with its bounds for the delay and the visibility. `QueueLimits.MaxReceives` is the number of times that the queue lets a message be received before the queue gives the message up. `sqsqueue` reads it from the redrive policy. The `retry` and `keep` outcomes end only when the queue gives the message up. For a queue that reports no such limit, `Run` therefore logs a warning, and then starts.
 
+A driver that could not read the limit says why in `QueueLimits.MaxReceivesUnknown`, and `Run` logs a different warning with that reason. `sqsqueue.Resolve` does this when SQS denies `GetQueueAttributes`. The worker runs without the limit, so a role that lacks this one action does not stop the worker from starting. `Run` writes the warning, not `Resolve`, because only a process that receives loses anything, and because `Resolve` has no logger. `Run` rejects limits that give both a limit and a reason why it is unknown.
+
 The registry keeps what the user registered, as it was given. The checks are split by what they need:
 
 - Registration returns only the errors that need neither the options nor the drivers. One registry can therefore be checked early and run under different options, and `Registry.Spec` reads back what was registered
@@ -289,6 +291,8 @@ Failures have no counter. They are counted from the histograms by attribute, so 
 - Options given to `NewRegistry`. Rejected because the loop's settings, such as `Heartbeat`, are known only when the loop is built, and two sources of options could disagree.
 - Publishing the backoff and redelivery calculations and the trigger handler. Rejected because `Loop.Once` shows their effects on the queue, and those effects are what callers rely on. The formulas stay free to change.
 - Fixed loop timings (receive wait, retry wait, redelivery cap, call timeout). Rejected because queues other than SQS, and tests, need other values. The values that the queue bounds are checked against its `QueueLimits`.
+- Passing over every failure of `GetQueueAttributes` in `Resolve`. Rejected because a throttle or a timeout may not happen at the next start. The same worker would then set `last_receive` after one start and not after another, and nothing but a start-up log line would show the difference. A denial is the same at every start.
+- A logger argument on `Resolve`, or the default logger of `log/slog`, for the warning of a denied `GetQueueAttributes`. Rejected because a process that only sends would log a warning about something that it does not use, and because the loop already has the caller's logger.
 - Extending the lease of a short scheduled task on each heartbeat while the task runs. Rejected because a task that hangs would then hold its period forever. A lease that is set per task keeps the bound explicit, as checkpoints do for jobs.
 - Canceling a subscriber's context on the stop signal. Rejected because the message then used up a receive and ran again, while a job handler finishes its step on the same signal.
 - Opening the queues in `New`. Rejected because `Trigger` and `Rerun` are methods of the loop. A command process would then open every queue, and a wrong command would touch the queues before its checks. The default dispatcher opens a queue only on the first job for the same reason.
@@ -322,6 +326,7 @@ Failures have no counter. They are counted from the histograms by attribute, so 
 - `cloudevent.Encode` does not check that `source` is a URI-reference, or that the body fits the queue's message size.
 - `cloudevent.Event` has no `subject`, `time`, `dataschema` or extension attributes. Fields can be added to it without breaking callers. This is not decided until a caller needs one.
 - A failed `Protect` is logged and tried again at the next heartbeat, and the job runs unprotected in between. A failed `Unprotect` is tried again before the next receive.
+- `sqsqueue.Resolve` takes the error codes `AccessDenied` and `AccessDeniedException` as a denial. The SQS documentation names both. No test ran against SQS with a role that lacks `sqs:GetQueueAttributes`.
 
 ## Verification
 
@@ -329,6 +334,7 @@ Failures have no counter. They are counted from the histograms by attribute, so 
   - Configuration tests build a loop from three queues, each with its own concurrency, through a recording `OpenQueue`. They check every rejection of the configuration check by its literal error
   - Other tests show that `Run` tries every queue, names every queue that it cannot open together with each cause, opens all of the queues before it checks the limits of any queue, and gives each `OpenQueue` call its own `CallTimeout`
   - An `sqsqueue` unit test shows that `Resolve` fails on a missing queue
+  - `sqsqueue` unit tests show that `Resolve` returns a queue with an unknown receive limit when `GetQueueAttributes` is denied, and that it fails on any other error of that call. A `Run` test fixes the warning for such a queue by its literal text
   - `Run` tests with three in-memory queues under `testing/synctest` show that a queue holds at most its concurrency in handling, that a full queue does not keep the other queues from receiving, and that stopping releases every running job
   - Dispatch tests on two in-memory queues show the following:
     - The units of a long scheduled task and a rerun reach the queue of their kind

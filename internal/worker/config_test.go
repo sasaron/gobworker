@@ -695,6 +695,49 @@ func TestRun_QueueWithReceiveLimit_LogsNoWarning(t *testing.T) {
 	}
 }
 
+const unknownReceiveLimit = `level=WARN msg="queue's receive limit is unknown; the last receive is not marked, and a queue without a limit is not reported" queue=jobs reason="the policy can't be read"`
+
+func unknownLimit(context.Context, string) (worker.Queue, error) {
+	return memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxReceivesUnknown: "the policy can't be read"}}), nil
+}
+
+func TestRun_QueueWithUnknownReceiveLimit_LogsWarningWithTheReason(t *testing.T) {
+	f := newFixture(t)
+	f.deps.OpenQueue = unknownLimit
+
+	if _, err := build(t.Context(), f.deps); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if log := f.log.String(); !strings.Contains(log, unknownReceiveLimit) {
+		t.Errorf("log = %s, want %s", log, unknownReceiveLimit)
+	}
+}
+
+func TestRun_QueueWithUnknownReceiveLimit_DoesNotLogThatItHasNone(t *testing.T) {
+	f := newFixture(t)
+	f.deps.OpenQueue = unknownLimit
+
+	if _, err := build(t.Context(), f.deps); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if log := f.log.String(); strings.Contains(log, "no receive limit") {
+		t.Errorf("log = %s, want no warning of a missing limit", log)
+	}
+}
+
+func TestRun_ReceiveLimitKnownAndUnknown_Rejected(t *testing.T) {
+	f := newFixture(t)
+	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) {
+		return memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxReceives: 5, MaxReceivesUnknown: "the policy can't be read"}}), nil
+	}
+
+	_, err := build(t.Context(), f.deps)
+	want := "gobworker: queue jobs: the queue reports maximum receives 5 and that it is unknown"
+	if err == nil || err.Error() != want {
+		t.Errorf("Run() error = %v, want %s", err, want)
+	}
+}
+
 func TestRun_NegativeReceiveLimit_Rejected(t *testing.T) {
 	f := newFixture(t)
 	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) {
