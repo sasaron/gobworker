@@ -3,9 +3,11 @@
 package memstore
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"slices"
 	"sync"
 	"time"
@@ -72,6 +74,26 @@ func (s *Store[M]) Get(_ context.Context, partition, jobID string) (worker.Item[
 		return worker.Item[M]{}, worker.ErrNotFound
 	}
 	return it, nil
+}
+
+// Failed yields the jobs service took that failed at or after since, newest first.
+func (s *Store[M]) Failed(_ context.Context, service string, since time.Time) iter.Seq2[worker.Item[M], error] {
+	s.mu.Lock()
+	var failed []worker.Item[M]
+	for _, it := range s.rows {
+		if it.Service == service && it.Status == worker.StatusFailed && !it.FinishedAt.Before(since) {
+			failed = append(failed, it)
+		}
+	}
+	s.mu.Unlock()
+	slices.SortFunc(failed, func(a, b worker.Item[M]) int { return cmp.Compare(b.FinishedAt.UnixNano(), a.FinishedAt.UnixNano()) })
+	return func(yield func(worker.Item[M], error) bool) {
+		for _, it := range failed {
+			if !yield(it, nil) {
+				return
+			}
+		}
+	}
 }
 
 type conflictError struct{ status worker.Status }

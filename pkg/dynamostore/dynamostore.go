@@ -2,8 +2,8 @@
 //
 // The table has a string partition key "pk" and a string sort key "sk". Items are keyed
 // "<partition>#JOB#<job ID>" and "JOB". Terminal items carry "expires_at" in epoch seconds for TTL.
-// The driver calls GetItem, PutItem and UpdateItem. The types here are aliases of the types in
-// internal/dynamostore, which document their methods.
+// The driver calls GetItem, PutItem and UpdateItem, and Query on the index "failed" in Failed. The
+// types here are aliases of the types in internal/dynamostore, which document their methods.
 package dynamostore
 
 import (
