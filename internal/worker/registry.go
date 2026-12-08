@@ -104,6 +104,12 @@ func (r *Registry[M]) SubscribePrefix(prefix string, fn func(ctx context.Context
 	return nil
 }
 
+// Subscribed reports whether an event with key has a subscriber, as Spec does for a job kind.
+func (r *Registry[M]) Subscribed(key string) bool {
+	_, ok := r.subscriber(key)
+	return ok
+}
+
 func (r *Registry[M]) subscriber(key string) (subscriber, bool) {
 	if fn, ok := r.exact[key]; ok {
 		return fn, true
@@ -180,14 +186,15 @@ func (r *Registry[M]) Validate() error {
 }
 
 // HandleEvent hands one queue body to its subscriber, for a function that receives queue
-// messages from elsewhere, such as AWS Lambda. It returns nil for what the loop would delete
-// unhandled: a drop and an invalid body. Without requeueing, a requeueAfter is returned as an error
-// for redelivery, and so is a body that is not an event.
+// messages from elsewhere, such as AWS Lambda. It returns nil for a drop, and an error wrapping
+// ErrInvalid for a body the loop would count and delete, which the caller does in its place.
+// Without requeueing, a requeueAfter is returned as an error for redelivery, and so is a body that
+// is not an event.
 func (r *Registry[M]) HandleEvent(ctx context.Context, c Codec[M], body []byte) error {
 	env, err := c.Decode(body)
 	switch {
 	case errors.Is(err, ErrInvalid):
-		return nil
+		return fmt.Errorf("gobworker: invalid event: %w", err)
 	case err != nil:
 		return fmt.Errorf("gobworker: unreadable event: %w", err)
 	case env.Kind == DropEnvelope:

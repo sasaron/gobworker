@@ -149,6 +149,16 @@ for it, err := range store.Failed(ctx, "reports", time.Now().Add(-24*time.Hour))
 - A job that was rerun stays listed, under its own ID
 - An item past `expires_at` can still appear until DynamoDB deletes it
 
+### Handling events outside the loop
+
+`Registry.HandleEvent` hands one queue body to its subscriber, for a function that receives the messages itself, such as AWS Lambda. It emits no telemetry; the caller reads the error it returns.
+
+- nil: the event is handled, or the codec drops the body
+- An error wrapping `ErrInvalid`: a body the loop would count and delete. Count it and do not ask for redelivery
+- An error wrapping `ErrUnreadable`, or any other error: ask for redelivery. A missing subscriber and a subscriber that asks to be called later are among these and cannot be told apart from a failure
+
+`Registry.Subscribed(key)` reports whether an event key has a subscriber, as `Registry.Spec` does for a job kind. Call it at start, or in a test, for every event type the queue delivers; a missing subscriber otherwise shows only when a message arrives.
+
 `Loop.Once` handles one message, as one turn of a `Run` worker does, on a loop of one queue; tests step a loop with it. `Registry.Spec` returns a kind as registered, for example to read `Rerunnable`.
 
 `Deps.Now` and `Deps.Logger` default to `time.Now` and `slog.Default()`, and `TracerProvider` and `MeterProvider` to the global ones. Tests can run the loop on `memqueue` and `memstore` with a fake clock.

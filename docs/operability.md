@@ -98,7 +98,7 @@ Two things follow for an operator.
 
 ## What the telemetry shows
 
-Only `Loop.Run` and `Loop.Once` emit telemetry. `Registry.HandleEvent`, `Loop.Trigger`, `Loop.Rerun` and the store drivers emit none: their caller sees the returned error. `HandleEvent` returns nil for an invalid body, with no log line and no count.
+Only `Loop.Run` and `Loop.Once` emit telemetry. `Registry.HandleEvent`, `Loop.Trigger`, `Loop.Rerun` and the store drivers emit none: their caller sees the returned error. `HandleEvent` returns an error wrapping `ErrInvalid` for an invalid body, for its caller to count and drop. A missing subscriber and a subscriber that asks to be called later come back as plain errors, which the caller cannot tell from a failure.
 
 Every received message gives one `worker.handle` span and one record in the `worker.handle.duration` histogram, with the same attributes on both. An ended job gives one record in `job.duration`.
 
