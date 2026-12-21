@@ -86,8 +86,8 @@ const (
 	StatusCanceled Status = "canceled"
 )
 
-// terminal reports whether the job has ended.
-func (s Status) terminal() bool {
+// Terminal reports whether the job has ended: succeeded, failed or canceled.
+func (s Status) Terminal() bool {
 	switch s {
 	case StatusSucceeded, StatusFailed, StatusCanceled:
 		return true

@@ -165,7 +165,7 @@ func checkNotFinished[M Message](ctx context.Context, e triggerEnv[M], opts Opti
 	if err != nil {
 		return err
 	}
-	if it.Status.terminal() {
+	if it.Status.Terminal() {
 		return fmt.Errorf("%w: %s at %s attempt %d is %s", ErrFinished, p.Name, opts.format(at), attempt, it.Status)
 	}
 	return nil

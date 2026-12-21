@@ -115,3 +115,20 @@ func TestEventKey_WrapperOverridingEventID_KeyOfTheWrappersID(t *testing.T) {
 		t.Errorf("EventKey() = %s, %v, %v, want %s", got, ok, err, want)
 	}
 }
+
+func TestStatusTerminal_EachStatus_TrueOnlyForEnded(t *testing.T) {
+	want := map[gobworker.Status]bool{
+		gobworker.StatusRunning:    false,
+		gobworker.StatusCanceling:  false,
+		gobworker.StatusFinalizing: false,
+		gobworker.StatusSucceeded:  true,
+		gobworker.StatusFailed:     true,
+		gobworker.StatusCanceled:   true,
+		"":                         false,
+	}
+	for s, w := range want {
+		if got := s.Terminal(); got != w {
+			t.Errorf("Status(%q).Terminal() = %v, want %v", s, got, w)
+		}
+	}
+}

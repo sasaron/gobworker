@@ -63,7 +63,7 @@ flowchart LR
 
 Callers import `pkg/gobworker` and one package per driver under `pkg/`. These packages hold only type aliases, constants, variables and one-line functions that call `internal/`. They export only what callers need, plus the types that appear in those declarations.
 
-An alias is the same type as the type that it names. The internal types therefore keep unexported every method that callers do not call (`validate`, `withDefaults`, `terminal`, `claim`). The drivers reach those methods through package functions of `internal/worker` that `pkg/` does not forward, such as `ValidateKey`, `ResolveOptions` and `ClaimOf`. Callback contracts are plain function types (`Spec.Handler`, the function given to `Subscribe`, `AddScheduledFunc` and `AddScheduledJobs`, `Deps.Dispatch`, `Deps.Now`), so they need no exported names.
+An alias is the same type as the type that it names. The internal types therefore keep unexported every method that callers do not call (`validate`, `withDefaults`, `claim`). The drivers reach those methods through package functions of `internal/worker` that `pkg/` does not forward, such as `ValidateKey`, `ResolveOptions` and `ClaimOf`. Callback contracts are plain function types (`Spec.Handler`, the function given to `Subscribe`, `AddScheduledFunc` and `AddScheduledJobs`, `Deps.Dispatch`, `Deps.Now`), so they need no exported names.
 
 `internal/cloudevent` is forwarded by `pkg/cloudevent`. It is not a part of the loop, and it is not a driver. A `Codec` may call it to read events as CloudEvents, and nothing else in the library imports it. Its `Event` is one `Identified` value among others. The key function, `EventKey`, is in `internal/worker`.
 
