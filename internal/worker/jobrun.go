@@ -51,7 +51,7 @@ func (l *Loop[M]) claim(ctx context.Context, d *delivery[M], m M, spec Spec[M]) 
 		d.retry(ctx, failStore, "can't read the job item", "error", err)
 		return Item[M]{}, false
 	}
-	if it.Status.terminal() {
+	if it.Status.Terminal() {
 		d.ack(ctx)
 		return it, false
 	}
@@ -91,7 +91,7 @@ func (l *Loop[M]) retake(ctx context.Context, d *delivery[M], seen Item[M], maxE
 		l.markJob(ctx, "worker.job.lease_expired", l.names.leaseExpired, seen.Message)
 		l.leaseExpired.Add(ctx, 1, metric.WithAttributes(attribute.String(l.names.service, l.service), attribute.String(l.names.jobKind, d.jobKind)))
 	}
-	if it.Status.terminal() {
+	if it.Status.Terminal() {
 		d.terminated(ctx, it)
 		d.logger.WarnContext(ctx, "failures reached the limit", "failures", it.Failures, "partition", seen.Message.JobRef().Partition)
 		d.ack(ctx)
@@ -162,7 +162,7 @@ func (jr *jobRun[M]) tick(ctx context.Context) {
 		return
 	}
 	switch {
-	case cur.Status.terminal():
+	case cur.Status.Terminal():
 		if cur.Attempt == jr.claim.Attempt {
 			jr.d.terminated(ctx, cur)
 		}
@@ -222,7 +222,7 @@ func (jr *jobRun[M]) finished(ctx context.Context) {
 		jr.d.retry(ctx, failStore, "can't read the job item", "error", err)
 		return
 	}
-	if !cur.Status.terminal() {
+	if !cur.Status.Terminal() {
 		kind := failNotTerminal
 		if cur.Attempt != jr.claim.Attempt {
 			kind = failTakenOver
@@ -264,7 +264,7 @@ func (jr *jobRun[M]) failed(ctx context.Context, cause error) {
 	}
 	jr.d.fail(failureOf(cause, kind))
 	switch {
-	case cur.Status.terminal():
+	case cur.Status.Terminal():
 		jr.d.terminated(ctx, cur)
 		jr.d.ack(ctx)
 	case cur.Status == StatusCanceling:
