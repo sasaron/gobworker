@@ -18,7 +18,12 @@ func (p *unitPanic) Error() string { return fmt.Sprintf("%v\n\n%s", p.value, p.s
 
 func catch(fn func() error) (err error) {
 	defer func() {
-		if p := recover(); p != nil {
+		switch p := recover().(type) {
+		case nil:
+		case *unitPanic:
+			// A nested Parallel raised it, with the stack of its unit.
+			err = p
+		default:
 			err = &unitPanic{value: p, stack: debug.Stack()}
 		}
 	}()
@@ -36,7 +41,7 @@ func firstOf(first, err error) error {
 
 // Parallel runs fn for i from 0 to n-1, at most limit at a time; limit is at least 1. After an error or
 // the stop signal it starts no new i, waits for the running ones and returns the first error.
-// A panic in fn or done is raised again from Parallel once the running ones have ended.
+// A panic in fn or done is raised again from Parallel, wrapped with its stack, once the running ones have ended.
 // done runs after each i with the number finished so far, one call at a time; its error counts as fn's.
 func (t *Task[M]) Parallel(ctx context.Context, limit, n int, fn func(ctx context.Context, i int) error, done func(ctx context.Context, finished int) error) error {
 	if limit < 1 {

@@ -169,7 +169,9 @@ func (t *Table[M]) create(ctx context.Context, av map[string]types.AttributeValu
 		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
 	})
 	if ccf, ok := errors.AsType[*types.ConditionalCheckFailedException](err); ok {
-		if tookIt(ccf.Item, av[attrTakeToken], 1) {
+		// A takeover by an earlier release that fails the job keeps the token and the attempt.
+		ended := worker.Status(stringOf(ccf.Item[attrStatus])).Terminal()
+		if !ended && tookIt(ccf.Item, av[attrTakeToken], 1) {
 			return nil
 		}
 		return worker.ErrExists

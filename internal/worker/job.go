@@ -120,7 +120,7 @@ type Item[M Message] struct {
 	ReleasedAttempt int
 	// FailureAttempt is the attempt of the last failure.
 	FailureAttempt int
-	// FailureReason is the error text of the last failure, or LeaseExpiredReason when a takeover failed the job.
+	// FailureReason is the error text of the last failure, or "gobworker: lease ran out before the attempt ended" when a takeover failed the job.
 	FailureReason string
 	// Result is what Finish wrote.
 	Result string
@@ -193,6 +193,12 @@ var (
 
 // LeaseExpiredReason is the failure reason the stores write when a takeover fails the job.
 const LeaseExpiredReason = "gobworker: lease ran out before the attempt ended"
+
+// expiredCancel reports whether another worker's CancelExpired ended the item. It keeps the attempt,
+// but unlike the handler's own cancellation it needs a lease that ran out.
+func (it Item[M]) expiredCancel() bool {
+	return it.Status == StatusCanceled && it.FinishedAt.After(it.LeaseUntil)
+}
 
 // ClaimOf is the claim of the item's current attempt, for the stores.
 func ClaimOf[M Message](it Item[M]) Claim { return it.claim() }

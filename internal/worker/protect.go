@@ -84,10 +84,14 @@ func (l *Loop[M]) unprotectLocked(ctx context.Context) {
 	uctx, cancel := context.WithTimeout(ctx, l.opts.CallTimeout)
 	defer cancel()
 	if err := l.protector.Unprotect(uctx); err != nil {
-		l.logger.WarnContext(ctx, "can't remove task protection; retrying later", "error", err)
 		// With no protection known to be set, one try is enough: a role that may do neither would
 		// fail before every receive.
 		p.unsure = !p.until.IsZero()
+		if p.unsure {
+			l.logger.WarnContext(ctx, "can't remove task protection; retrying later", "error", err)
+		} else {
+			l.logger.WarnContext(ctx, "can't remove task protection", "error", err)
+		}
 		return
 	}
 	p.until, p.unsure = time.Time{}, false

@@ -198,9 +198,9 @@ func (jr *jobRun[M]) tick(ctx context.Context) {
 }
 
 // ended records the end of the job when this attempt wrote it. The handler never writes failed, so a
-// failed item is another worker's takeover at the limit, which keeps the attempt.
+// failed item is another worker's takeover at the limit, which keeps the attempt as CancelExpired does.
 func (jr *jobRun[M]) ended(ctx context.Context, cur Item[M]) {
-	if cur.Attempt == jr.claim.Attempt && cur.Status != StatusFailed {
+	if cur.Attempt == jr.claim.Attempt && cur.Status != StatusFailed && !cur.expiredCancel() {
 		jr.d.terminated(ctx, cur)
 	}
 }

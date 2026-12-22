@@ -125,7 +125,7 @@ func (t *Task[M]) Finish(ctx context.Context, result string) error {
 // MarkCanceled ends a canceling job as canceled.
 func (t *Task[M]) MarkCanceled(ctx context.Context) error {
 	err := t.store.MarkCanceled(ctx, t.Claim, t.now())
-	return t.written(ctx, err, func(it Item[M]) bool { return it.Status == StatusCanceled })
+	return t.written(ctx, err, func(it Item[M]) bool { return it.Status == StatusCanceled && !it.expiredCancel() })
 }
 
 // written clears a conflict with this attempt's own write: a client that lost the answer sends the

@@ -70,7 +70,8 @@ type Store[M Message] interface {
 	// whose client sends a write again must recognize its own Take and Retake.
 	Take(ctx context.Context, service string, m M, lease time.Duration, now time.Time) (Item[M], error)
 	// Retake takes over an item whose lease ran out, on condition that its attempt and failures are
-	// still those of seen. A finalizing item goes back to running.
+	// still those of seen. A finalizing item goes back to running. A counted failure that reaches
+	// maxErrors fails the job with the reason "gobworker: lease ran out before the attempt ended".
 	Retake(ctx context.Context, seen Item[M], countFailure bool, maxErrors int, lease time.Duration, now time.Time) (Item[M], error)
 	// CancelExpired ends a canceling item whose lease ran out.
 	CancelExpired(ctx context.Context, c Claim, now time.Time) error

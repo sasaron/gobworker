@@ -2,6 +2,7 @@ package worker_test
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -201,6 +202,85 @@ func TestLoop_AnotherWorkerFailedTheJobAtTheLimit_NoJobDuration(t *testing.T) {
 	}
 }
 
+// cancelAfterLease ends the job as another worker does when the lease of a canceling job ran out.
+func cancelAfterLease(ctx context.Context, f *fixture, task *worker.Task[msg]) error {
+	f.store.edit(task.Message, func(it *worker.Item[msg]) { it.Status = worker.StatusCanceling })
+	f.clock.set(t0.Add(6 * time.Minute))
+	return f.store.CancelExpired(ctx, task.Claim, f.clock.Now())
+}
+
+func TestLoop_AnotherWorkerCanceledTheJobAfterItsLease_NoJobDuration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const hb = 10 * time.Millisecond
+		reader := readMetrics(t)
+		m := message()
+		f := observed(t, worker.Options{Heartbeat: hb}, jobBody(t, m))
+		_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(ctx context.Context, task *worker.Task[msg]) error {
+			if err := cancelAfterLease(ctx, f, task); err != nil {
+				return err
+			}
+			time.Sleep(hb + hb/2)
+			return nil
+		}})
+
+		f.once(t.Context(), 1)
+		if got := histogram(t, reader, "acme.job.duration"); len(got) != 0 {
+			t.Errorf("job durations = %v, want none", got)
+		}
+	})
+}
+
+func TestTask_MarkCanceledAfterAnotherWorkerDid_Conflicts(t *testing.T) {
+	m := message()
+	f := newFixture(t, jobBody(t, m))
+	var got error
+	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(ctx context.Context, task *worker.Task[msg]) error {
+		if err := cancelAfterLease(ctx, f, task); err != nil {
+			return err
+		}
+		got = task.MarkCanceled(ctx)
+		return got
+	}})
+
+	f.once(t.Context(), 1)
+	if !errors.Is(got, worker.ErrConflict) {
+		t.Errorf("MarkCanceled() error = %v, want ErrConflict", got)
+	}
+}
+
+func TestTask_StateWrittenByANewerAttempt_Conflicts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status worker.Status
+		write  func(context.Context, *worker.Task[msg]) error
+	}{
+		"finalizing": {worker.StatusFinalizing, func(ctx context.Context, task *worker.Task[msg]) error { return task.Finalize(ctx) }},
+		"succeeded":  {worker.StatusSucceeded, func(ctx context.Context, task *worker.Task[msg]) error { return task.Finish(ctx, "") }},
+		"canceled":   {worker.StatusCanceled, func(ctx context.Context, task *worker.Task[msg]) error { return task.MarkCanceled(ctx) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			old := worker.Item[msg]{Message: message(), Status: worker.StatusRunning, Attempt: 1}
+			newer := old
+			newer.Status, newer.Attempt = tc.status, 2
+			f.store.Put(newer)
+			task := worker.NewTask(old, f.deps.Store, nil, worker.DefaultLease, f.clock.Now)
+			if err := tc.write(t.Context(), task); !errors.Is(err, worker.ErrConflict) {
+				t.Errorf("error = %v, want ErrConflict", err)
+			}
+		})
+	}
+}
+
+func TestTask_FinishedWithAnotherResult_Conflicts(t *testing.T) {
+	f := newFixture(t)
+	it := worker.Item[msg]{Message: message(), Status: worker.StatusSucceeded, Attempt: 1, Result: "result-1"}
+	f.store.Put(it)
+	task := worker.NewTask(it, f.deps.Store, nil, worker.DefaultLease, f.clock.Now)
+	if err := task.Finish(t.Context(), "result-2"); !errors.Is(err, worker.ErrConflict) {
+		t.Errorf("Finish() error = %v, want ErrConflict", err)
+	}
+}
+
 func TestLoop_TakeoverLostToAnotherWorker_ErrorIsTakenOver(t *testing.T) {
 	sr := recordSpans(t)
 	m := message()
@@ -230,6 +310,38 @@ func TestLoop_PanicInParallel_FailsTheJob(t *testing.T) {
 	}
 	if log := f.log.String(); !strings.Contains(log, "panickingUnit") {
 		t.Errorf("log has no stack of the unit: %s", log)
+	}
+}
+
+func TestLoop_PanicInNestedParallel_KeepsTheCause(t *testing.T) {
+	m := message()
+	f := newFixture(t, jobBody(t, m))
+	none := func(context.Context, int) error { return nil }
+	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(ctx context.Context, task *worker.Task[msg]) error {
+		return task.Parallel(ctx, 1, 1, func(ctx context.Context, _ int) error {
+			return task.Parallel(ctx, 1, 1, panickingUnit, none)
+		}, none)
+	}})
+
+	f.once(t.Context(), 1)
+	if it := f.store.item(m); it.FailureReason != "gobworker: panicked (string)" {
+		t.Errorf("failure reason = %q, want the panic of the inner unit", it.FailureReason)
+	}
+	if log := f.log.String(); !strings.Contains(log, "panickingUnit") {
+		t.Errorf("log has no stack of the inner unit: %s", log)
+	}
+}
+
+func TestLoop_PanicInDoneOfParallel_FailsTheJob(t *testing.T) {
+	m := message()
+	f := newFixture(t, jobBody(t, m))
+	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(ctx context.Context, task *worker.Task[msg]) error {
+		return task.Parallel(ctx, 1, 1, func(context.Context, int) error { return nil }, panickingUnit)
+	}})
+
+	f.once(t.Context(), 1)
+	if it := f.store.item(m); it.FailureReason != "gobworker: panicked (string)" {
+		t.Errorf("failure reason = %q, want the panic of done", it.FailureReason)
 	}
 }
 
