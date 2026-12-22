@@ -1,4 +1,4 @@
-package worker
+package job
 
 import (
 	"context"

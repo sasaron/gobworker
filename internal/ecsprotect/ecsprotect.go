@@ -13,7 +13,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/sasaron/gobworker/internal/worker"
+	"github.com/sasaron/gobworker/internal/job"
 )
 
 const callTimeout = 10 * time.Second
@@ -31,7 +31,7 @@ func New(agentURI string) *Protection {
 
 // FromEnv returns the protection of this task, or false outside ECS. It returns the interface, so
 // that outside ECS Deps.Protector is a nil interface and not a typed nil.
-func FromEnv() (worker.Protector, bool) {
+func FromEnv() (job.Protector, bool) {
 	uri := os.Getenv("ECS_AGENT_URI")
 	if uri == "" {
 		return nil, false

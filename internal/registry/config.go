@@ -1,4 +1,4 @@
-package worker
+package registry
 
 import (
 	"context"
@@ -7,15 +7,17 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+
+	"github.com/sasaron/gobworker/internal/job"
 )
 
 // Config is Deps.Queues with its checks.
-type Config[M Message] struct {
+type Config[M job.Message] struct {
 	Queues []QueueConfig[M]
 }
 
 // QueueConfig is one queue a loop reads.
-type QueueConfig[M Message] struct {
+type QueueConfig[M job.Message] struct {
 	// Name is passed to Deps.OpenQueue.
 	Name string
 	// Concurrency is how many of the queue's messages are handled at once; zero means 1.
@@ -30,7 +32,7 @@ type QueueConfig[M Message] struct {
 }
 
 // Part is the part of a registry that one queue handles.
-type Part[M Message] struct {
+type Part[M job.Message] struct {
 	// Registry holds what the part names.
 	Registry *Registry[M]
 	// Jobs are the job kinds the queue handles.
@@ -42,10 +44,10 @@ type Part[M Message] struct {
 }
 
 // selection is what one queue handles of one registry.
-type selection[M Message] struct {
+type selection[M job.Message] struct {
 	registry *Registry[M]
-	jobs     map[string]Spec[M]
-	periods  map[string]Period
+	jobs     map[string]job.Spec[M]
+	periods  map[string]job.Period
 	events   bool
 }
 
@@ -62,12 +64,12 @@ func (q QueueConfig[M]) selections() []selection[M] {
 	return out
 }
 
-func whole[M Message](r *Registry[M]) selection[M] {
+func whole[M job.Message](r *Registry[M]) selection[M] {
 	return selection[M]{registry: r, jobs: r.jobs, periods: r.periods, events: true}
 }
 
 func (p Part[M]) selection() selection[M] {
-	s := selection[M]{registry: p.Registry, jobs: map[string]Spec[M]{}, periods: map[string]Period{}, events: p.Events}
+	s := selection[M]{registry: p.Registry, jobs: map[string]job.Spec[M]{}, periods: map[string]job.Period{}, events: p.Events}
 	for _, kind := range p.Jobs {
 		if spec, ok := p.Registry.jobs[kind]; ok {
 			s.jobs[kind] = spec
@@ -224,7 +226,7 @@ type contents struct {
 
 // add rejects a job kind or a schedule s shares with the registries added before, since either
 // could take the message. Event keys may be shared.
-func add[M Message](c *contents, s selection[M]) error {
+func add[M job.Message](c *contents, s selection[M]) error {
 	if c.kinds == nil {
 		c.kinds, c.periods = map[string]bool{}, map[string]bool{}
 	}
@@ -272,7 +274,7 @@ func (p Part[M]) validate() error {
 }
 
 // Spec finds the job kind in what any queue handles.
-func (c Config[M]) Spec(kind string) (Spec[M], bool) {
+func (c Config[M]) Spec(kind string) (job.Spec[M], bool) {
 	for _, q := range c.Queues {
 		for _, s := range q.selections() {
 			if spec, ok := s.jobs[kind]; ok {
@@ -280,13 +282,13 @@ func (c Config[M]) Spec(kind string) (Spec[M], bool) {
 			}
 		}
 	}
-	return Spec[M]{}, false
+	return job.Spec[M]{}, false
 }
 
 // Routes maps every job kind and trigger kind to its queue, and returns the job kinds apart.
 // Validate keeps a job kind or a schedule on one queue; a job kind that is a trigger kind needs opts
 // to be seen, on its own queue as on another.
-func (c Config[M]) Routes(opts Options) (all, jobs map[string]string, err error) {
+func (c Config[M]) Routes(opts job.Options) (all, jobs map[string]string, err error) {
 	if invalid := c.Validate(); invalid != nil {
 		return nil, nil, invalid
 	}
@@ -322,8 +324,8 @@ func (c Config[M]) Routes(opts Options) (all, jobs map[string]string, err error)
 }
 
 // Periods are the periods of every schedule the queues handle, in configuration order.
-func (c Config[M]) Periods() []Period {
-	var ps []Period
+func (c Config[M]) Periods() []job.Period {
+	var ps []job.Period
 	for _, q := range c.Queues {
 		for _, s := range q.selections() {
 			for _, name := range slices.Sorted(maps.Keys(s.periods)) {
@@ -353,7 +355,7 @@ func (c Config[M]) CheckUnitKinds(jobKinds map[string]string) error {
 }
 
 // CloneQueues keeps a caller's later change to the slices from reaching Run.
-func CloneQueues[M Message](queues []QueueConfig[M]) []QueueConfig[M] {
+func CloneQueues[M job.Message](queues []QueueConfig[M]) []QueueConfig[M] {
 	queues = slices.Clone(queues)
 	for i := range queues {
 		queues[i].Registries = slices.Clone(queues[i].Registries)
@@ -367,15 +369,15 @@ func CloneQueues[M Message](queues []QueueConfig[M]) []QueueConfig[M] {
 }
 
 // Handlers are what one queue handles, with the zero fields of the job kinds filled.
-type Handlers[M Message] struct {
+type Handlers[M job.Message] struct {
 	// Jobs are the job kinds, including the trigger kinds of scheduled tasks.
-	Jobs       map[string]Spec[M]
+	Jobs       map[string]job.Spec[M]
 	selections []selection[M]
 }
 
 // NewHandlers merges the job kinds q handles. Units of long scheduled tasks go through dispatch.
-func NewHandlers[M Message](q QueueConfig[M], dispatch func(ctx context.Context, m M) error, opts Options, service string, rc RunCodec[M], logger *slog.Logger) (*Handlers[M], error) {
-	jobs := map[string]Spec[M]{}
+func NewHandlers[M job.Message](q QueueConfig[M], dispatch func(ctx context.Context, m M) error, opts job.Options, service string, rc job.RunCodec[M], logger *slog.Logger) (*Handlers[M], error) {
+	jobs := map[string]job.Spec[M]{}
 	for _, s := range q.selections() {
 		sj, err := s.registry.loopJobs(s.jobs, s.periods, opts, service, dispatch, rc, logger)
 		if err != nil {

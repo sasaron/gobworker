@@ -5,28 +5,31 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+
+	"github.com/sasaron/gobworker/internal/job"
+	"github.com/sasaron/gobworker/internal/registry"
 )
 
 // lane is one configured queue as the loop reads it.
-type lane[M Message] struct {
+type lane[M job.Message] struct {
 	name        string
-	queue       Queue
-	limits      QueueLimits
-	handlers    *Handlers[M]
+	queue       job.Queue
+	limits      job.QueueLimits
+	handlers    *registry.Handlers[M]
 	concurrency int
 }
 
-func newLane[M Message](d Deps[M], qc QueueConfig[M], q Queue, dispatch func(ctx context.Context, m M) error, opts Options, minProtect, maxProtect time.Duration, logger *slog.Logger) (*lane[M], error) {
-	handlers, err := NewHandlers(qc, dispatch, opts, d.Service, d.RunCodec, logger)
+func newLane[M job.Message](d Deps[M], qc registry.QueueConfig[M], q job.Queue, dispatch func(ctx context.Context, m M) error, opts job.Options, minProtect, maxProtect time.Duration, logger *slog.Logger) (*lane[M], error) {
+	handlers, err := registry.NewHandlers(qc, dispatch, opts, d.Service, d.RunCodec, logger)
 	if err != nil {
 		return nil, err
 	}
 	limits := q.Limits()
-	if err := CheckOptions(opts, limits); err != nil {
+	if err := job.CheckOptions(opts, limits); err != nil {
 		return nil, fmt.Errorf("gobworker: queue %s: %w", qc.Name, err)
 	}
 	for kind, s := range handlers.Jobs {
-		if err := CheckSpecLimits(s, limits); err != nil {
+		if err := job.CheckSpecLimits(s, limits); err != nil {
 			return nil, fmt.Errorf("gobworker: queue %s: job kind %s: %w", qc.Name, kind, err)
 		}
 		if err := checkProtect(s, d.Protector != nil, minProtect, maxProtect); err != nil {
@@ -44,7 +47,7 @@ func (ln *lane[M]) clampDelay(d time.Duration) time.Duration {
 	return d
 }
 
-func checkProtect[M Message](s Spec[M], hasProtector bool, minimum, maximum time.Duration) error {
+func checkProtect[M job.Message](s job.Spec[M], hasProtector bool, minimum, maximum time.Duration) error {
 	if !hasProtector || s.Protect == 0 {
 		return nil
 	}

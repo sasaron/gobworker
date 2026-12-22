@@ -1,4 +1,5 @@
-package worker
+// Package telemetry names the metrics, the span attributes and their values, and creates the metrics.
+package telemetry
 
 import (
 	"errors"

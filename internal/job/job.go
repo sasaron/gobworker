@@ -1,7 +1,7 @@
-// Package worker implements gobworker: it runs jobs and event handlers from a message queue. A job
-// keeps its state in a job item, so a job survives redelivery, worker restarts and deploys, and runs
-// to a terminal status at most once per attempt number.
-package worker
+// Package job defines what the loop, the drivers and the applications share: the job item and its
+// states, the job kinds and their options, and the interfaces of the queue, the store, the protector
+// and the codecs.
+package job
 
 import (
 	"errors"

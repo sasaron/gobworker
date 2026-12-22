@@ -1,10 +1,12 @@
-package worker
+package registry
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/sasaron/gobworker/internal/job"
 )
 
 // scheduledFunc is a short scheduled task; AddScheduledFunc documents it.
@@ -25,7 +27,7 @@ func (s scheduledFunc) validate() error {
 
 // Unit is one job a long scheduled task sends per run. Key tells units of one run apart and may be
 // empty when there is one unit. Message carries what RunCodec.Scheduled needs, such as tenant and payload.
-type Unit[M Message] struct {
+type Unit[M job.Message] struct {
 	// Key tells units of one run apart.
 	Key string
 	// Message is passed to RunCodec.Scheduled.
@@ -33,7 +35,7 @@ type Unit[M Message] struct {
 }
 
 // scheduledJobs is a long scheduled task; AddScheduledJobs documents it.
-type scheduledJobs[M Message] struct {
+type scheduledJobs[M job.Message] struct {
 	Kind  string
 	Units func(ctx context.Context, at time.Time) ([]Unit[M], error)
 }
@@ -51,7 +53,7 @@ func (s scheduledJobs[M]) validate() error {
 // spec sends every unit. Sent units are not recorded: a rerun of the run sends them again with the
 // same job IDs, and the loop drops those on their terminal items. When one unit can't be sent the
 // rest are still sent, and the error fails the attempt; triggerSpec says which periods try again.
-func (s scheduledJobs[M]) spec(service, name string, dispatch func(ctx context.Context, m M) error, rc RunCodec[M], timeout time.Duration) scheduledFunc {
+func (s scheduledJobs[M]) spec(service, name string, dispatch func(ctx context.Context, m M) error, rc job.RunCodec[M], timeout time.Duration) scheduledFunc {
 	return scheduledFunc{
 		Handler: func(ctx context.Context, at time.Time) error {
 			units, err := s.Units(ctx, at)

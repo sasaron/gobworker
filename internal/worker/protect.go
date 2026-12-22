@@ -5,13 +5,15 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/sasaron/gobworker/internal/job"
 )
 
 // protection is shared by the workers. Each running job that asks for protection holds a deadline,
 // its start plus Spec.Protect, and the process stays protected until the latest of them.
 type protection struct {
 	// protector may be nil: then nothing is protected.
-	protector Protector
+	protector job.Protector
 	now       func() time.Time
 	timeout   time.Duration
 	logger    *slog.Logger
@@ -34,7 +36,7 @@ type hold struct {
 	logger *slog.Logger
 }
 
-func newProtection(p Protector, now func() time.Time, timeout time.Duration, logger *slog.Logger) *protection {
+func newProtection(p job.Protector, now func() time.Time, timeout time.Duration, logger *slog.Logger) *protection {
 	return &protection{protector: p, now: now, timeout: timeout, logger: logger, holds: map[*hold]bool{}}
 }
 

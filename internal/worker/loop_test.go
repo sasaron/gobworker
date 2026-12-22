@@ -9,7 +9,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/sasaron/gobworker/internal/worker"
+	"github.com/sasaron/gobworker/internal/job"
+	"github.com/sasaron/gobworker/internal/registry"
 )
 
 // Only handled messages are deleted. A failure, a type with no subscriber and an unreadable body
@@ -81,9 +82,9 @@ func TestLoop_EventRequeueAfter_RequeuesWithClampedDelay(t *testing.T) {
 func TestLoop_JobMessage_TakesAndRuns(t *testing.T) {
 	m := message()
 	f := newFixture(t, jobBody(t, m))
-	var seen *worker.Task[msg]
+	var seen *job.Task[msg]
 	var tenant, actor string
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(ctx context.Context, task *worker.Task[msg]) error {
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(ctx context.Context, task *job.Task[msg]) error {
 		seen = task
 		tenant, actor = fromContext(ctx, "tenant"), fromContext(ctx, "actor")
 		return complete(ctx, task)
@@ -97,11 +98,11 @@ func TestLoop_JobMessage_TakesAndRuns(t *testing.T) {
 		t.Errorf("context tenant = %q, actor = %q", tenant, actor)
 	}
 	it := f.store.item(m)
-	if it.Status != worker.StatusSucceeded || it.Service != service || it.Result != "result-1" || it.Progress.Succeeded != 3 {
+	if it.Status != job.StatusSucceeded || it.Service != service || it.Result != "result-1" || it.Progress.Succeeded != 3 {
 		t.Errorf("item = %+v", it)
 	}
-	if got := f.visibility("m-0"); got != worker.DefaultLease {
-		t.Errorf("visibility = %v, want %v", got, worker.DefaultLease)
+	if got := f.visibility("m-0"); got != job.DefaultLease {
+		t.Errorf("visibility = %v, want %v", got, job.DefaultLease)
 	}
 	if got := f.deleted(); !slices.Equal(got, []string{"m-0"}) {
 		t.Errorf("deleted = %v", got)
@@ -114,7 +115,7 @@ func TestLoop_HandlerFails_RequeuesWithBackoff(t *testing.T) {
 	m := message()
 	f := newFixture(t, jobBody(t, m), jobBody(t, m))
 	calls := 0
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(context.Context, *worker.Task[msg]) error {
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(context.Context, *job.Task[msg]) error {
 		calls++
 		if calls == 2 {
 			panic("boom")
@@ -124,7 +125,7 @@ func TestLoop_HandlerFails_RequeuesWithBackoff(t *testing.T) {
 
 	f.once(t.Context(), 1)
 	it := f.store.item(m)
-	if it.Status != worker.StatusRunning || it.Failures != 1 || it.FailureAttempt != 1 || it.FailureReason != errBoom.Error() || !it.LeaseUntil.Equal(t0) {
+	if it.Status != job.StatusRunning || it.Failures != 1 || it.FailureAttempt != 1 || it.FailureReason != errBoom.Error() || !it.LeaseUntil.Equal(t0) {
 		t.Errorf("item after the first failure = %+v", it)
 	}
 	if got := f.requeued(); !slices.Equal(got, []time.Duration{time.Minute}) {
@@ -149,18 +150,18 @@ func TestLoop_PermanentError_FailsAtOnce(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m := message()
 			f := newFixture(t, jobBody(t, m))
-			_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(ctx context.Context, task *worker.Task[msg]) error {
+			_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(ctx context.Context, task *job.Task[msg]) error {
 				if finalize {
 					if err := task.Finalize(ctx); err != nil {
 						return err
 					}
 				}
-				return worker.Permanent(errBoom)
+				return job.Permanent(errBoom)
 			}})
 
 			f.once(t.Context(), 1)
 			it := f.store.item(m)
-			if it.Status != worker.StatusFailed || it.Failures != 1 || it.FailureReason != errBoom.Error() {
+			if it.Status != job.StatusFailed || it.Failures != 1 || it.FailureReason != errBoom.Error() {
 				t.Errorf("item = %+v", it)
 			}
 			if got := f.deleted(); !slices.Equal(got, []string{"m-0"}) || len(f.requeued()) != 0 {
@@ -174,7 +175,7 @@ func TestLoop_PermanentError_FailsAtOnce(t *testing.T) {
 func TestLoop_KindRetry_UsesKindLimitAndBackoff(t *testing.T) {
 	m := message()
 	f := newFixture(t, jobBody(t, m), jobBody(t, m))
-	_ = f.reg.AddJob("import", worker.Spec[msg]{MaxErrors: 2, Backoff: []time.Duration{10 * time.Second}, Handler: func(ctx context.Context, task *worker.Task[msg]) error {
+	_ = f.reg.AddJob("import", job.Spec[msg]{MaxErrors: 2, Backoff: []time.Duration{10 * time.Second}, Handler: func(ctx context.Context, task *job.Task[msg]) error {
 		if err := task.Finalize(ctx); err != nil {
 			return err
 		}
@@ -182,7 +183,7 @@ func TestLoop_KindRetry_UsesKindLimitAndBackoff(t *testing.T) {
 	}})
 
 	f.once(t.Context(), 1)
-	if it := f.store.item(m); it.Status != worker.StatusFinalizing || it.Failures != 1 {
+	if it := f.store.item(m); it.Status != job.StatusFinalizing || it.Failures != 1 {
 		t.Errorf("item after the first failure = %+v", it)
 	}
 	if got := f.requeued(); !slices.Equal(got, []time.Duration{10 * time.Second}) {
@@ -191,7 +192,7 @@ func TestLoop_KindRetry_UsesKindLimitAndBackoff(t *testing.T) {
 
 	f.clock.set(t0.Add(time.Minute))
 	f.once(t.Context(), 1)
-	if it := f.store.item(m); it.Status != worker.StatusFailed || it.Attempt != 2 || it.Failures != 2 {
+	if it := f.store.item(m); it.Status != job.StatusFailed || it.Attempt != 2 || it.Failures != 2 {
 		t.Errorf("item at the limit = %+v", it)
 	}
 }
@@ -199,14 +200,14 @@ func TestLoop_KindRetry_UsesKindLimitAndBackoff(t *testing.T) {
 func TestLoop_FailuresAtLimit_FailsWithoutHandler(t *testing.T) {
 	m := message()
 	f := newFixture(t, jobBody(t, m))
-	f.store.Put(worker.Item[msg]{Message: m, Status: worker.StatusRunning, LeaseUntil: t0.Add(-time.Second), Attempt: 3, Failures: worker.DefaultMaxErrors - 1})
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(context.Context, *worker.Task[msg]) error {
+	f.store.Put(job.Item[msg]{Message: m, Status: job.StatusRunning, LeaseUntil: t0.Add(-time.Second), Attempt: 3, Failures: job.DefaultMaxErrors - 1})
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(context.Context, *job.Task[msg]) error {
 		t.Error("handler called at the limit")
 		return nil
 	}})
 
 	f.once(t.Context(), 1)
-	if it := f.store.item(m); it.Status != worker.StatusFailed || it.Failures != worker.DefaultMaxErrors {
+	if it := f.store.item(m); it.Status != job.StatusFailed || it.Failures != job.DefaultMaxErrors {
 		t.Errorf("item = %+v", it)
 	}
 	if got := f.deleted(); !slices.Equal(got, []string{"m-0"}) {
@@ -222,22 +223,22 @@ func TestLoop_FailuresAtLimit_FailsWithoutHandler(t *testing.T) {
 // canceling past the lease becomes canceled; running or finalizing past the lease is retaken.
 func TestLoop_ExistingItem_ResolvedByStatus(t *testing.T) {
 	for name, tc := range map[string]struct {
-		item       worker.Item[msg]
+		item       job.Item[msg]
 		handled    bool
-		status     worker.Status
+		status     job.Status
 		attempts   int
 		failures   int
 		deleted    bool
 		requeued   bool
 		requeueFor time.Duration
 	}{
-		"terminal":                  {item: worker.Item[msg]{Status: worker.StatusSucceeded, Attempt: 1}, status: worker.StatusSucceeded, attempts: 1, deleted: true},
-		"leased":                    {item: worker.Item[msg]{Status: worker.StatusRunning, LeaseUntil: t0.Add(90 * time.Second), Attempt: 1}, status: worker.StatusRunning, attempts: 1, deleted: true, requeued: true, requeueFor: 90 * time.Second},
-		"lease ends now":            {item: worker.Item[msg]{Status: worker.StatusRunning, LeaseUntil: t0, Attempt: 1}, status: worker.StatusRunning, attempts: 1, deleted: true, requeued: true, requeueFor: time.Second},
-		"canceling past the lease":  {item: worker.Item[msg]{Status: worker.StatusCanceling, LeaseUntil: t0.Add(-time.Second), Attempt: 1}, status: worker.StatusCanceled, attempts: 1, deleted: true},
-		"expired without release":   {item: worker.Item[msg]{Status: worker.StatusRunning, LeaseUntil: t0.Add(-time.Second), Attempt: 1}, handled: true, status: worker.StatusSucceeded, attempts: 2, failures: 1, deleted: true},
-		"expired after release":     {item: worker.Item[msg]{Status: worker.StatusRunning, LeaseUntil: t0.Add(-time.Second), Attempt: 1, ReleasedAttempt: 1}, handled: true, status: worker.StatusSucceeded, attempts: 2, deleted: true},
-		"finalizing past the lease": {item: worker.Item[msg]{Status: worker.StatusFinalizing, LeaseUntil: t0.Add(-time.Second), Attempt: 1}, handled: true, status: worker.StatusSucceeded, attempts: 2, failures: 1, deleted: true},
+		"terminal":                  {item: job.Item[msg]{Status: job.StatusSucceeded, Attempt: 1}, status: job.StatusSucceeded, attempts: 1, deleted: true},
+		"leased":                    {item: job.Item[msg]{Status: job.StatusRunning, LeaseUntil: t0.Add(90 * time.Second), Attempt: 1}, status: job.StatusRunning, attempts: 1, deleted: true, requeued: true, requeueFor: 90 * time.Second},
+		"lease ends now":            {item: job.Item[msg]{Status: job.StatusRunning, LeaseUntil: t0, Attempt: 1}, status: job.StatusRunning, attempts: 1, deleted: true, requeued: true, requeueFor: time.Second},
+		"canceling past the lease":  {item: job.Item[msg]{Status: job.StatusCanceling, LeaseUntil: t0.Add(-time.Second), Attempt: 1}, status: job.StatusCanceled, attempts: 1, deleted: true},
+		"expired without release":   {item: job.Item[msg]{Status: job.StatusRunning, LeaseUntil: t0.Add(-time.Second), Attempt: 1}, handled: true, status: job.StatusSucceeded, attempts: 2, failures: 1, deleted: true},
+		"expired after release":     {item: job.Item[msg]{Status: job.StatusRunning, LeaseUntil: t0.Add(-time.Second), Attempt: 1, ReleasedAttempt: 1}, handled: true, status: job.StatusSucceeded, attempts: 2, deleted: true},
+		"finalizing past the lease": {item: job.Item[msg]{Status: job.StatusFinalizing, LeaseUntil: t0.Add(-time.Second), Attempt: 1}, handled: true, status: job.StatusSucceeded, attempts: 2, failures: 1, deleted: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := message()
@@ -246,7 +247,7 @@ func TestLoop_ExistingItem_ResolvedByStatus(t *testing.T) {
 			it.Message = m
 			f.store.Put(it)
 			handled := false
-			_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(ctx context.Context, task *worker.Task[msg]) error {
+			_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(ctx context.Context, task *job.Task[msg]) error {
 				handled = true
 				if task.Claim.Attempt != tc.attempts {
 					t.Errorf("attempt = %d, want %d", task.Claim.Attempt, tc.attempts)
@@ -293,7 +294,7 @@ func TestLoop_JobMessages_DiscardsInvalidKeepsUnreadable(t *testing.T) {
 		`{"id":"job-1","type":"reports.job","tenant":"TENANT#t-1","body":{"id":1}}`,
 		jobBody(t, other),
 	)
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(context.Context, *worker.Task[msg]) error {
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(context.Context, *job.Task[msg]) error {
 		t.Error("handler called")
 		return nil
 	}})
@@ -316,7 +317,7 @@ func TestLoop_StopSignal_ReleasesJob(t *testing.T) {
 	m := message()
 	f := newFixture(t, jobBody(t, m))
 	ctx, cancel := context.WithCancel(t.Context())
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(ctx context.Context, task *worker.Task[msg]) error {
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(ctx context.Context, task *job.Task[msg]) error {
 		cancel()
 		select {
 		case <-task.Stopping():
@@ -326,15 +327,15 @@ func TestLoop_StopSignal_ReleasesJob(t *testing.T) {
 		if ctx.Err() != nil {
 			t.Error("the handler's context was canceled")
 		}
-		if _, err := task.Checkpoint(ctx, worker.Progress{Total: 10, Succeeded: 4}); err != nil {
+		if _, err := task.Checkpoint(ctx, job.Progress{Total: 10, Succeeded: 4}); err != nil {
 			return err
 		}
-		return worker.ErrReleased
+		return job.ErrReleased
 	}})
 
 	f.once(ctx, 1)
 	it := f.store.item(m)
-	if it.Status != worker.StatusRunning || it.ReleasedAttempt != 1 || it.Failures != 0 || !it.LeaseUntil.Equal(t0) || it.Progress.Succeeded != 4 {
+	if it.Status != job.StatusRunning || it.ReleasedAttempt != 1 || it.Failures != 0 || !it.LeaseUntil.Equal(t0) || it.Progress.Succeeded != 4 {
 		t.Errorf("released item = %+v", it)
 	}
 	if got := f.requeued(); !slices.Equal(got, []time.Duration{0}) {
@@ -382,12 +383,12 @@ func TestLoop_Protection_SetForKindPeriod(t *testing.T) {
 			f.deps.Protector = p
 			ctx, cancel := context.WithCancel(t.Context())
 			stopped := false
-			_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(ctx context.Context, task *worker.Task[msg]) error {
+			_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(ctx context.Context, task *job.Task[msg]) error {
 				cancel()
 				select {
 				case <-task.Stopping():
 					stopped = true
-					return worker.ErrReleased
+					return job.ErrReleased
 				case <-time.After(5 * time.Second):
 				}
 				return complete(ctx, task)
@@ -413,40 +414,40 @@ func TestLoop_Protection_SetForKindPeriod(t *testing.T) {
 func TestLoop_Heartbeat_FollowsTheItem(t *testing.T) {
 	const hb = 10 * time.Millisecond
 	for name, tc := range map[string]struct {
-		change     func(*worker.Item[msg])
+		change     func(*job.Item[msg])
 		release    bool
 		deleted    []string
 		visibility time.Duration
 	}{
 		"lease extended": {
-			change: func(it *worker.Item[msg]) { it.LeaseUntil = t0.Add(4 * time.Minute) }, release: true,
+			change: func(it *job.Item[msg]) { it.LeaseUntil = t0.Add(4 * time.Minute) }, release: true,
 			deleted: []string{"m-0"}, visibility: 4 * time.Minute,
 		},
 		"terminal": {
-			change:  func(it *worker.Item[msg]) { it.Status = worker.StatusSucceeded },
-			deleted: []string{"m-0"}, visibility: worker.DefaultLease,
+			change:  func(it *job.Item[msg]) { it.Status = job.StatusSucceeded },
+			deleted: []string{"m-0"}, visibility: job.DefaultLease,
 		},
 		"taken over": {
-			change:     func(it *worker.Item[msg]) { it.Attempt = 2 },
-			visibility: worker.DefaultLease,
+			change:     func(it *job.Item[msg]) { it.Attempt = 2 },
+			visibility: job.DefaultLease,
 		},
 		"lease expired and not extended": {
-			change:     func(it *worker.Item[msg]) { it.LeaseUntil = t0.Add(-time.Second) },
-			visibility: worker.DefaultLease,
+			change:     func(it *job.Item[msg]) { it.LeaseUntil = t0.Add(-time.Second) },
+			visibility: job.DefaultLease,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				m := message()
-				f := newFixtureWith(t, worker.Options{Heartbeat: hb}, nil, jobBody(t, m))
+				f := newFixtureWith(t, job.Options{Heartbeat: hb}, nil, jobBody(t, m))
 				p := &protector{}
 				f.deps.Protector = p
 				ticked := make(chan struct{})
-				_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(context.Context, *worker.Task[msg]) error {
+				_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(context.Context, *job.Task[msg]) error {
 					f.store.edit(m, tc.change)
 					<-ticked
 					if tc.release {
-						return worker.ErrReleased
+						return job.ErrReleased
 					}
 					return nil
 				}, Protect: 2 * time.Hour, Timeout: time.Hour})
@@ -516,7 +517,7 @@ func TestLoop_PrefixEvent_RoutedByPrefix(t *testing.T) {
 
 // Limits come from the queue: a lease longer than its visibility or a backoff longer than its delay is rejected.
 func TestRun_SpecBeyondQueueLimits_Rejected(t *testing.T) {
-	for name, spec := range map[string]worker.Spec[msg]{
+	for name, spec := range map[string]job.Spec[msg]{
 		"lease":   {Lease: 13 * time.Hour, Timeout: 24 * time.Hour},
 		"backoff": {Backoff: []time.Duration{16 * time.Minute}},
 	} {
@@ -536,7 +537,7 @@ func TestRun_SpecBeyondQueueLimits_Rejected(t *testing.T) {
 // A limit error names the queue whose limit the job kind passes.
 func TestRun_LeaseBeyondQueueVisibility_ErrorNamesQueue(t *testing.T) {
 	f := newFixture(t)
-	if err := f.reg.AddJob("import", worker.Spec[msg]{Handler: complete, Lease: 13 * time.Hour, Timeout: 24 * time.Hour}); err != nil {
+	if err := f.reg.AddJob("import", job.Spec[msg]{Handler: complete, Lease: 13 * time.Hour, Timeout: 24 * time.Hour}); err != nil {
 		t.Fatal(err)
 	}
 	_, err := build(t.Context(), f.deps)
@@ -550,7 +551,7 @@ func TestRun_LeaseBeyondQueueVisibility_ErrorNamesQueue(t *testing.T) {
 func TestNew_NoPeriodsNoRunCodec_Builds(t *testing.T) {
 	f := newFixture(t)
 	f.deps.RunCodec = nil
-	if err := f.reg.AddJob("import", worker.Spec[msg]{Handler: complete}); err != nil {
+	if err := f.reg.AddJob("import", job.Spec[msg]{Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := build(t.Context(), f.deps); err != nil {
@@ -560,7 +561,7 @@ func TestNew_NoPeriodsNoRunCodec_Builds(t *testing.T) {
 
 // A listed period needs a RunCodec to read the scheduled time back from its trigger job.
 func TestRun_PeriodWithoutRunCodec_Rejected(t *testing.T) {
-	f := newFixtureWith(t, worker.Options{}, []worker.Period{{Name: "hourly", Every: time.Hour}})
+	f := newFixtureWith(t, job.Options{}, []job.Period{{Name: "hourly", Every: time.Hour}})
 	f.deps.RunCodec = nil
 	if err := f.reg.AddScheduledFunc("hourly", 0, func(context.Context, time.Time) error { return nil }); err != nil {
 		t.Fatal(err)
@@ -573,12 +574,12 @@ func TestRun_PeriodWithoutRunCodec_Rejected(t *testing.T) {
 
 // A long scheduled task needs a RunCodec too: its trigger job carries the scheduled time.
 func TestRun_ScheduledJobsWithoutRunCodec_Rejected(t *testing.T) {
-	f := newFixtureWith(t, worker.Options{}, []worker.Period{{Name: "hourly", Every: time.Hour}})
+	f := newFixtureWith(t, job.Options{}, []job.Period{{Name: "hourly", Every: time.Hour}})
 	f.deps.RunCodec = nil
-	if err := f.reg.AddScheduledJobs("hourly", "import", func(context.Context, time.Time) ([]worker.Unit[msg], error) { return nil, nil }); err != nil {
+	if err := f.reg.AddScheduledJobs("hourly", "import", func(context.Context, time.Time) ([]registry.Unit[msg], error) { return nil, nil }); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.reg.AddJob("import", worker.Spec[msg]{Handler: complete}); err != nil {
+	if err := f.reg.AddJob("import", job.Spec[msg]{Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
 	_, err := build(t.Context(), f.deps)
@@ -642,16 +643,16 @@ func TestLoop_EventFails_ExtendsVisibilityByReceiveCount(t *testing.T) {
 func TestLoop_StoreFails_ExtendsVisibility(t *testing.T) {
 	expired := t0.Add(-time.Second)
 	for name, tc := range map[string]struct {
-		item    *worker.Item[msg]
+		item    *job.Item[msg]
 		fail    string
-		handler func(ctx context.Context, t *worker.Task[msg]) error
+		handler func(ctx context.Context, t *job.Task[msg]) error
 	}{
 		"can't take":                     {fail: "take"},
-		"can't read the item":            {item: &worker.Item[msg]{Status: worker.StatusRunning, LeaseUntil: t0.Add(time.Minute), Attempt: 1}, fail: "get"},
-		"can't retake":                   {item: &worker.Item[msg]{Status: worker.StatusRunning, LeaseUntil: expired, Attempt: 1}, fail: "retake"},
-		"can't finish the cancellation":  {item: &worker.Item[msg]{Status: worker.StatusCanceling, LeaseUntil: expired, Attempt: 1}, fail: "cancelExpired"},
-		"can't write the release":        {fail: "release", handler: func(context.Context, *worker.Task[msg]) error { return worker.ErrReleased }},
-		"can't write the failure":        {fail: "fail", handler: func(context.Context, *worker.Task[msg]) error { return errBoom }},
+		"can't read the item":            {item: &job.Item[msg]{Status: job.StatusRunning, LeaseUntil: t0.Add(time.Minute), Attempt: 1}, fail: "get"},
+		"can't retake":                   {item: &job.Item[msg]{Status: job.StatusRunning, LeaseUntil: expired, Attempt: 1}, fail: "retake"},
+		"can't finish the cancellation":  {item: &job.Item[msg]{Status: job.StatusCanceling, LeaseUntil: expired, Attempt: 1}, fail: "cancelExpired"},
+		"can't write the release":        {fail: "release", handler: func(context.Context, *job.Task[msg]) error { return job.ErrReleased }},
+		"can't write the failure":        {fail: "fail", handler: func(context.Context, *job.Task[msg]) error { return errBoom }},
 		"can't read the item at the end": {fail: "get", handler: complete},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -669,7 +670,7 @@ func TestLoop_StoreFails_ExtendsVisibility(t *testing.T) {
 			if h == nil {
 				h = complete
 			}
-			_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: h})
+			_ = f.reg.AddJob("import", job.Spec[msg]{Handler: h})
 
 			f.once(t.Context(), 1)
 			if got := f.visibility("m-0"); got != time.Minute {
@@ -708,9 +709,9 @@ func (h *hung) Unprotect(ctx context.Context) error {
 
 func TestLoop_ProtectHangs_EndsAtCallTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := newFixtureWith(t, worker.Options{CallTimeout: 3 * time.Second}, nil, jobBody(t, message()))
+		f := newFixtureWith(t, job.Options{CallTimeout: 3 * time.Second}, nil, jobBody(t, message()))
 		f.deps.Protector = &hung{op: "protect"}
-		_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: complete, Protect: 2 * time.Hour, Timeout: time.Hour})
+		_ = f.reg.AddJob("import", job.Spec[msg]{Handler: complete, Protect: 2 * time.Hour, Timeout: time.Hour})
 
 		start := time.Now()
 		f.once(t.Context(), 1)
@@ -728,9 +729,9 @@ func TestLoop_ProtectHangs_EndsAtCallTimeout(t *testing.T) {
 
 func TestLoop_UnprotectHangs_EndsAtCallTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := newFixtureWith(t, worker.Options{CallTimeout: 3 * time.Second}, nil, jobBody(t, message()))
+		f := newFixtureWith(t, job.Options{CallTimeout: 3 * time.Second}, nil, jobBody(t, message()))
 		f.deps.Protector = &hung{op: "unprotect"}
-		_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: complete, Protect: 2 * time.Hour, Timeout: time.Hour})
+		_ = f.reg.AddJob("import", job.Spec[msg]{Handler: complete, Protect: 2 * time.Hour, Timeout: time.Hour})
 
 		start := time.Now()
 		f.once(t.Context(), 1)

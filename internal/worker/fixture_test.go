@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sasaron/gobworker/internal/job"
 	"github.com/sasaron/gobworker/internal/memqueue"
 	"github.com/sasaron/gobworker/internal/memstore"
+	"github.com/sasaron/gobworker/internal/registry"
 	"github.com/sasaron/gobworker/internal/worker"
 )
 
@@ -21,7 +23,7 @@ const service = "reports"
 var t0 = time.Date(2026, 9, 27, 10, 0, 0, 0, time.UTC)
 
 // limits are those of an SQS queue with a redrive policy.
-var limits = worker.QueueLimits{
+var limits = job.QueueLimits{
 	MaxDelay: memqueue.DefaultMaxDelay, MaxVisibility: memqueue.DefaultMaxVisibility, MaxReceiveWait: memqueue.DefaultMaxReceiveWait, MaxReceives: 5, System: "aws.sqs",
 }
 
@@ -54,7 +56,7 @@ type queue struct {
 	counts map[string]int
 }
 
-func (q *queue) Receive(ctx context.Context, wait time.Duration) (worker.Received, bool, error) {
+func (q *queue) Receive(ctx context.Context, wait time.Duration) (job.Received, bool, error) {
 	r, ok, err := q.Queue.Receive(ctx, wait)
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -99,56 +101,56 @@ func (s *store) awaitGets(n int) {
 	<-ch
 }
 
-func (s *store) Take(ctx context.Context, svc string, m msg, lease time.Duration, now time.Time) (worker.Item[msg], error) {
+func (s *store) Take(ctx context.Context, svc string, m msg, lease time.Duration, now time.Time) (job.Item[msg], error) {
 	if err := s.record("take"); err != nil {
-		return worker.Item[msg]{}, err
+		return job.Item[msg]{}, err
 	}
 	return s.Store.Take(ctx, svc, m, lease, now)
 }
 
-func (s *store) Get(ctx context.Context, partition, jobID string) (worker.Item[msg], error) {
+func (s *store) Get(ctx context.Context, partition, jobID string) (job.Item[msg], error) {
 	if err := s.record("get"); err != nil {
-		return worker.Item[msg]{}, err
+		return job.Item[msg]{}, err
 	}
 	return s.Store.Get(ctx, partition, jobID)
 }
 
-func (s *store) Retake(ctx context.Context, seen worker.Item[msg], countFailure bool, maxErrors int, lease time.Duration, now time.Time) (worker.Item[msg], error) {
+func (s *store) Retake(ctx context.Context, seen job.Item[msg], countFailure bool, maxErrors int, lease time.Duration, now time.Time) (job.Item[msg], error) {
 	if err := s.record("retake"); err != nil {
-		return worker.Item[msg]{}, err
+		return job.Item[msg]{}, err
 	}
 	return s.Store.Retake(ctx, seen, countFailure, maxErrors, lease, now)
 }
 
-func (s *store) CancelExpired(ctx context.Context, c worker.Claim, now time.Time) error {
+func (s *store) CancelExpired(ctx context.Context, c job.Claim, now time.Time) error {
 	if err := s.record("cancelExpired"); err != nil {
 		return err
 	}
 	return s.Store.CancelExpired(ctx, c, now)
 }
 
-func (s *store) Release(ctx context.Context, c worker.Claim, now time.Time) error {
+func (s *store) Release(ctx context.Context, c job.Claim, now time.Time) error {
 	if err := s.record("release"); err != nil {
 		return err
 	}
 	return s.Store.Release(ctx, c, now)
 }
 
-func (s *store) Fail(ctx context.Context, c worker.Claim, reason string, permanent bool, maxErrors int, now time.Time) (worker.Item[msg], error) {
+func (s *store) Fail(ctx context.Context, c job.Claim, reason string, permanent bool, maxErrors int, now time.Time) (job.Item[msg], error) {
 	if err := s.record("fail"); err != nil {
-		return worker.Item[msg]{}, err
+		return job.Item[msg]{}, err
 	}
 	return s.Store.Fail(ctx, c, reason, permanent, maxErrors, now)
 }
 
 // item reads the item without recording a call.
-func (s *store) item(m msg) worker.Item[msg] {
+func (s *store) item(m msg) job.Item[msg] {
 	it, _ := s.Store.Get(context.Background(), m.Tenant, m.ID)
 	return it
 }
 
 // edit changes the item in place, as another worker or a cancel would.
-func (s *store) edit(m msg, fn func(*worker.Item[msg])) {
+func (s *store) edit(m msg, fn func(*job.Item[msg])) {
 	it := s.item(m)
 	fn(&it)
 	s.Put(it)
@@ -190,7 +192,7 @@ type fixture struct {
 	clock *clock
 	queue *queue
 	store *store
-	reg   *worker.Registry[msg]
+	reg   *registry.Registry[msg]
 	deps  worker.Deps[msg]
 	log   *bytes.Buffer
 	// initial is the number of messages the fixture was given.
@@ -199,10 +201,10 @@ type fixture struct {
 
 func newFixture(t *testing.T, bodies ...string) *fixture {
 	t.Helper()
-	return newFixtureWith(t, worker.Options{}, nil, bodies...)
+	return newFixtureWith(t, job.Options{}, nil, bodies...)
 }
 
-func newFixtureWith(t *testing.T, opts worker.Options, periods []worker.Period, bodies ...string) *fixture {
+func newFixtureWith(t *testing.T, opts job.Options, periods []job.Period, bodies ...string) *fixture {
 	t.Helper()
 	clk := &clock{now: t0}
 	f := &fixture{
@@ -210,7 +212,7 @@ func newFixtureWith(t *testing.T, opts worker.Options, periods []worker.Period, 
 		clock:   clk,
 		queue:   &queue{Queue: memqueue.New(memqueue.Options{Visibility: receiveVisibility, Limits: limits, Now: clk.Now}), counts: map[string]int{}},
 		store:   &store{Store: memstore.New[msg](itemCodec{}), fail: map[string]error{}},
-		reg:     worker.NewRegistry[msg](periods...),
+		reg:     registry.New[msg](periods...),
 		log:     &bytes.Buffer{},
 		initial: len(bodies),
 	}
@@ -222,10 +224,10 @@ func newFixtureWith(t *testing.T, opts worker.Options, periods []worker.Period, 
 	f.deps = worker.Deps[msg]{
 		Service: service,
 		Options: opts,
-		Queues: []worker.QueueConfig[msg]{
-			{Name: "jobs", Registries: []*worker.Registry[msg]{f.reg}},
+		Queues: []registry.QueueConfig[msg]{
+			{Name: "jobs", Registries: []*registry.Registry[msg]{f.reg}},
 		},
-		OpenQueue: func(context.Context, string) (worker.Queue, error) { return f.queue, nil },
+		OpenQueue: func(context.Context, string) (job.Queue, error) { return f.queue, nil },
 		Store:     f.store,
 		Codec:     codec{service: service},
 		RunCodec:  runCodec{},
@@ -311,8 +313,8 @@ func jobBody(t *testing.T, m msg) string {
 }
 
 // complete finishes the job's work and makes the item terminal.
-func complete(ctx context.Context, task *worker.Task[msg]) error {
-	if _, err := task.Checkpoint(ctx, worker.Progress{Total: 3, Succeeded: 3}); err != nil {
+func complete(ctx context.Context, task *job.Task[msg]) error {
+	if _, err := task.Checkpoint(ctx, job.Progress{Total: 3, Succeeded: 3}); err != nil {
 		return err
 	}
 	if err := task.Finalize(ctx); err != nil {
@@ -326,7 +328,7 @@ func itemName(value any) (event, string, error) {
 	e, _ := value.(event)
 	s, ok := e.Body["name"]
 	if !ok {
-		return e, "", worker.ErrUnreadable
+		return e, "", job.ErrUnreadable
 	}
 	return e, s, nil
 }

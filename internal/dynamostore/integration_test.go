@@ -15,8 +15,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"github.com/sasaron/gobworker/internal/dynamostore"
+	"github.com/sasaron/gobworker/internal/job"
 	"github.com/sasaron/gobworker/internal/storetest"
-	"github.com/sasaron/gobworker/internal/worker"
 )
 
 // client talks to the emulator at GOBWORKER_AWS_ENDPOINT and skips the test without one.
@@ -76,7 +76,7 @@ func tempTable(t *testing.T, api *dynamodb.Client) string {
 func TestTable_Conformance_Integration(t *testing.T) {
 	api := client(t)
 	name := tempTable(t, api)
-	tb, err := dynamostore.New(api, name, storetest.Codec{}, worker.Options{Location: storetest.Zone})
+	tb, err := dynamostore.New(api, name, storetest.Codec{}, job.Options{Location: storetest.Zone})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestTable_Conformance_Integration(t *testing.T) {
 func TestTable_ExpiresAt_Integration(t *testing.T) {
 	api := client(t)
 	name := tempTable(t, api)
-	tb, err := dynamostore.New(api, name, storetest.Codec{}, worker.Options{Location: storetest.Zone})
+	tb, err := dynamostore.New(api, name, storetest.Codec{}, job.Options{Location: storetest.Zone})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,11 +111,11 @@ func TestTable_ExpiresAt_Integration(t *testing.T) {
 	if _, ok := raw()["expires_at"]; ok {
 		t.Error("a running item has expires_at")
 	}
-	if _, err := tb.Fail(t.Context(), worker.ClaimOf(it), "boom", true, worker.DefaultMaxErrors, now); err != nil {
+	if _, err := tb.Fail(t.Context(), job.ClaimOf(it), "boom", true, job.DefaultMaxErrors, now); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := raw()["expires_at"].(*types.AttributeValueMemberN)
-	if want := strconv.FormatInt(now.Add(worker.DefaultRetention).Unix(), 10); got == nil || got.Value != want {
+	if want := strconv.FormatInt(now.Add(job.DefaultRetention).Unix(), 10); got == nil || got.Value != want {
 		t.Errorf("expires_at = %v, want %s", got, want)
 	}
 }
@@ -147,7 +147,7 @@ func losingTable(t *testing.T) (*dynamostore.Table[storetest.Msg], *losing) {
 	transport := &losing{}
 	o := api.Options()
 	o.HTTPClient = &http.Client{Transport: transport}
-	tb, err := dynamostore.New(dynamodb.New(o), name, storetest.Codec{}, worker.Options{Location: storetest.Zone})
+	tb, err := dynamostore.New(dynamodb.New(o), name, storetest.Codec{}, job.Options{Location: storetest.Zone})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestTable_RetakeAnswerLost_CountsOneFailure_Integration(t *testing.T) {
 		t.Fatal(err)
 	}
 	transport.lose = true
-	it, err = tb.Retake(t.Context(), it, true, worker.DefaultMaxErrors, time.Minute, now.Add(2*time.Minute))
+	it, err = tb.Retake(t.Context(), it, true, job.DefaultMaxErrors, time.Minute, now.Add(2*time.Minute))
 	if err != nil || transport.lose || it.Attempt != 2 || it.Failures != 1 {
 		t.Errorf("Retake() = %+v, %v, want attempt 2 with 1 failure after a lost answer", it, err)
 	}

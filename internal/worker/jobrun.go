@@ -5,6 +5,9 @@ import (
 	"errors"
 	"time"
 
+	"github.com/sasaron/gobworker/internal/job"
+	"github.com/sasaron/gobworker/internal/telemetry"
+
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
@@ -17,7 +20,7 @@ func (l *Loop[M]) handleJob(ctx context.Context, d *delivery[M], m M) {
 	d.span.SetAttributes(append(l.jobAttrs(ref), l.codec.Attributes(m)...)...)
 	spec, ok := d.ln.handlers.Jobs[ref.Kind]
 	if !ok {
-		d.keep(ctx, FailNoHandler, "no handler for the kind")
+		d.keep(ctx, telemetry.FailNoHandler, "no handler for the kind")
 		return
 	}
 	it, ok := l.claim(ctx, d, m, spec)
@@ -28,7 +31,7 @@ func (l *Loop[M]) handleJob(ctx context.Context, d *delivery[M], m M) {
 }
 
 // claim takes the item. When it can't, it settles the message and returns false.
-func (l *Loop[M]) claim(ctx context.Context, d *delivery[M], m M, spec Spec[M]) (Item[M], bool) {
+func (l *Loop[M]) claim(ctx context.Context, d *delivery[M], m M, spec job.Spec[M]) (job.Item[M], bool) {
 	// A take cut off by the stop signal may have been written, and nobody would hold it.
 	ctx = context.WithoutCancel(ctx)
 	lease := spec.Lease
@@ -39,17 +42,17 @@ func (l *Loop[M]) claim(ctx context.Context, d *delivery[M], m M, spec Spec[M]) 
 	if err == nil {
 		return it, true
 	}
-	if !errors.Is(err, ErrExists) {
-		d.retry(ctx, FailStore, "can't write the job item", "error", err)
-		return Item[M]{}, false
+	if !errors.Is(err, job.ErrExists) {
+		d.retry(ctx, telemetry.FailStore, "can't write the job item", "error", err)
+		return job.Item[M]{}, false
 	}
 	ref := m.JobRef()
 	gctx, cancel := context.WithTimeout(ctx, l.opts.CallTimeout)
 	it, err = l.store.Get(gctx, ref.Partition, ref.ID)
 	cancel()
 	if err != nil {
-		d.retry(ctx, FailStore, "can't read the job item", "error", err)
-		return Item[M]{}, false
+		d.retry(ctx, telemetry.FailStore, "can't read the job item", "error", err)
+		return job.Item[M]{}, false
 	}
 	if it.Status.Terminal() {
 		d.ack(ctx)
@@ -57,26 +60,26 @@ func (l *Loop[M]) claim(ctx context.Context, d *delivery[M], m M, spec Spec[M]) 
 	}
 	if !it.LeaseUntil.Before(now) {
 		// Another worker holds it. At the lease's last instant a zero delay would come straight back.
-		d.requeue(ctx, RequeueLeaseHeld, max(it.LeaseUntil.Sub(now), time.Second))
+		d.requeue(ctx, telemetry.RequeueLeaseHeld, max(it.LeaseUntil.Sub(now), time.Second))
 		return it, false
 	}
-	if it.Status == StatusRunning || it.Status == StatusFinalizing {
+	if it.Status == job.StatusRunning || it.Status == job.StatusFinalizing {
 		return l.retake(ctx, d, it, spec.MaxErrors, lease, now)
 	}
 	cctx, cancel := context.WithTimeout(ctx, l.opts.CallTimeout)
-	err = l.store.CancelExpired(cctx, ClaimOf(it), now)
+	err = l.store.CancelExpired(cctx, job.ClaimOf(it), now)
 	cancel()
 	if err != nil {
 		d.retry(ctx, writeFailure(err), "can't finish the cancellation", "error", err)
 		return it, false
 	}
-	it.Status, it.FinishedAt = StatusCanceled, now
+	it.Status, it.FinishedAt = job.StatusCanceled, now
 	d.terminated(ctx, it)
 	d.ack(ctx)
 	return it, false
 }
 
-func (l *Loop[M]) retake(ctx context.Context, d *delivery[M], seen Item[M], maxErrors int, lease time.Duration, now time.Time) (Item[M], bool) {
+func (l *Loop[M]) retake(ctx context.Context, d *delivery[M], seen job.Item[M], maxErrors int, lease time.Duration, now time.Time) (job.Item[M], bool) {
 	// No release and no failure on this attempt: the worker was killed or the handler stopped between steps.
 	countFailure := seen.ReleasedAttempt != seen.Attempt && seen.FailureAttempt != seen.Attempt
 	rctx, cancel := context.WithTimeout(ctx, l.opts.CallTimeout)
@@ -101,11 +104,11 @@ func (l *Loop[M]) retake(ctx context.Context, d *delivery[M], seen Item[M], maxE
 }
 
 // jobRun is the state while a handler runs. Only its worker's goroutine touches it.
-type jobRun[M Message] struct {
+type jobRun[M job.Message] struct {
 	l     *Loop[M]
 	d     *delivery[M]
-	spec  Spec[M]
-	claim Claim
+	spec  job.Spec[M]
+	claim job.Claim
 	// extending false leaves the message to redelivery.
 	extending bool
 	// expired means the last tick saw the lease run out.
@@ -120,9 +123,9 @@ type jobRun[M Message] struct {
 	overdueCounted bool
 }
 
-func (l *Loop[M]) run(ctx context.Context, d *delivery[M], spec Spec[M], it Item[M]) {
+func (l *Loop[M]) run(ctx context.Context, d *delivery[M], spec job.Spec[M], it job.Item[M]) {
 	d.logger = d.logger.With("attempt", it.Attempt)
-	jr := &jobRun[M]{l: l, d: d, spec: spec, claim: ClaimOf(it), extending: true, overdueAt: it.CreatedAt.Add(spec.Timeout), hold: &hold{length: spec.Protect, logger: d.logger}}
+	jr := &jobRun[M]{l: l, d: d, spec: spec, claim: job.ClaimOf(it), extending: true, overdueAt: it.CreatedAt.Add(spec.Timeout), hold: &hold{length: spec.Protect, logger: d.logger}}
 	hctx := l.codec.Context(context.WithoutCancel(ctx), it.Message)
 	if ctx.Err() != nil {
 		jr.released(hctx)
@@ -132,7 +135,7 @@ func (l *Loop[M]) run(ctx context.Context, d *delivery[M], spec Spec[M], it Item
 	l.protection.protect(hctx, jr.hold)
 
 	stop := make(chan struct{})
-	task := NewTask(it, l.store, stop, spec.Lease, l.now)
+	task := job.NewTask(it, l.store, stop, spec.Lease, l.now)
 	task.LastAttempt = it.Failures+1 >= spec.MaxErrors
 	done := make(chan error, 1)
 	go func() {
@@ -196,16 +199,16 @@ func (jr *jobRun[M]) tick(ctx context.Context) {
 
 // ended records the end of the job when this attempt wrote it. The handler never writes failed, so a
 // failed item is another worker's takeover at the limit, which keeps the attempt as CancelExpired does.
-func (jr *jobRun[M]) ended(ctx context.Context, cur Item[M]) {
-	if cur.Attempt == jr.claim.Attempt && cur.Status != StatusFailed && !ExpiredCancel(cur) {
+func (jr *jobRun[M]) ended(ctx context.Context, cur job.Item[M]) {
+	if cur.Attempt == jr.claim.Attempt && cur.Status != job.StatusFailed && !job.ExpiredCancel(cur) {
 		jr.d.terminated(ctx, cur)
 	}
 }
 
 // overdue reports a job still running past its timeout with a short span; the job span is sent
 // only when the handler returns.
-func (jr *jobRun[M]) overdue(ctx context.Context, cur Item[M]) {
-	if cur.Status != StatusRunning || jr.l.now().Before(jr.overdueAt) {
+func (jr *jobRun[M]) overdue(ctx context.Context, cur job.Item[M]) {
+	if cur.Status != job.StatusRunning || jr.l.now().Before(jr.overdueAt) {
 		return
 	}
 	jr.l.markJob(ctx, "worker.job.overdue", jr.l.names.Overdue, cur.Message)
@@ -224,7 +227,7 @@ func (jr *jobRun[M]) finish(ctx context.Context, err error) {
 	switch {
 	case err == nil:
 		jr.finished(ctx)
-	case errors.Is(err, ErrReleased):
+	case errors.Is(err, job.ErrReleased):
 		jr.released(ctx)
 	default:
 		jr.failed(ctx, err)
@@ -236,13 +239,13 @@ func (jr *jobRun[M]) finished(ctx context.Context) {
 	cur, err := jr.l.store.Get(gctx, jr.claim.Partition, jr.claim.JobID)
 	cancel()
 	if err != nil {
-		jr.d.retry(ctx, FailStore, "can't read the job item", "error", err)
+		jr.d.retry(ctx, telemetry.FailStore, "can't read the job item", "error", err)
 		return
 	}
 	if !cur.Status.Terminal() {
-		kind := FailNotTerminal
+		kind := telemetry.FailNotTerminal
 		if cur.Attempt != jr.claim.Attempt {
-			kind = FailTakenOver
+			kind = telemetry.FailTakenOver
 		}
 		jr.d.keep(ctx, kind, "handler returned without a terminal item", "status", cur.Status)
 		return
@@ -260,39 +263,39 @@ func (jr *jobRun[M]) released(ctx context.Context) {
 		return
 	}
 	jr.d.logger.InfoContext(ctx, "released the job on stop signal")
-	jr.d.requeue(ctx, RequeueReleased, 0)
+	jr.d.requeue(ctx, telemetry.RequeueReleased, 0)
 }
 
 func (jr *jobRun[M]) failed(ctx context.Context, cause error) {
 	fctx, cancel := context.WithTimeout(ctx, jr.l.opts.CallTimeout)
-	cur, err := jr.l.store.Fail(fctx, jr.claim, cause.Error(), IsPermanent(cause), jr.spec.MaxErrors, jr.l.now())
+	cur, err := jr.l.store.Fail(fctx, jr.claim, cause.Error(), job.IsPermanent(cause), jr.spec.MaxErrors, jr.l.now())
 	cancel()
 	if err != nil {
 		jr.d.retry(ctx, writeFailure(err), "can't write the failure", "error", err, "cause", cause)
 		return
 	}
 	jr.d.logger.WarnContext(ctx, "job handler failed", "failures", cur.Failures, "error", cause)
-	kind := FailHandler
-	if IsPermanent(cause) {
-		kind = FailPermanent
+	kind := telemetry.FailHandler
+	if job.IsPermanent(cause) {
+		kind = telemetry.FailPermanent
 	}
 	jr.d.fail(failureOf(cause, kind))
 	switch {
 	case cur.Status.Terminal():
 		jr.d.terminated(ctx, cur)
 		jr.d.ack(ctx)
-	case cur.Status == StatusCanceling:
+	case cur.Status == job.StatusCanceling:
 		// A delay would leave it canceling for that long.
-		jr.d.requeue(ctx, RequeueCanceling, 0)
+		jr.d.requeue(ctx, telemetry.RequeueCanceling, 0)
 	default:
-		jr.d.requeue(ctx, RequeueBackoff, jr.l.backoff(jr.spec, cur.Failures))
+		jr.d.requeue(ctx, telemetry.RequeueBackoff, jr.l.backoff(jr.spec, cur.Failures))
 	}
 }
 
 // backoff jitters the wait by 10% so jobs that failed together aren't requeued together. requeue
 // caps it at the queue's maximum delay.
-func (l *Loop[M]) backoff(spec Spec[M], failures int) time.Duration {
-	return l.jitter(BackoffAfter(spec, failures))
+func (l *Loop[M]) backoff(spec job.Spec[M], failures int) time.Duration {
+	return l.jitter(job.BackoffAfter(spec, failures))
 }
 
 // markJob sends a short span at once.
@@ -302,14 +305,14 @@ func (l *Loop[M]) markJob(ctx context.Context, name, flag string, m M) {
 	span.End()
 }
 
-func (l *Loop[M]) jobAttrs(ref Ref) []attribute.KeyValue {
+func (l *Loop[M]) jobAttrs(ref job.Ref) []attribute.KeyValue {
 	return []attribute.KeyValue{attribute.String(l.names.JobKind, ref.Kind), attribute.String(l.names.JobID, ref.ID)}
 }
 
 // writeFailure tells a write refused because the job is no longer this attempt's from a failing store.
 func writeFailure(err error) string {
-	if errors.Is(err, ErrConflict) {
-		return FailTakenOver
+	if errors.Is(err, job.ErrConflict) {
+		return telemetry.FailTakenOver
 	}
-	return FailStore
+	return telemetry.FailStore
 }

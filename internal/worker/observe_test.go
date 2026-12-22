@@ -16,7 +16,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
-	"github.com/sasaron/gobworker/internal/worker"
+	"github.com/sasaron/gobworker/internal/job"
 )
 
 // The loop makes its instruments from the global providers when built, so these tests aren't
@@ -41,7 +41,7 @@ func readMetrics(t *testing.T) *sdkmetric.ManualReader {
 }
 
 // observed is a fixture under the prefix "acme", so the names below are checked as literals.
-func observed(t *testing.T, opts worker.Options, bodies ...string) *fixture {
+func observed(t *testing.T, opts job.Options, bodies ...string) *fixture {
 	t.Helper()
 	opts.Prefix = "acme"
 	return newFixtureWith(t, opts, nil, bodies...)
@@ -101,7 +101,7 @@ func asStrings(vs []attribute.Value) []string {
 // names, so all of them are fixed here as literals.
 func TestLoop_HandleSpanNames_Fixed(t *testing.T) {
 	sr := recordSpans(t)
-	f := observed(t, worker.Options{}, eventBody(t, "item.created", "a"), eventBody(t, "item.created", "later"),
+	f := observed(t, job.Options{}, eventBody(t, "item.created", "a"), eventBody(t, "item.created", "later"),
 		eventBody(t, "item.created", "fail"), `{"Type":"Notification","Message":"{}"}`)
 	f.queue.counts["m-2"] = 6
 	_ = f.reg.Subscribe("item.created", func(_ context.Context, v any) (time.Duration, error) {
@@ -135,9 +135,9 @@ func TestLoop_HandleSpanNames_Fixed(t *testing.T) {
 func TestLoop_JobSpanNames_Fixed(t *testing.T) {
 	sr := recordSpans(t)
 	m := message()
-	f := observed(t, worker.Options{}, jobBody(t, m))
-	f.store.Put(worker.Item[msg]{Message: m, Status: worker.StatusRunning, LeaseUntil: t0.Add(-time.Second), Attempt: 1, ReleasedAttempt: 1, Failures: worker.DefaultMaxErrors - 1})
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(context.Context, *worker.Task[msg]) error { return errBoom }})
+	f := observed(t, job.Options{}, jobBody(t, m))
+	f.store.Put(job.Item[msg]{Message: m, Status: job.StatusRunning, LeaseUntil: t0.Add(-time.Second), Attempt: 1, ReleasedAttempt: 1, Failures: job.DefaultMaxErrors - 1})
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(context.Context, *job.Task[msg]) error { return errBoom }})
 
 	f.once(t.Context(), 1)
 	for key, want := range map[attribute.Key]string{"acme.job.kind": "import", "acme.job.id": "job-1", "acme.job.status": "failed"} {
@@ -150,9 +150,9 @@ func TestLoop_JobSpanNames_Fixed(t *testing.T) {
 func TestLoop_LeaseExpiredSpanNames_Fixed(t *testing.T) {
 	sr := recordSpans(t)
 	m := message()
-	f := observed(t, worker.Options{}, jobBody(t, m))
-	f.store.Put(worker.Item[msg]{Message: m, Status: worker.StatusRunning, LeaseUntil: t0.Add(-time.Second), Attempt: 1})
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: complete})
+	f := observed(t, job.Options{}, jobBody(t, m))
+	f.store.Put(job.Item[msg]{Message: m, Status: job.StatusRunning, LeaseUntil: t0.Add(-time.Second), Attempt: 1})
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: complete})
 
 	f.once(t.Context(), 1)
 	for key, want := range map[attribute.Key]string{"acme.worker.service": service, "acme.job.kind": "import", "acme.job.id": "job-1", "tenant": "TENANT#t-1"} {
@@ -170,13 +170,13 @@ func TestLoop_OverdueSpanNames_Fixed(t *testing.T) {
 		sr := recordSpans(t)
 		const hb = 10 * time.Millisecond
 		m := message()
-		f := observed(t, worker.Options{Heartbeat: hb}, jobBody(t, m))
-		_ = f.reg.AddJob("import", worker.Spec[msg]{Timeout: time.Hour, Handler: func(context.Context, *worker.Task[msg]) error {
+		f := observed(t, job.Options{Heartbeat: hb}, jobBody(t, m))
+		_ = f.reg.AddJob("import", job.Spec[msg]{Timeout: time.Hour, Handler: func(context.Context, *job.Task[msg]) error {
 			later := t0.Add(2 * time.Hour)
 			f.clock.set(later)
-			f.store.edit(m, func(it *worker.Item[msg]) { it.LeaseUntil = later.Add(worker.DefaultLease) })
+			f.store.edit(m, func(it *job.Item[msg]) { it.LeaseUntil = later.Add(job.DefaultLease) })
 			f.store.awaitGets(1)
-			return worker.ErrReleased
+			return job.ErrReleased
 		}})
 
 		f.once(t.Context(), 1)
@@ -201,7 +201,7 @@ func TestLoop_CounterNames_Fixed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := observed(t, worker.Options{}, string(mismatchBody), eventBody(t, "item.created", "a"))
+	f := observed(t, job.Options{}, string(mismatchBody), eventBody(t, "item.created", "a"))
 	f.queue.counts["m-1"] = 2
 	_ = f.reg.Subscribe("item.created", func(context.Context, any) (time.Duration, error) { return 0, nil })
 

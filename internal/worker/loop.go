@@ -1,3 +1,6 @@
+// Package worker implements gobworker: it runs jobs and event handlers from a message queue. A job
+// keeps its state in a job item, so a job survives redelivery, worker restarts and deploys, and runs
+// to a terminal status at most once per attempt number.
 package worker
 
 import (
@@ -12,38 +15,42 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sasaron/gobworker/internal/job"
+	"github.com/sasaron/gobworker/internal/registry"
+	"github.com/sasaron/gobworker/internal/telemetry"
+
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
 
 // Deps are what a Loop runs on.
-type Deps[M Message] struct {
+type Deps[M job.Message] struct {
 	// Service names the service in items, logs and telemetry.
 	Service string
 	// Options fill the zero fields of the registries' job kinds; zero fields take the library defaults.
-	Options Options
+	Options job.Options
 	// Queues name the queues the loop reads, how many messages it handles at once on each, and the
 	// registries, or parts of registries, that handle them. They are read independently: no limit is
 	// shared across them and none is read first.
-	Queues []QueueConfig[M]
+	Queues []registry.QueueConfig[M]
 	// OpenQueue opens a queue Queues names. The loop calls it once per queue, on the first of Run,
 	// Once and a job the default dispatcher sends there, and again only after a failed call; the
 	// context has a CallTimeout deadline and ends when OpenQueue returns.
-	OpenQueue func(ctx context.Context, name string) (Queue, error)
+	OpenQueue func(ctx context.Context, name string) (job.Queue, error)
 	// Store keeps the job items.
-	Store Store[M]
+	Store job.Store[M]
 	// Codec reads queue bodies and writes the messages the loop sends.
-	Codec Codec[M]
+	Codec job.Codec[M]
 	// RunCodec is needed when a registry lists periods.
-	RunCodec RunCodec[M]
+	RunCodec job.RunCodec[M]
 	// Dispatch starts the jobs the library sends itself: the units of long scheduled tasks, and the jobs
 	// of Trigger and Rerun. A caller may route a kind or write through its own outbox; workers call it
 	// concurrently. When nil, each job goes to the queue Queues names for its kind, opened on its first
 	// job, and New rejects a unit kind that no queue handles.
 	Dispatch func(ctx context.Context, m M) error
 	// Protector may be nil: then nothing is protected. It protects while any job runs.
-	Protector Protector
+	Protector job.Protector
 	// Now is time.Now when nil. Workers call it concurrently.
 	Now func() time.Time
 	// Logger is slog.Default() when nil.
@@ -57,7 +64,7 @@ type Deps[M Message] struct {
 }
 
 // Loop receives messages from the queues Deps.Queues names and handles them.
-type Loop[M Message] struct {
+type Loop[M job.Message] struct {
 	env[M]
 
 	deps                   Deps[M]
@@ -73,23 +80,23 @@ type Loop[M Message] struct {
 // New checks the dependencies, the options and the shape of the configuration. It opens nothing, so
 // a process that only calls Trigger or Rerun opens no queue it does not send to. Run and Once open
 // the queues and check the job kinds against their limits.
-func New[M Message](d Deps[M]) (*Loop[M], error) {
+func New[M job.Message](d Deps[M]) (*Loop[M], error) {
 	if d.Service == "" || d.OpenQueue == nil || d.Store == nil || d.Codec == nil {
 		return nil, errors.New("gobworker: missing dependencies")
 	}
 	now, logger := orNow(d.Now), orLogger(d.Logger)
-	opts, err := ResolveOptions(d.Options)
+	opts, err := job.ResolveOptions(d.Options)
 	if err != nil {
 		return nil, err
 	}
-	d.Queues = CloneQueues(d.Queues)
-	cfg := Config[M]{Queues: d.Queues}
+	d.Queues = registry.CloneQueues(d.Queues)
+	cfg := registry.Config[M]{Queues: d.Queues}
 	routes, jobKinds, err := cfg.Routes(opts)
 	if err != nil {
 		return nil, err
 	}
-	n := NewNames(opts.Prefix)
-	ins, err := NewInstruments(orMeterProvider(d.MeterProvider).Meter(Scope), n, opts.Semconv)
+	n := telemetry.NewNames(opts.Prefix)
+	ins, err := telemetry.NewInstruments(orMeterProvider(d.MeterProvider).Meter(telemetry.Scope), n, opts.Semconv)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +109,7 @@ func New[M Message](d Deps[M]) (*Loop[M], error) {
 			return nil, err
 		}
 	}
-	queues := newQueueDispatcher(d.Service, d.Codec, func(ctx context.Context, name string) (Queue, error) {
+	queues := newQueueDispatcher(d.Service, d.Codec, func(ctx context.Context, name string) (job.Queue, error) {
 		return openQueue(ctx, d, name, opts.CallTimeout)
 	}, routes)
 	dispatch := d.Dispatch
@@ -122,7 +129,7 @@ func New[M Message](d Deps[M]) (*Loop[M], error) {
 			rand:       orRand(d.Rand),
 			opts:       opts,
 			names:      n,
-			tracer:     orTracerProvider(d.TracerProvider).Tracer(Scope),
+			tracer:     orTracerProvider(d.TracerProvider).Tracer(telemetry.Scope),
 			metrics:    ins,
 			protection: newProtection(d.Protector, now, opts.CallTimeout, logger),
 		},
@@ -189,8 +196,8 @@ func (l *Loop[M]) checkUnchanged() error {
 // openQueues tries every queue so that one deploy reports all the missing ones, not just the first.
 // open keeps what it opened, so a queue that Trigger or Rerun opened, or that opened before another
 // failed, is not opened again.
-func openQueues[M Message](ctx context.Context, d Deps[M], open func(ctx context.Context, name string) (Queue, error)) ([]Queue, error) {
-	queues := make([]Queue, len(d.Queues))
+func openQueues[M job.Message](ctx context.Context, d Deps[M], open func(ctx context.Context, name string) (job.Queue, error)) ([]job.Queue, error) {
+	queues := make([]job.Queue, len(d.Queues))
 	var parts []string
 	var errs []any
 	for i, qc := range d.Queues {
@@ -211,7 +218,7 @@ func openQueues[M Message](ctx context.Context, d Deps[M], open func(ctx context
 	return queues, nil
 }
 
-func openQueue[M Message](ctx context.Context, d Deps[M], name string, timeout time.Duration) (Queue, error) {
+func openQueue[M job.Message](ctx context.Context, d Deps[M], name string, timeout time.Duration) (job.Queue, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	q, err := d.OpenQueue(ctx, name)

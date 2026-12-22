@@ -12,9 +12,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 
+	"github.com/sasaron/gobworker/internal/job"
 	"github.com/sasaron/gobworker/internal/queuetest"
 	"github.com/sasaron/gobworker/internal/sqsqueue"
-	"github.com/sasaron/gobworker/internal/worker"
 )
 
 // newQueue creates a queue per test at GOBWORKER_AWS_ENDPOINT and skips the test without one.
@@ -71,7 +71,7 @@ func newQueueWithLimit(t *testing.T, maxReceives int) (q, dead *sqsqueue.Queue) 
 	return q, dead
 }
 
-func receive(t *testing.T, q *sqsqueue.Queue, wait time.Duration) (worker.Received, bool) {
+func receive(t *testing.T, q *sqsqueue.Queue, wait time.Duration) (job.Received, bool) {
 	t.Helper()
 	r, ok, err := q.Receive(t.Context(), wait)
 	if err != nil {
@@ -149,7 +149,7 @@ func TestQueue_Requeue_Integration(t *testing.T) {
 }
 
 func TestQueue_Conformance_Integration(t *testing.T) {
-	queuetest.Run(t, func(t *testing.T, maxReceives int) worker.Queue {
+	queuetest.Run(t, func(t *testing.T, maxReceives int) job.Queue {
 		t.Helper()
 		q, _ := newQueueWithLimit(t, maxReceives)
 		return q

@@ -6,6 +6,9 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/sasaron/gobworker/internal/job"
+	"github.com/sasaron/gobworker/internal/telemetry"
+
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
@@ -14,10 +17,10 @@ import (
 
 // delivery is one received message and how it ends: ack (delete), requeue (send again and delete),
 // retry (extend visibility and keep), or keep (leave as is).
-type delivery[M Message] struct {
+type delivery[M job.Message] struct {
 	l      *Loop[M]
 	ln     *lane[M]
-	r      Received
+	r      job.Received
 	logger *slog.Logger
 	span   trace.Span
 	// typ is the decoded type, empty when unread.
@@ -107,13 +110,13 @@ func (d *delivery[M]) extend(ctx context.Context, leaseUntil time.Time) {
 }
 
 // The decode error is not logged: it quotes the unread values.
-func (l *Loop[M]) handle(ctx context.Context, ln *lane[M], r Received) {
+func (l *Loop[M]) handle(ctx context.Context, ln *lane[M], r job.Received) {
 	name := "worker.handle"
 	attrs := []attribute.KeyValue{attribute.String(l.names.Service, l.service), attribute.String(l.names.Queue, ln.name), attribute.Int(l.names.ReceiveCount, r.ReceiveCount)}
 	if l.opts.Semconv {
-		name = SemProcess + " " + ln.name
-		attrs = append(attrs, attribute.String(SemSystem, ln.limits.System), attribute.String(SemOperationName, SemProcess),
-			attribute.String(SemOperationType, SemProcess), attribute.String(SemDestination, ln.name), attribute.String(SemMessageID, r.ID))
+		name = telemetry.SemProcess + " " + ln.name
+		attrs = append(attrs, attribute.String(telemetry.SemSystem, ln.limits.System), attribute.String(telemetry.SemOperationName, telemetry.SemProcess),
+			attribute.String(telemetry.SemOperationType, telemetry.SemProcess), attribute.String(telemetry.SemDestination, ln.name), attribute.String(telemetry.SemMessageID, r.ID))
 	}
 	ctx, span := l.tracer.Start(ctx, name, trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attrs...))
 	defer span.End()
@@ -122,28 +125,28 @@ func (l *Loop[M]) handle(ctx context.Context, ln *lane[M], r Received) {
 	env, err := l.codec.Decode(r.Body)
 	d.describe(env)
 	switch {
-	case errors.Is(err, ErrInvalid):
+	case errors.Is(err, job.ErrInvalid):
 		d.discard(ctx, err)
 		return
 	case err != nil:
-		d.keep(ctx, FailUnreadable, "unreadable message")
+		d.keep(ctx, telemetry.FailUnreadable, "unreadable message")
 		return
 	}
-	if env.Kind == JobEnvelope {
-		if err := CheckRef(env.Job.JobRef()); err != nil {
+	if env.Kind == job.JobEnvelope {
+		if err := job.CheckRef(env.Job.JobRef()); err != nil {
 			d.discard(ctx, err)
 			return
 		}
 	}
 	switch env.Kind {
-	case DropEnvelope:
+	case job.DropEnvelope:
 		d.ack(ctx)
-	case JobEnvelope:
+	case job.JobEnvelope:
 		l.handleJob(ctx, d, env.Job)
-	case EventEnvelope:
+	case job.EventEnvelope:
 		l.handleEvent(ctx, d, env)
 	default:
-		d.keep(ctx, FailUnreadable, "unknown envelope kind")
+		d.keep(ctx, telemetry.FailUnreadable, "unknown envelope kind")
 	}
 }
 
@@ -151,11 +154,11 @@ func (l *Loop[M]) handle(ctx context.Context, ln *lane[M], r Received) {
 func (d *delivery[M]) discard(ctx context.Context, err error) {
 	d.logger.ErrorContext(ctx, "discarded an invalid message", "error", err)
 	d.l.metrics.Discarded.Add(ctx, 1, metric.WithAttributes(attribute.String(d.l.names.Service, d.l.service), attribute.String(d.l.names.EventType, d.typ)))
-	d.fail(FailInvalid)
+	d.fail(telemetry.FailInvalid)
 	d.ack(ctx)
 }
 
-func (d *delivery[M]) describe(env Envelope[M]) {
+func (d *delivery[M]) describe(env job.Envelope[M]) {
 	if env.ID != "" || env.Type != "" {
 		d.logger = d.logger.With("event_id", env.ID, "event_type", env.Type)
 	}
@@ -175,10 +178,10 @@ func (d *delivery[M]) describe(env Envelope[M]) {
 
 // handleEvent calls every subscriber, also after one fails, so that one registry's failure does not
 // keep the event from the others. The first failure settles the message, else the longest requeueAfter.
-func (l *Loop[M]) handleEvent(ctx context.Context, d *delivery[M], env Envelope[M]) {
+func (l *Loop[M]) handleEvent(ctx context.Context, d *delivery[M], env job.Envelope[M]) {
 	fns := d.ln.handlers.Subscribers(env.Key)
 	if len(fns) == 0 {
-		d.keep(ctx, FailNoHandler, "no subscriber")
+		d.keep(ctx, telemetry.FailNoHandler, "no subscriber")
 		return
 	}
 	// Like a job handler, a subscriber finishes the message it has on the stop signal.
@@ -196,7 +199,7 @@ func (l *Loop[M]) handleEvent(ctx context.Context, d *delivery[M], env Envelope[
 			after = max(after, a)
 		case failed == nil:
 			failed = err
-		case errors.Is(err, ErrUnreadable):
+		case errors.Is(err, job.ErrUnreadable):
 			d.logger.WarnContext(ctx, "another subscriber can't read the body")
 		default:
 			d.logger.WarnContext(ctx, "another subscriber failed too", "error", err)
@@ -207,12 +210,12 @@ func (l *Loop[M]) handleEvent(ctx context.Context, d *delivery[M], env Envelope[
 
 func (d *delivery[M]) settle(ctx context.Context, after time.Duration, err error) {
 	switch {
-	case errors.Is(err, ErrUnreadable):
-		d.keep(ctx, FailUnreadable, "unreadable body")
+	case errors.Is(err, job.ErrUnreadable):
+		d.keep(ctx, telemetry.FailUnreadable, "unreadable body")
 	case err != nil:
-		d.retry(ctx, failureOf(err, FailSubscriber), "event handling failed", "error", err)
+		d.retry(ctx, failureOf(err, telemetry.FailSubscriber), "event handling failed", "error", err)
 	case after > 0:
-		d.requeue(ctx, RequeueLater, after)
+		d.requeue(ctx, telemetry.RequeueLater, after)
 	default:
 		d.ack(ctx)
 	}
@@ -223,7 +226,7 @@ func (d *delivery[M]) record(ctx context.Context, start time.Time) {
 	// Only a panic outside the handler leaves a message unsettled.
 	if d.outcome == "" {
 		d.settled("keep")
-		d.fail(FailPanic)
+		d.fail(telemetry.FailPanic)
 	}
 	n := d.l.names
 	attrs := []attribute.KeyValue{attribute.String(n.Service, d.l.service), attribute.String(n.Queue, d.ln.name)}
@@ -244,10 +247,10 @@ func (d *delivery[M]) record(ctx context.Context, start time.Time) {
 	if !d.l.opts.Semconv {
 		return
 	}
-	sem := []attribute.KeyValue{attribute.String(SemOperationName, SemProcess), attribute.String(SemSystem, d.ln.limits.System), attribute.String(SemDestination, d.ln.name)}
+	sem := []attribute.KeyValue{attribute.String(telemetry.SemOperationName, telemetry.SemProcess), attribute.String(telemetry.SemSystem, d.ln.limits.System), attribute.String(telemetry.SemDestination, d.ln.name)}
 	if d.failure != "" {
-		sem = append(sem, attribute.String(SemErrorType, d.failure))
-		d.span.SetAttributes(attribute.String(SemErrorType, d.failure))
+		sem = append(sem, attribute.String(telemetry.SemErrorType, d.failure))
+		d.span.SetAttributes(attribute.String(telemetry.SemErrorType, d.failure))
 		d.span.SetStatus(codes.Error, d.failure)
 	}
 	d.l.metrics.ProcessDuration.Record(ctx, took, metric.WithAttributes(sem...))
@@ -255,7 +258,7 @@ func (d *delivery[M]) record(ctx context.Context, start time.Time) {
 }
 
 // terminated is for the receive that ended the job, not for a later copy that finds it ended.
-func (d *delivery[M]) terminated(ctx context.Context, it Item[M]) {
+func (d *delivery[M]) terminated(ctx context.Context, it job.Item[M]) {
 	n := d.l.names
 	d.jobStatus = string(it.Status)
 	d.span.SetAttributes(attribute.String(n.JobStatus, d.jobStatus))

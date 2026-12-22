@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+
+	"github.com/sasaron/gobworker/internal/job"
+	"github.com/sasaron/gobworker/internal/telemetry"
 )
 
 type panicError struct{ cause string }
@@ -15,7 +18,7 @@ func (e *panicError) Error() string { return "gobworker: panicked (" + e.cause +
 func invoke(ctx context.Context, logger *slog.Logger, fn func() error) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			cause, stack := PanicCause(p)
+			cause, stack := job.PanicCause(p)
 			logger.ErrorContext(ctx, "handler panicked", "cause_type", fmt.Sprintf("%T", cause), "stack", string(stack))
 			err = &panicError{cause: fmt.Sprintf("%T", cause)}
 		}
@@ -25,7 +28,7 @@ func invoke(ctx context.Context, logger *slog.Logger, fn func() error) (err erro
 
 func failureOf(err error, otherwise string) string {
 	if _, ok := errors.AsType[*panicError](err); ok {
-		return FailPanic
+		return telemetry.FailPanic
 	}
 	return otherwise
 }

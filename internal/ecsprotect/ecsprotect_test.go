@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"github.com/sasaron/gobworker/internal/ecsprotect"
-	"github.com/sasaron/gobworker/internal/worker"
+	"github.com/sasaron/gobworker/internal/job"
 )
 
-var _ worker.Protector = (*ecsprotect.Protection)(nil)
+var _ job.Protector = (*ecsprotect.Protection)(nil)
 
 // agent stands in for the ECS agent: it records the request body and answers enabled.
 func agent(t *testing.T, enabled bool, got map[string]any) *httptest.Server {

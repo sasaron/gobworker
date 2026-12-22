@@ -8,8 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sasaron/gobworker/internal/job"
 	"github.com/sasaron/gobworker/internal/memqueue"
 	"github.com/sasaron/gobworker/internal/memstore"
+	"github.com/sasaron/gobworker/internal/registry"
 	"github.com/sasaron/gobworker/internal/worker"
 )
 
@@ -17,9 +19,9 @@ import (
 var (
 	zone      = time.FixedZone("UTC+9", 9*60*60)
 	layout    = "2006-01-02T15:04:05-07:00"
-	schedOpts = worker.Options{Location: zone, TimeLayout: layout}
-	hourly    = worker.Period{Name: "hourly", Every: time.Hour}
-	daily     = worker.Period{Name: "daily", Every: 24 * time.Hour}
+	schedOpts = job.Options{Location: zone, TimeLayout: layout}
+	hourly    = job.Period{Name: "hourly", Every: time.Hour}
+	daily     = job.Period{Name: "daily", Every: 24 * time.Hour}
 )
 
 func format(t time.Time) string { return t.In(zone).Format(layout) }
@@ -31,15 +33,15 @@ type triggerFixture struct {
 }
 
 // newTrigger builds a loop the way a scheduler process does: a registry with periods and no handlers.
-func newTrigger(now time.Time, periods ...worker.Period) *triggerFixture {
+func newTrigger(now time.Time, periods ...job.Period) *triggerFixture {
 	clk := &clock{now: now}
 	tf := &triggerFixture{store: memstore.New[msg](itemCodec{}), queue: memqueue.New(memqueue.Options{Now: clk.Now})}
-	reg := worker.NewRegistry[msg](periods...)
+	reg := registry.New[msg](periods...)
 	tf.deps = worker.Deps[msg]{
 		Service:   service,
 		Options:   schedOpts,
-		Queues:    []worker.QueueConfig[msg]{{Name: "jobs", Registries: []*worker.Registry[msg]{reg}}},
-		OpenQueue: func(context.Context, string) (worker.Queue, error) { return tf.queue, nil },
+		Queues:    []registry.QueueConfig[msg]{{Name: "jobs", Registries: []*registry.Registry[msg]{reg}}},
+		OpenQueue: func(context.Context, string) (job.Queue, error) { return tf.queue, nil },
 		Store:     tf.store,
 		Codec:     codec{service: service},
 		RunCodec:  runCodec{},
@@ -59,13 +61,13 @@ func (tf *triggerFixture) run(t *testing.T, args ...string) error {
 }
 
 // put writes an item for the run of name at at with attempt.
-func (tf *triggerFixture) put(t *testing.T, name string, at time.Time, attempt int, st worker.Status) {
+func (tf *triggerFixture) put(t *testing.T, name string, at time.Time, attempt int, st job.Status) {
 	t.Helper()
 	m, err := runCodec{}.Trigger(service, "schedule:"+name, name, at, attempt, format(at))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tf.store.Put(worker.Item[msg]{Message: m, Status: st, Attempt: 1})
+	tf.store.Put(job.Item[msg]{Message: m, Status: st, Attempt: 1})
 }
 
 func (tf *triggerFixture) sent(t *testing.T) []msg {
@@ -91,13 +93,13 @@ func TestTrigger_ScheduledTime_SendsOnlyUnfinishedPastRuns(t *testing.T) {
 	if err := tf.run(t, "hourly", format(prev)); err != nil {
 		t.Fatalf("run with no item: %v", err)
 	}
-	tf.put(t, "hourly", prev, 0, worker.StatusRunning)
+	tf.put(t, "hourly", prev, 0, job.StatusRunning)
 	if err := tf.run(t, "hourly", format(prev)); err != nil {
 		t.Fatalf("unfinished run: %v", err)
 	}
-	for _, st := range []worker.Status{worker.StatusSucceeded, worker.StatusFailed} {
+	for _, st := range []job.Status{job.StatusSucceeded, job.StatusFailed} {
 		tf.put(t, "hourly", prev, 0, st)
-		if err := tf.run(t, "hourly", format(prev)); !errors.Is(err, worker.ErrFinished) {
+		if err := tf.run(t, "hourly", format(prev)); !errors.Is(err, job.ErrFinished) {
 			t.Errorf("run finished as %s: error = %v, want ErrFinished", st, err)
 		}
 	}
@@ -149,18 +151,18 @@ func TestTrigger_NoRunCodec_Rejected(t *testing.T) {
 // a job ID by attempt. The same attempt again is sent with the same job ID for the loop to drop.
 func TestTrigger_Attempt_RetriesFailedDailyRun(t *testing.T) {
 	now := t0.Add(42 * time.Minute)
-	day := worker.FloorTime(schedOpts, daily, now)
+	day := job.FloorTime(schedOpts, daily, now)
 	at := format(day)
 	tf := newTrigger(now, hourly, daily)
 
 	if err := tf.run(t, "daily", at, "--attempt", "1"); err == nil {
 		t.Error("attempt 1 passed without attempt 0")
 	}
-	tf.put(t, "daily", day, 0, worker.StatusRunning)
+	tf.put(t, "daily", day, 0, job.StatusRunning)
 	if err := tf.run(t, "daily", at, "--attempt", "1"); err == nil {
 		t.Error("attempt 1 passed while attempt 0 runs")
 	}
-	tf.put(t, "daily", day, 0, worker.StatusFailed)
+	tf.put(t, "daily", day, 0, job.StatusFailed)
 	for range 2 {
 		if err := tf.run(t, "daily", at, "--attempt", "1"); err != nil {
 			t.Fatalf("attempt 1 after a failed attempt 0: %v", err)
@@ -169,8 +171,8 @@ func TestTrigger_Attempt_RetriesFailedDailyRun(t *testing.T) {
 	if err := tf.run(t, "daily", at, "--attempt", "2"); err == nil {
 		t.Error("attempt 2 passed without attempt 1")
 	}
-	tf.put(t, "daily", day, 1, worker.StatusSucceeded)
-	if err := tf.run(t, "daily", at, "--attempt", "1"); !errors.Is(err, worker.ErrFinished) {
+	tf.put(t, "daily", day, 1, job.StatusSucceeded)
+	if err := tf.run(t, "daily", at, "--attempt", "1"); !errors.Is(err, job.ErrFinished) {
 		t.Errorf("finished attempt 1: error = %v, want ErrFinished", err)
 	}
 	if err := tf.run(t, "daily", at, "--attempt", "2"); err == nil {
@@ -183,7 +185,7 @@ func TestTrigger_Attempt_RetriesFailedDailyRun(t *testing.T) {
 	}
 	want := triggerID(service, "daily", day, 1)
 	for _, m := range sent {
-		got, err := worker.ParseTime(schedOpts, daily, m.Payload)
+		got, err := job.ParseTime(schedOpts, daily, m.Payload)
 		if m.ID != want || err != nil || !got.Equal(day) {
 			t.Errorf("sent %s at %v, %v, want %s at %v", m.ID, got, err, want, day)
 		}
@@ -193,7 +195,7 @@ func TestTrigger_Attempt_RetriesFailedDailyRun(t *testing.T) {
 // scheduledFuncFixture is a loop whose registry lists hourly.
 func scheduledFuncFixture(t *testing.T, lease time.Duration, fn func(ctx context.Context, at time.Time) error) *fixture {
 	t.Helper()
-	f := newFixtureWith(t, schedOpts, []worker.Period{hourly})
+	f := newFixtureWith(t, schedOpts, []job.Period{hourly})
 	if err := f.reg.AddScheduledFunc("hourly", lease, fn); err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +239,7 @@ func TestLoop_ScheduledFunc_RunsOnce(t *testing.T) {
 		t.Errorf("visibility while running = %v, want the task's lease 10m", visibility)
 	}
 	it, err := f.store.Store.Get(t.Context(), "GLOBAL", triggerID(service, "hourly", t0, 0))
-	if err != nil || it.Status != worker.StatusSucceeded {
+	if err != nil || it.Status != job.StatusSucceeded {
 		t.Errorf("item = %+v, %v", it, err)
 	}
 	if got := f.deleted(); len(got) != 2 {
@@ -249,17 +251,17 @@ func TestLoop_ScheduledFunc_RunsOnce(t *testing.T) {
 // unit under an ID derived from the schedule, the scheduled time and the unit key.
 func TestLoop_ScheduledJobs_SendsUnits(t *testing.T) {
 	var listedAt time.Time
-	f := newFixtureWith(t, schedOpts, []worker.Period{hourly})
-	if err := f.reg.AddScheduledJobs("hourly", "import", func(_ context.Context, at time.Time) ([]worker.Unit[msg], error) {
+	f := newFixtureWith(t, schedOpts, []job.Period{hourly})
+	if err := f.reg.AddScheduledJobs("hourly", "import", func(_ context.Context, at time.Time) ([]registry.Unit[msg], error) {
 		listedAt = at
-		return []worker.Unit[msg]{
+		return []registry.Unit[msg]{
 			{Key: "t-1", Message: msg{Tenant: "TENANT#t-1", Payload: "p"}},
 			{Key: "t-2", Message: msg{Tenant: "TENANT#t-2"}},
 		}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.reg.AddJob("import", worker.Spec[msg]{Handler: complete}); err != nil {
+	if err := f.reg.AddJob("import", job.Spec[msg]{Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
 	f.trigger(t, t0.Add(time.Minute))
@@ -290,7 +292,7 @@ func TestLoop_ScheduledJobs_SendsUnits(t *testing.T) {
 // HandleEvent passes the body to its subscriber and returns failures, waits, missing subscribers,
 // unreadable bodies and non-events as errors.
 func TestRegistry_HandleEvent_ErrorsOnAnythingButSuccess(t *testing.T) {
-	reg := worker.NewRegistry[msg]()
+	reg := registry.New[msg]()
 	var seen []string
 	if err := reg.Subscribe("item.canceled", func(_ context.Context, v any) (time.Duration, error) {
 		_, s, _ := itemName(v)
@@ -326,22 +328,22 @@ func TestRegistry_HandleEvent_ErrorsOnAnythingButSuccess(t *testing.T) {
 }
 
 func TestRegistry_HandleEventOfAnInvalidBody_ReturnsErrInvalid(t *testing.T) {
-	err := worker.NewRegistry[msg]().HandleEvent(t.Context(), codec{service: service}, []byte(mismatched(t)))
+	err := registry.New[msg]().HandleEvent(t.Context(), codec{service: service}, []byte(mismatched(t)))
 	want := `gobworker: invalid event: gobworker: invalid message: sender "TENANT#t-2" differs from job tenant "TENANT#t-1"`
-	if !errors.Is(err, worker.ErrInvalid) || err.Error() != want {
+	if !errors.Is(err, job.ErrInvalid) || err.Error() != want {
 		t.Errorf("HandleEvent() error = %v, want %s", err, want)
 	}
 }
 
 func TestRegistry_HandleEventOfAnUnreadableBody_ReturnsErrUnreadable(t *testing.T) {
-	err := worker.NewRegistry[msg]().HandleEvent(t.Context(), codec{service: service}, []byte("{"))
-	if !errors.Is(err, worker.ErrUnreadable) || errors.Is(err, worker.ErrInvalid) {
+	err := registry.New[msg]().HandleEvent(t.Context(), codec{service: service}, []byte("{"))
+	if !errors.Is(err, job.ErrUnreadable) || errors.Is(err, job.ErrInvalid) {
 		t.Errorf("HandleEvent() error = %v, want ErrUnreadable and not ErrInvalid", err)
 	}
 }
 
 func TestRegistry_Subscribed_ReportsExactAndPrefixSubscriptions(t *testing.T) {
-	reg := worker.NewRegistry[msg]()
+	reg := registry.New[msg]()
 	_ = reg.Subscribe("item.created", func(context.Context, any) (time.Duration, error) { return 0, nil })
 	_ = reg.SubscribePrefix("order.", func(context.Context, any) (time.Duration, error) { return 0, nil })
 
@@ -357,14 +359,14 @@ func TestRegistry_Subscribed_ReportsExactAndPrefixSubscriptions(t *testing.T) {
 // rerunDeps are those of a loop whose queue "jobs" handles the rerunnable kind import.
 func rerunDeps(t *testing.T, s *memstore.Store[msg], q *memqueue.Queue) worker.Deps[msg] {
 	t.Helper()
-	reg := worker.NewRegistry[msg]()
-	if err := reg.AddJob("import", worker.Spec[msg]{Rerunnable: true, Handler: complete}); err != nil {
+	reg := registry.New[msg]()
+	if err := reg.AddJob("import", job.Spec[msg]{Rerunnable: true, Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
 	return worker.Deps[msg]{
 		Service:   service,
-		Queues:    []worker.QueueConfig[msg]{{Name: "jobs", Registries: []*worker.Registry[msg]{reg}}},
-		OpenQueue: func(context.Context, string) (worker.Queue, error) { return q, nil },
+		Queues:    []registry.QueueConfig[msg]{{Name: "jobs", Registries: []*registry.Registry[msg]{reg}}},
+		OpenQueue: func(context.Context, string) (job.Queue, error) { return q, nil },
 		Store:     s,
 		Codec:     codec{service: service},
 		RunCodec:  runCodec{},
@@ -385,7 +387,7 @@ func rerun(t *testing.T, d worker.Deps[msg], partition, jobID string) error {
 func TestRerun_FailedJob_SentAsNewJob(t *testing.T) {
 	m := message()
 	s := memstore.New[msg](itemCodec{})
-	s.Put(worker.Item[msg]{Message: m, Service: service, Status: worker.StatusFailed, Attempt: 3})
+	s.Put(job.Item[msg]{Message: m, Service: service, Status: job.StatusFailed, Attempt: 3})
 	q := memqueue.New(memqueue.Options{})
 
 	if err := rerun(t, rerunDeps(t, s, q), "TENANT#t-1", "job-1"); err != nil {
@@ -406,7 +408,7 @@ func TestRerun_FailedJob_SentAsNewJob(t *testing.T) {
 	}
 
 	// Once the rerun has an item, the same job isn't sent again.
-	s.Put(worker.Item[msg]{Message: env.Job, Service: service, Status: worker.StatusRunning, Attempt: 1})
+	s.Put(job.Item[msg]{Message: env.Job, Service: service, Status: job.StatusRunning, Attempt: 1})
 	if err := rerun(t, rerunDeps(t, s, q), "TENANT#t-1", "job-1"); err == nil || len(q.Messages()) != 1 {
 		t.Errorf("second Rerun() error = %v, sent %d", err, len(q.Messages()))
 	}
@@ -415,7 +417,7 @@ func TestRerun_FailedJob_SentAsNewJob(t *testing.T) {
 // Rerun needs a RunCodec to build the new job, and sends nothing without one.
 func TestRerun_NoRunCodec_Rejected(t *testing.T) {
 	s := memstore.New[msg](itemCodec{})
-	s.Put(worker.Item[msg]{Message: message(), Service: service, Status: worker.StatusFailed, Attempt: 3})
+	s.Put(job.Item[msg]{Message: message(), Service: service, Status: job.StatusFailed, Attempt: 3})
 	q := memqueue.New(memqueue.Options{})
 	d := rerunDeps(t, s, q)
 	d.RunCodec = nil

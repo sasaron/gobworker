@@ -5,25 +5,29 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/sasaron/gobworker/internal/job"
+	"github.com/sasaron/gobworker/internal/registry"
+	"github.com/sasaron/gobworker/internal/telemetry"
+
 	"go.opentelemetry.io/otel/trace"
 )
 
 // env is what the files of the loop share: the dependencies with their defaults filled.
-type env[M Message] struct {
+type env[M job.Message] struct {
 	service  string
-	config   Config[M]
-	store    Store[M]
-	codec    Codec[M]
-	runCodec RunCodec[M]
+	config   registry.Config[M]
+	store    job.Store[M]
+	codec    job.Codec[M]
+	runCodec job.RunCodec[M]
 	dispatch func(ctx context.Context, m M) error
 	now      func() time.Time
 	logger   *slog.Logger
 	rand     func() float64
-	opts     Options
-	names    Names
+	opts     job.Options
+	names    telemetry.Names
 	tracer   trace.Tracer
 	// metrics is a named field: embedded, its exported fields would show on the public Loop.
-	metrics    Instruments
+	metrics    telemetry.Instruments
 	protection *protection
 }
 
