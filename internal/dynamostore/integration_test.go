@@ -139,7 +139,9 @@ func (l *losing) RoundTrip(r *http.Request) (*http.Response, error) {
 	}, nil
 }
 
-func TestTable_AnswerLost_TakesOnce_Integration(t *testing.T) {
+// losingTable returns a table whose client loses an answer when the transport's lose is set.
+func losingTable(t *testing.T) (*dynamostore.Table[storetest.Msg], *losing) {
+	t.Helper()
 	api := client(t)
 	name := tempTable(t, api)
 	transport := &losing{}
@@ -149,11 +151,24 @@ func TestTable_AnswerLost_TakesOnce_Integration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Date(2026, 9, 21, 10, 0, 0, 0, storetest.Zone)
+	return tb, transport
+}
+
+func TestTable_TakeAnswerLost_ReturnsTheTake_Integration(t *testing.T) {
+	tb, transport := losingTable(t)
 	transport.lose = true
-	it, err := tb.Take(t.Context(), "reports", storetest.NewMsg(), time.Minute, now)
+	it, err := tb.Take(t.Context(), "reports", storetest.NewMsg(), time.Minute, time.Date(2026, 9, 21, 10, 0, 0, 0, storetest.Zone))
 	if err != nil || transport.lose || it.Attempt != 1 {
-		t.Fatalf("Take() = %+v, %v, want attempt 1 after a lost answer", it, err)
+		t.Errorf("Take() = %+v, %v, want attempt 1 after a lost answer", it, err)
+	}
+}
+
+func TestTable_RetakeAnswerLost_CountsOneFailure_Integration(t *testing.T) {
+	tb, transport := losingTable(t)
+	now := time.Date(2026, 9, 21, 10, 0, 0, 0, storetest.Zone)
+	it, err := tb.Take(t.Context(), "reports", storetest.NewMsg(), time.Minute, now)
+	if err != nil {
+		t.Fatal(err)
 	}
 	transport.lose = true
 	it, err = tb.Retake(t.Context(), it, true, worker.DefaultMaxErrors, time.Minute, now.Add(2*time.Minute))

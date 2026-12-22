@@ -296,17 +296,27 @@ func TestTable_FailedWhenTheItemIsNoLongerFailed_LeavesItOut(t *testing.T) {
 	}
 }
 
-type failedInCodec struct{ codec }
-
-func (failedInCodec) Fields(msg) (map[string]string, []byte, error) {
-	return map[string]string{"failed_in": "x"}, nil, nil
+// metaCodec returns its key as meta.
+type metaCodec struct {
+	codec
+	key string
 }
 
-func TestTable_TakeWithMetaKeyFailedIn_Rejected(t *testing.T) {
-	_, err := table(t, &recordingAPI{}, failedInCodec{}, opts).Take(t.Context(), "reports", wireMessage("TENANT#t-1"), 5*time.Minute, wireNow)
-	want := `gobworker: invalid message: dynamostore: meta key "failed_in" is an item attribute`
-	if err == nil || err.Error() != want {
-		t.Errorf("Take() error = %v, want %s", err, want)
+func (c metaCodec) Fields(msg) (map[string]string, []byte, error) {
+	return map[string]string{c.key: "x"}, nil, nil
+}
+
+func TestTable_TakeWithMetaKeyOfTheDriver_Rejected(t *testing.T) {
+	for _, tc := range []struct{ key, want string }{
+		{"failed_in", `gobworker: invalid message: dynamostore: meta key "failed_in" is an item attribute`},
+		{"take_token", `gobworker: invalid message: dynamostore: meta key "take_token" is an item attribute`},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			_, err := table(t, &recordingAPI{}, metaCodec{key: tc.key}, opts).Take(t.Context(), "reports", wireMessage("TENANT#t-1"), 5*time.Minute, wireNow)
+			if err == nil || err.Error() != tc.want {
+				t.Errorf("Take() error = %v, want %s", err, tc.want)
+			}
+		})
 	}
 }
 
