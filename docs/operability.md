@@ -139,7 +139,7 @@ How to read them:
 - `worker.lease_expired` also counts the takeovers of a job whose handler returned nil without ending the item. Look for `error` `not_terminal` before you look for dying workers
 - A panic outside a handler, for example in a codec or a driver, is recorded as `keep` with `error` `panic`
 - A job that never returns records no histogram. This is why `worker.lease_expired` and `worker.overdue` are counters
-- `job.duration` and `job.status` come from the receive that ended the job. A handler whose job was taken over reports neither. A job that was canceled before it was taken records nothing
+- `job.duration` and `job.status` come from the receive that ended the job. A handler whose job was taken over reports neither. When a canceling job ends after its lease, only the worker that received the message again reports it. A job that was canceled before it was taken records nothing
 - `last_receive` needs the queue to report a receive limit. On a queue that reports no limit, or whose limit the driver could not read, `last_receive` is never set
 - No metric carries the job ID or the tenant. The spans carry both
 - The `worker.job.overdue` span is sent on every heartbeat past the timeout, so count jobs with the counter

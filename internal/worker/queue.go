@@ -64,7 +64,7 @@ type Store[M Message] interface {
 	Finalize(ctx context.Context, c Claim, lease time.Duration, now time.Time) error
 	// Finish ends the job as succeeded. A handler reports a failure by returning an error, not by writing failed.
 	Finish(ctx context.Context, c Claim, result string, now time.Time) error
-	// MarkCanceled ends a canceling item as canceled.
+	// MarkCanceled ends a canceling item as canceled. It sets FinishedAt to now and keeps LeaseUntil.
 	MarkCanceled(ctx context.Context, c Claim, now time.Time) error
 	// Take creates a running item with attempt 1. It returns ErrExists when the item is there. A store
 	// whose client sends a write again must recognize its own Take and Retake.
@@ -73,7 +73,8 @@ type Store[M Message] interface {
 	// still those of seen. A finalizing item goes back to running. A counted failure that reaches
 	// maxErrors fails the job with the reason "gobworker: lease ran out before the attempt ended".
 	Retake(ctx context.Context, seen Item[M], countFailure bool, maxErrors int, lease time.Duration, now time.Time) (Item[M], error)
-	// CancelExpired ends a canceling item whose lease ran out.
+	// CancelExpired ends a canceling item whose lease ran out. It sets FinishedAt to now and keeps
+	// LeaseUntil, which is how the loop tells it from MarkCanceled.
 	CancelExpired(ctx context.Context, c Claim, now time.Time) error
 	// Release ends the lease of an attempt stopped on the stop signal, also a finalizing one, without
 	// counting a failure.

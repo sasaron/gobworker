@@ -118,6 +118,7 @@ func Run(t *testing.T, newStore func(t *testing.T) Store) {
 		"release":                                  release,
 		"finalize and finish":                      finalizeAndFinish,
 		"cancel":                                   cancel,
+		"cancellation keeps the lease":             cancellationKeepsLease,
 		"cancel rejects a bad key":                 cancelRejects,
 		"take rejects a bad key":                   takeRejects,
 		"missing item is not found":                missing,
@@ -556,6 +557,30 @@ func cancelWhileRunning(f *fixture) {
 	}
 	if got := f.get(m); got.Status != worker.StatusCanceled || got.Progress.Succeeded != 5 {
 		t.Errorf("item ended at a checkpoint = %+v", got)
+	}
+}
+
+// The loop tells a cancellation of the handler from one after the lease by these times.
+func cancellationKeepsLease(f *fixture) {
+	t := f.t
+	for name, tc := range map[string]struct {
+		write func(ctx context.Context, c worker.Claim, now time.Time) error
+		at    time.Time
+	}{
+		"MarkCanceled":  {f.store.MarkCanceled, t0.Add(time.Second)},
+		"CancelExpired": {f.store.CancelExpired, t0.Add(lease + time.Second)},
+	} {
+		m := NewMsg()
+		f.take(m, t0)
+		if _, err := f.store.Cancel(t.Context(), m.Tenant, m.ID, t0); err != nil {
+			t.Fatal(err)
+		}
+		if err := tc.write(t.Context(), claim(m, 1), tc.at); err != nil {
+			t.Fatalf("%s() error = %v", name, err)
+		}
+		if got := f.get(m); !got.FinishedAt.Equal(tc.at) || !got.LeaseUntil.Equal(t0.Add(lease)) {
+			t.Errorf("after %s, finished = %v, lease = %v, want %v and %v", name, got.FinishedAt, got.LeaseUntil, tc.at, t0.Add(lease))
+		}
 	}
 }
 
