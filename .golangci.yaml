@@ -24,7 +24,12 @@ linters:
     - spancheck
     - nolintlint
     - cyclop
+    - gocognit
     - depguard
+    # Built in by .custom-gcl.yml.
+    - declscope
+    - featureenvy
+    - namedshadow
   settings:
     sloglint:
       static-msg: true
@@ -67,9 +72,53 @@ linters:
       require-specific: true
     cyclop:
       max-complexity: 15
+    gocognit:
+      min-complexity: 20
+    custom:
+      declscope:
+        type: module
+        description: reports unexported declarations used outside the file that declares them
+      featureenvy:
+        type: module
+        description: reports functions that read the fields of one other type more than their own
+      namedshadow:
+        type: module
+        description: reports := declarations that shadow a named result
     # The import rules of AGENTS.md.
     depguard:
       rules:
+        job:
+          list-mode: lax
+          files:
+            - "**/internal/job/*.go"
+          deny:
+            - pkg: github.com/aws
+              desc: the core packages do not import AWS modules
+            - pkg: github.com/sasaron/gobworker/
+              desc: internal/job imports no other package of this module
+          # Its external tests import the package itself.
+          allow:
+            - github.com/sasaron/gobworker/internal/job$
+        telemetry:
+          list-mode: lax
+          files:
+            - "**/internal/telemetry/*.go"
+          deny:
+            - pkg: github.com/aws
+              desc: the core packages do not import AWS modules
+            - pkg: github.com/sasaron/gobworker/
+              desc: internal/telemetry imports no other package of this module
+        registry:
+          list-mode: lax
+          files:
+            - "**/internal/registry/*.go"
+          deny:
+            - pkg: github.com/aws
+              desc: the core packages do not import AWS modules
+            - pkg: github.com/sasaron/gobworker/
+              desc: internal/registry imports only internal/job from this module
+          allow:
+            - github.com/sasaron/gobworker/internal/job$
         worker:
           list-mode: lax
           files:
@@ -77,16 +126,20 @@ linters:
             - "!$test"
           deny:
             - pkg: github.com/aws
-              desc: internal/worker does not import AWS modules
+              desc: the core packages do not import AWS modules
             - pkg: github.com/sasaron/gobworker/
-              desc: internal/worker imports no other package of this module
+              desc: internal/worker imports only internal/job, internal/registry and internal/telemetry from this module
+          allow:
+            - github.com/sasaron/gobworker/internal/job$
+            - github.com/sasaron/gobworker/internal/registry$
+            - github.com/sasaron/gobworker/internal/telemetry$
         worker-tests:
           list-mode: lax
           files:
             - "**/internal/worker/*_test.go"
           deny:
             - pkg: github.com/aws
-              desc: internal/worker does not import AWS modules
+              desc: the core packages do not import AWS modules
             - pkg: github.com/sasaron/gobworker/pkg
               desc: nothing under internal/ imports pkg/
             - pkg: github.com/sasaron/gobworker/internal/storetest
@@ -102,18 +155,18 @@ linters:
             - "!$test"
           deny:
             - pkg: github.com/sasaron/gobworker/
-              desc: a driver imports only internal/worker from this module
+              desc: a driver imports only internal/job from this module
           allow:
-            - github.com/sasaron/gobworker/internal/worker$
+            - github.com/sasaron/gobworker/internal/job$
         dynamostore-tests:
           list-mode: lax
           files:
             - "**/internal/dynamostore/*_test.go"
           deny:
             - pkg: github.com/sasaron/gobworker/
-              desc: a driver's tests import only the driver, internal/worker and its conformance suite
+              desc: a driver's tests import only the driver, internal/job and its conformance suite
           allow:
-            - github.com/sasaron/gobworker/internal/worker$
+            - github.com/sasaron/gobworker/internal/job$
             - github.com/sasaron/gobworker/internal/dynamostore$
             - github.com/sasaron/gobworker/internal/storetest$
         ecsprotect-tests:
@@ -122,9 +175,9 @@ linters:
             - "**/internal/ecsprotect/*_test.go"
           deny:
             - pkg: github.com/sasaron/gobworker/
-              desc: a driver's tests import only the driver and internal/worker
+              desc: a driver's tests import only the driver and internal/job
           allow:
-            - github.com/sasaron/gobworker/internal/worker$
+            - github.com/sasaron/gobworker/internal/job$
             - github.com/sasaron/gobworker/internal/ecsprotect$
         memqueue-tests:
           list-mode: lax
@@ -132,9 +185,9 @@ linters:
             - "**/internal/memqueue/*_test.go"
           deny:
             - pkg: github.com/sasaron/gobworker/
-              desc: a driver's tests import only the driver, internal/worker and its conformance suite
+              desc: a driver's tests import only the driver, internal/job and its conformance suite
           allow:
-            - github.com/sasaron/gobworker/internal/worker$
+            - github.com/sasaron/gobworker/internal/job$
             - github.com/sasaron/gobworker/internal/memqueue$
             - github.com/sasaron/gobworker/internal/queuetest$
         memstore-tests:
@@ -143,9 +196,9 @@ linters:
             - "**/internal/memstore/*_test.go"
           deny:
             - pkg: github.com/sasaron/gobworker/
-              desc: a driver's tests import only the driver, internal/worker and its conformance suite
+              desc: a driver's tests import only the driver, internal/job and its conformance suite
           allow:
-            - github.com/sasaron/gobworker/internal/worker$
+            - github.com/sasaron/gobworker/internal/job$
             - github.com/sasaron/gobworker/internal/memstore$
             - github.com/sasaron/gobworker/internal/storetest$
         sqsqueue-tests:
@@ -154,9 +207,9 @@ linters:
             - "**/internal/sqsqueue/*_test.go"
           deny:
             - pkg: github.com/sasaron/gobworker/
-              desc: a driver's tests import only the driver, internal/worker and its conformance suite
+              desc: a driver's tests import only the driver, internal/job and its conformance suite
           allow:
-            - github.com/sasaron/gobworker/internal/worker$
+            - github.com/sasaron/gobworker/internal/job$
             - github.com/sasaron/gobworker/internal/sqsqueue$
             - github.com/sasaron/gobworker/internal/queuetest$
         cloudevent:
@@ -166,14 +219,14 @@ linters:
             - "!$test"
           allow:
             - $gostd
-            - github.com/sasaron/gobworker/internal/worker$
+            - github.com/sasaron/gobworker/internal/job$
         cloudevent-tests:
           list-mode: strict
           files:
             - "**/internal/cloudevent/*_test.go"
           allow:
             - $gostd
-            - github.com/sasaron/gobworker/internal/worker$
+            - github.com/sasaron/gobworker/internal/job$
             - github.com/sasaron/gobworker/internal/cloudevent$
         facade:
           list-mode: strict
@@ -182,6 +235,8 @@ linters:
             - "!$test"
           allow:
             - $gostd
+            - github.com/sasaron/gobworker/internal/job$
+            - github.com/sasaron/gobworker/internal/registry$
             - github.com/sasaron/gobworker/internal/worker$
         facade-tests:
           list-mode: lax
@@ -192,8 +247,6 @@ linters:
               desc: pkg/gobworker does not import AWS modules
             - pkg: github.com/sasaron/gobworker/internal
               desc: tests under pkg/ import other pkg/ packages, not internal/ ones
-          allow:
-            - github.com/sasaron/gobworker/internal/worker$
         pkg-drivers:
           list-mode: lax
           files:

@@ -142,8 +142,11 @@ go vet ./...
 go test ./...
 go test -race -short ./...
 GOBWORKER_AWS_ENDPOINT=http://localhost:4566 go test ./internal/dynamostore ./internal/sqsqueue
-golangci-lint run
+golangci-lint custom
+./custom-gcl run
 ```
+
+`golangci-lint custom` builds `custom-gcl`, which is golangci-lint with the plugins that `.custom-gcl.yml` lists. A plain `golangci-lint run` stops on the linters it does not have. Build it again when that file or `lint/` changes.
 
 Integration tests create and delete their own table and queue at the endpoint. The design and its reasons are in [docs/design.md](docs/design.md).
 

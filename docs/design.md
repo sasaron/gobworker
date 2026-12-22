@@ -60,13 +60,20 @@ flowchart LR
   L -->|Protect, Unprotect| PR[Protector]
 ```
 
-`internal/worker` holds the loop, the registry and the interfaces. It imports no AWS module. The drivers live in `internal/dynamostore`, `internal/sqsqueue`, `internal/ecsprotect`, `internal/memqueue` and `internal/memstore`. A driver imports only `internal/worker`, the standard library and external modules. Queue limits reach `internal/worker` through `Queue.Limits`, and protection limits reach it through `Protector.Limits`. They are not constants in `internal/worker`.
+The core is four packages under `internal/`:
+
+- `job` holds what the loop, the drivers and the applications share: the job item and its states, `Spec`, `Task`, `Options`, and the interfaces of the queue, the store, the protector and the codecs.
+- `registry` holds the `Registry` and the checks of which queue handles each job kind and schedule.
+- `telemetry` holds the names of the metrics and the span attributes, and creates the metrics.
+- `worker` holds the loop, the dispatcher, `Trigger` and `Rerun`.
+
+`worker` imports the other three, `registry` imports `job`, and `job` and `telemetry` import no package of this module. A driver therefore depends on the contracts and not on the loop. No core package imports an AWS module. The drivers live in `internal/dynamostore`, `internal/sqsqueue`, `internal/ecsprotect`, `internal/memqueue` and `internal/memstore`. A driver imports only `internal/job`, the standard library and external modules. Queue limits reach the loop through `Queue.Limits`, and protection limits reach it through `Protector.Limits`. They are not constants in the core packages.
 
 Callers import `pkg/gobworker` and one package per driver under `pkg/`. These packages hold only type aliases, constants, variables and one-line functions that call `internal/`. They export only what callers need, plus the types that appear in those declarations.
 
-An alias is the same type as the type that it names. The internal types therefore keep unexported every method that callers do not call (`validate`, `withDefaults`, `claim`). The drivers reach those methods through package functions of `internal/worker` that `pkg/` does not forward, such as `ValidateKey`, `ResolveOptions` and `ClaimOf`. Callback contracts are plain function types (`Spec.Handler`, the function given to `Subscribe`, `AddScheduledFunc` and `AddScheduledJobs`, `Deps.Dispatch`, `Deps.Now`), so they need no exported names.
+An alias is the same type as the type that it names. The internal types therefore keep unexported every method that callers do not call (`Options.validate`, `QueueLimits.allows`, `Registry.subscriber`). What another internal package needs is a package function that `pkg/` does not forward, such as `job.ValidateKey`, `job.ResolveOptions` and `job.ClaimOf`. Callback contracts are plain function types (`Spec.Handler`, the function given to `Subscribe`, `AddScheduledFunc` and `AddScheduledJobs`, `Deps.Dispatch`, `Deps.Now`), so they need no exported names.
 
-`internal/cloudevent` is forwarded by `pkg/cloudevent`. It is not a part of the loop, and it is not a driver. A `Codec` may call it to read events as CloudEvents, and nothing else in the library imports it. Its `Event` is one `Identified` value among others. The key function, `EventKey`, is in `internal/worker`.
+`internal/cloudevent` is forwarded by `pkg/cloudevent`. It is not a part of the loop, and it is not a driver. A `Codec` may call it to read events as CloudEvents, and nothing else in the library imports it. Its `Event` is one `Identified` value among others. The key function, `EventKey`, is in `internal/job`.
 
 The loop's own timings are `Options` fields too: `ReceiveWait`, `ReceiveRetry`, `RedeliveryMax` and `CallTimeout`. The queue bounds two of them, `ReceiveWait` and `RedeliveryMax`. `Run` checks these two against `QueueLimits`, which the driver returns together with its bounds for the delay and the visibility. `QueueLimits.MaxReceives` is the number of times that the queue lets a message be received before the queue gives the message up. `sqsqueue` reads it from the redrive policy. The `retry` and `keep` outcomes end only when the queue gives the message up. For a queue that reports no such limit, `Run` therefore logs a warning, and then starts.
 
@@ -207,7 +214,7 @@ Several registries of one queue may subscribe to one key, and one failure redeli
 
 `Identified` is an interface with two methods, `EventSource` and `EventID`. An event value implements it to say which event it is. `EventKey(value, subscriber)` takes the value that a subscriber was given and a name that the caller gives. It returns the key, whether the value is `Identified`, and an error.
 
-Both are in `internal/worker` and are forwarded by `pkg/gobworker`. They are not in a format package, for two reasons: many applications have a message format of their own, and recognizing a redelivered event does not depend on the format. `internal/worker` still reads no body. The user's `Codec` builds the value, and the interface asks the value for two strings. The methods are not named `Source` and `ID`, so that a struct with fields of those names, such as `cloudevent.Event`, can have the methods. `EventKey` takes the value as `any`, which is how a subscriber receives it, so a subscriber calls `EventKey` without a type assertion.
+Both are in `internal/job` and are forwarded by `pkg/gobworker`. They are not in a format package, for two reasons: many applications have a message format of their own, and recognizing a redelivered event does not depend on the format. The core packages still read no body. The user's `Codec` builds the value, and the interface asks the value for two strings. The methods are not named `Source` and `ID`, so that a struct with fields of those names, such as `cloudevent.Event`, can have the methods. `EventKey` takes the value as `any`, which is how a subscriber receives it, so a subscriber calls `EventKey` without a type assertion.
 
 A value that is not `Identified` gives `ok` false and no error. The library cannot tell which event the value is, so the application derives its own key or runs without one. An empty source, ID or subscriber name is an error, because an empty part would give several events or several subscribers one key.
 
@@ -221,7 +228,7 @@ The library derives the key and does nothing more with it. The application store
 
 ### CloudEvents
 
-`cloudevent` is an optional package. It holds one format that a publisher and its subscribers can agree on, and it is separate from the loop. `internal/cloudevent` imports only `internal/worker` and the standard library, and `pkg/cloudevent` forwards it. `internal/worker`, `pkg/gobworker` and the drivers still know no message format. A service that has its own format does not import the package. The package name is a singular noun, so that `cloudevent.Event`, `cloudevent.Encode` and `cloudevent.Decode` read without repeating it. `Event` implements `Identified` with its `source` and `id`.
+`cloudevent` is an optional package. It holds one format that a publisher and its subscribers can agree on, and it is separate from the loop. `internal/cloudevent` imports only `internal/job` and the standard library, and `pkg/cloudevent` forwards it. The core packages, `pkg/gobworker` and the drivers still know no message format. A service that has its own format does not import the package. The package name is a singular noun, so that `cloudevent.Event`, `cloudevent.Encode` and `cloudevent.Decode` read without repeating it. `Event` implements `Identified` with its `source` and `id`.
 
 `Encode` writes an `Event` as a queue body in the JSON event format of CloudEvents 1.0.2. It does this by hand with `encoding/json` and adds no module dependency, because `Encode` writes only six members. `Encode` works as follows:
 
@@ -282,7 +289,7 @@ Failures have no counter. They are counted from the histograms by attribute, so 
 
 `<prefix>.job.status` and `<prefix>.job.duration` come from the receive that ended the job, and only when the attempt is that receive's own. A handler whose job was taken over finds that the newer attempt ended the item, and reports neither. A takeover at the failure limit keeps the attempt, so a handler that finds its item `failed` reports neither as well. A worker that ends a canceling job after its lease also keeps the attempt. A `canceled` item that finished after its lease therefore counts as that worker's, and the handler reports neither. The same holds in the rare case that the handler itself marks the job as canceled after its lease ran out.
 
-`Options.Semconv` adds the OpenTelemetry messaging conventions to the handle span, and adds two of their metrics. The queue driver supplies `messaging.system.name` through `QueueLimits.System`, so `internal/worker` names no messaging system. `Run` rejects `Semconv` on a queue that reports no system. [operability.md](operability.md) explains how an operator reads these signals and what to alarm on.
+`Options.Semconv` adds the OpenTelemetry messaging conventions to the handle span, and adds two of their metrics. The queue driver supplies `messaging.system.name` through `QueueLimits.System`, so the core packages name no messaging system. `Run` rejects `Semconv` on a queue that reports no system. [operability.md](operability.md) explains how an operator reads these signals and what to alarm on.
 
 ## Alternatives considered
 
@@ -296,7 +303,7 @@ Failures have no counter. They are counted from the histograms by attribute, so 
 - Listing failed jobs with a Scan. Rejected because a Scan reads the whole table for a handful of items.
 - A second item per failed job, written in a transaction, to serve as the list. Rejected because it doubles the write and adds a transactional call to the driver's API, for something that an index does.
 - Indexing running items too, in order to list them. Rejected for now because it adds one index write when a job is taken and another when the job ends, for every job, and no caller needs the list.
-- Hard-coding the SQS limits in the loop. Rejected so that `internal/worker` has no AWS knowledge. `Queue.Limits` and `Protector.Limits` let each driver state its bounds, and `Run` checks every job kind against them.
+- Hard-coding the SQS limits in the loop. Rejected so that the core packages have no AWS knowledge. `Queue.Limits` and `Protector.Limits` let each driver state its bounds, and `Run` checks every job kind against them.
 - Options given to `NewRegistry`. Rejected because the loop's settings, such as `Heartbeat`, are known only when the loop is built, and two sources of options could disagree.
 - Publishing the backoff and redelivery calculations and the trigger handler. Rejected because `Loop.Once` shows their effects on the queue, and those effects are what callers rely on. The formulas stay free to change.
 - Fixed loop timings (receive wait, retry wait, redelivery cap, call timeout). Rejected because queues other than SQS, and tests, need other values. The values that the queue bounds are checked against its `QueueLimits`.
@@ -369,11 +376,11 @@ Failures have no counter. They are counted from the histograms by attribute, so 
     - A second failure is logged
   - A protection test with overlapping jobs shows that the protection is held until the last job ends and is removed once
 - `internal/storetest` is one conformance suite. It runs against `memstore` and, when `GOBWORKER_AWS_ENDPOINT` is set, against `dynamostore` on a fresh table. `internal/queuetest` is the same kind of suite for queues, and runs against `memqueue` and `sqsqueue`. It covers receive counts, showing a message again, deleting, requeueing, and giving a message up at the receive limit. The `dynamostore` and `sqsqueue` integration tests run only on a local emulator, not in CI.
-- `EventKey` tests in `internal/worker` fix the key with literal values, which were computed separately from the code with `shasum`. They show that the key differs when the source, the ID or the name differs, or when bytes move from one part to the next. They also show that an empty part is an error, and that a value that is not `Identified` gives no key and no error. A test under `pkg/gobworker` derives the key of an application's own event type.
+- `EventKey` tests in `internal/job` fix the key with literal values, which were computed separately from the code with `shasum`. They show that the key differs when the source, the ID or the name differs, or when bytes move from one part to the next. They also show that an empty part is an error, and that a value that is not `Identified` gives no key and no error. A test under `pkg/gobworker` derives the key of an application's own event type.
 - `cloudevent` tests fix, with literal values, the body that `Encode` writes. A test under `pkg/cloudevent` runs an encoded event through `Registry.HandleEvent` to a subscriber that derives its key with `EventKey`. The other tests show the following:
   - An encoded event decodes to the same event
   - These bodies are `ErrUnreadable`: a body that is not a JSON object, a body without a `specversion` string (an SNS notification is one of them), a body with another `specversion`, and binary data
   - With `specversion` `1.0`, each of `id`, `source` and `type` is `ErrInvalid` when it is absent, null, empty or not a string
   - `EventKey` takes an `Event`
 - Wire tests fix, with literal values, the DynamoDB keys, attribute names, time strings and expressions that `Take` and `Get` send. Observe tests fix the span names, the metric names, the attribute names and their values.
-- `go vet`, `go test`, `go test -race -short` and `golangci-lint` run in CI.
+- `go vet`, `go test`, `go test -race -short` and `golangci-lint` run in CI. `.custom-gcl.yml` builds golangci-lint with three linters that it does not include: `declscope`, `featureenvy` and `namedshadow`.
