@@ -66,7 +66,8 @@ type Store[M Message] interface {
 	Finish(ctx context.Context, c Claim, result string, now time.Time) error
 	// MarkCanceled ends a canceling item as canceled.
 	MarkCanceled(ctx context.Context, c Claim, now time.Time) error
-	// Take creates a running item with attempt 1. It returns ErrExists when the item is there.
+	// Take creates a running item with attempt 1. It returns ErrExists when the item is there. A store
+	// whose client sends a write again must recognize its own Take and Retake.
 	Take(ctx context.Context, service string, m M, lease time.Duration, now time.Time) (Item[M], error)
 	// Retake takes over an item whose lease ran out, on condition that its attempt and failures are
 	// still those of seen. A finalizing item goes back to running.

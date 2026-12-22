@@ -16,7 +16,7 @@ The table needs the keys in the table below. Each job is one item, with the key 
 
 `Failed` needs a global secondary index named `failed`. The index is on `failed_in` and `finished_at`, and it projects keys only. Only failed items have `failed_in`, so the index holds nothing but failed items and costs one index write for each failed job. A service that does not use `Failed` does not need the index.
 
-The driver writes these other attributes: `service`, `kind`, `status`, `payload`, `created_at`, `finished_at`, `lease_until`, `attempt`, `failures`, `released_attempt`, `failure_attempt`, `failure_reason`, `result`, `total`, `succeeded`, `failed` and `failed_in`. `ItemCodec` may add string attributes through the meta that `Fields` returns. A meta key that collides with one of the driver's attributes is rejected. Times are written as `2006-01-02T15:04:05.000000Z07:00` in `Options.Location`.
+The driver writes these other attributes: `service`, `kind`, `status`, `payload`, `created_at`, `finished_at`, `lease_until`, `attempt`, `failures`, `released_attempt`, `failure_attempt`, `failure_reason`, `result`, `total`, `succeeded`, `failed`, `failed_in` and `take_token`. `ItemCodec` may add string attributes through the meta that `Fields` returns. A meta key that collides with one of the driver's attributes is rejected. Times are written as `2006-01-02T15:04:05.000000Z07:00` in `Options.Location`.
 
 Enable TTL on `expires_at` so that DynamoDB deletes finished items. The driver needs these IAM actions on the table: `dynamodb:PutItem`, `dynamodb:GetItem` and `dynamodb:UpdateItem`. `Failed` also needs `dynamodb:Query` on the index.
 
