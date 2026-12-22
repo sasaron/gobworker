@@ -7,18 +7,6 @@ import (
 	"time"
 )
 
-// recorder is the part of a Store a Task writes through.
-type recorder interface {
-	// Checkpoint writes progress, extends the lease and returns the status.
-	Checkpoint(ctx context.Context, c Claim, p Progress, lease time.Duration, now time.Time) (Status, error)
-	// Finalize moves a running item to finalizing and extends the lease.
-	Finalize(ctx context.Context, c Claim, lease time.Duration, now time.Time) error
-	// Finish ends the job as succeeded. A handler reports a failure by returning an error, not by writing failed.
-	Finish(ctx context.Context, c Claim, result string, now time.Time) error
-	// MarkCanceled ends a canceling item as canceled.
-	MarkCanceled(ctx context.Context, c Claim, now time.Time) error
-}
-
 // Spec describes a job kind. Run fills zero Lease, MaxErrors, Backoff and Timeout from Deps.Options.
 // Protect of 0 sets no task protection. Timeout bounds Protect from below and marks overdue jobs; it
 // does not stop the handler. Rerunnable allows Rerun on failed jobs of this kind: set it only on kinds
@@ -101,17 +89,17 @@ type Task[M Message] struct {
 	// back to the requester read it.
 	LastAttempt bool
 
-	lease    time.Duration
-	recorder recorder
-	stop     <-chan struct{}
-	now      func() time.Time
+	lease time.Duration
+	store Store[M]
+	stop  <-chan struct{}
+	now   func() time.Time
 }
 
 // NewTask builds the task of one take of it; the loop does this, and tests of handlers do too. The
 // task writes to s, extends the lease by lease on each write and reads the time from now. Build a
 // Task only with NewTask: the zero Task has nothing to write to.
 func NewTask[M Message](it Item[M], s Store[M], stop <-chan struct{}, lease time.Duration, now func() time.Time) *Task[M] {
-	return &Task[M]{Message: it.Message, Claim: it.claim(), lease: lease, recorder: s, stop: stop, now: now}
+	return &Task[M]{Message: it.Message, Claim: it.claim(), lease: lease, store: s, stop: stop, now: now}
 }
 
 // Stopping closes on the stop signal.
@@ -119,22 +107,38 @@ func (t *Task[M]) Stopping() <-chan struct{} { return t.stop }
 
 // Checkpoint writes progress, extends the lease and returns the item's status.
 func (t *Task[M]) Checkpoint(ctx context.Context, p Progress) (Status, error) {
-	return t.recorder.Checkpoint(ctx, t.Claim, p, t.lease, t.now())
+	return t.store.Checkpoint(ctx, t.Claim, p, t.lease, t.now())
 }
 
 // Finalize moves the item to finalizing; a cancel request no longer applies after it.
 func (t *Task[M]) Finalize(ctx context.Context) error {
-	return t.recorder.Finalize(ctx, t.Claim, t.lease, t.now())
+	err := t.store.Finalize(ctx, t.Claim, t.lease, t.now())
+	return t.written(ctx, err, func(it Item[M]) bool { return it.Status == StatusFinalizing })
 }
 
 // Finish ends a finalizing job as succeeded.
 func (t *Task[M]) Finish(ctx context.Context, result string) error {
-	return t.recorder.Finish(ctx, t.Claim, result, t.now())
+	err := t.store.Finish(ctx, t.Claim, result, t.now())
+	return t.written(ctx, err, func(it Item[M]) bool { return it.Status == StatusSucceeded && it.Result == result })
 }
 
 // MarkCanceled ends a canceling job as canceled.
 func (t *Task[M]) MarkCanceled(ctx context.Context) error {
-	return t.recorder.MarkCanceled(ctx, t.Claim, t.now())
+	err := t.store.MarkCanceled(ctx, t.Claim, t.now())
+	return t.written(ctx, err, func(it Item[M]) bool { return it.Status == StatusCanceled && !it.expiredCancel() })
+}
+
+// written clears a conflict with this attempt's own write: a client that lost the answer sends the
+// write again, and the second one finds the item already changed.
+func (t *Task[M]) written(ctx context.Context, err error, done func(Item[M]) bool) error {
+	if !errors.Is(err, ErrConflict) {
+		return err
+	}
+	it, gerr := t.store.Get(ctx, t.Claim.Partition, t.Claim.JobID)
+	if gerr != nil || it.Attempt != t.Claim.Attempt || !done(it) {
+		return err
+	}
+	return nil
 }
 
 // Step checks the stop signal, runs one step with fn and writes the progress fn returns. The handler

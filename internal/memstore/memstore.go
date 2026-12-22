@@ -135,6 +135,9 @@ func (s *Store[M]) Retake(_ context.Context, seen worker.Item[M], countFailure b
 		it.Failures = failures
 		if failures >= maxErrors {
 			it.Status, it.FinishedAt = worker.StatusFailed, now
+			if countFailure {
+				it.FailureReason = worker.LeaseExpiredReason
+			}
 			return
 		}
 		it.Attempt = seen.Attempt + 1
@@ -154,13 +157,17 @@ func (s *Store[M]) CancelExpired(_ context.Context, c worker.Claim, now time.Tim
 // Release gives up the lease of a running item so another take can start at once.
 func (s *Store[M]) Release(_ context.Context, c worker.Claim, now time.Time) error {
 	_, err := s.update(claimKey(c), func(it worker.Item[M]) bool {
-		return in(it.Status, worker.StatusRunning, worker.StatusCanceling) && it.Attempt == c.Attempt
+		return in(it.Status, worker.StatusRunning, worker.StatusCanceling, worker.StatusFinalizing) && it.Attempt == c.Attempt
 	}, func(it *worker.Item[M]) { it.ReleasedAttempt, it.LeaseUntil = c.Attempt, now })
 	return err
 }
 
-// Fail records a failure; it fails the job when permanent or at maxErrors.
-func (s *Store[M]) Fail(_ context.Context, c worker.Claim, reason string, permanent bool, maxErrors int, now time.Time) (worker.Item[M], error) {
+// Fail records a failure; it fails the job when permanent or at maxErrors. A second Fail of one
+// attempt returns the item as the first left it.
+func (s *Store[M]) Fail(ctx context.Context, c worker.Claim, reason string, permanent bool, maxErrors int, now time.Time) (worker.Item[M], error) {
+	if it, err := s.Get(ctx, c.Partition, c.JobID); err == nil && it.Attempt == c.Attempt && it.FailureAttempt == c.Attempt {
+		return it, nil
+	}
 	count := func(it *worker.Item[M]) {
 		it.Failures++
 		it.FailureAttempt, it.FailureReason, it.LeaseUntil = c.Attempt, reason, now

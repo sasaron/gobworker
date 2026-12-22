@@ -2,6 +2,7 @@ package dynamostore_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -116,8 +117,15 @@ func TestTable_Take_Wire(t *testing.T) {
 				"failures":    n("0"),
 				"payload":     &types.AttributeValueMemberB{Value: []byte("plan-1")},
 			}
+			if token, ok := api.put.Item["take_token"].(*types.AttributeValueMemberB); !ok || len(token.Value) != 16 {
+				t.Errorf("take_token = %v, want 16 bytes", api.put.Item["take_token"])
+			}
+			delete(api.put.Item, "take_token")
 			if *api.put.TableName != "jobs" || *api.put.ConditionExpression != "attribute_not_exists(#pk)" {
 				t.Errorf("table = %s, condition = %s", *api.put.TableName, *api.put.ConditionExpression)
+			}
+			if got := api.put.ReturnValuesOnConditionCheckFailure; got != "ALL_OLD" {
+				t.Errorf("returned on a failed condition = %q, want ALL_OLD", got)
 			}
 			if diff := cmp.Diff(want, api.put.Item, avCmp); diff != "" {
 				t.Errorf("item (-want +got):\n%s", diff)
@@ -209,7 +217,7 @@ func TestTable_FailingWrites_CopyTheServiceToFailedIn(t *testing.T) {
 				_, err := tb.Retake(t.Context(), seen, true, 1, 5*time.Minute, wireNow)
 				return err
 			},
-			want: "SET #failures = :failures, #status = :failed, #finished = :now, #expires = :expires, #failedIn = #service",
+			want: "SET #token = :token, #failures = :failures, #status = :failed, #finished = :now, #expires = :expires, #failedIn = #service, #reason = :reason",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -223,6 +231,54 @@ func TestTable_FailingWrites_CopyTheServiceToFailedIn(t *testing.T) {
 			}
 			if last.ExpressionAttributeNames["#failedIn"] != "failed_in" || last.ExpressionAttributeNames["#service"] != "service" {
 				t.Errorf("names = %v, want #failedIn and #service", last.ExpressionAttributeNames)
+			}
+		})
+	}
+}
+
+func TestTable_Updates_Wire(t *testing.T) {
+	claim := worker.Claim{Partition: "TENANT#t-1", JobID: "job-1", Attempt: 1}
+	for name, tc := range map[string]struct {
+		write             func(*dynamostore.Table[msg]) error
+		update, condition string
+	}{
+		"takeover": {
+			write: func(tb *dynamostore.Table[msg]) error {
+				seen := worker.Item[msg]{Message: wireMessage("TENANT#t-1"), Attempt: 1}
+				_, err := tb.Retake(t.Context(), seen, true, 5, 5*time.Minute, wireNow)
+				return err
+			},
+			update:    "SET #token = :token, #failures = :failures, #attempt = :next, #lease = :leaseUntil, #status = :running",
+			condition: "#status IN (:running, :finalizing) AND #attempt = :seenAttempt AND #failures = :seen AND #lease < :now",
+		},
+		"failure below the limit": {
+			write: func(tb *dynamostore.Table[msg]) error {
+				_, err := tb.Fail(t.Context(), claim, "boom", false, 5, wireNow)
+				return err
+			},
+			update: "SET #failures = #failures + :one, #failureAttempt = :attempt, #reason = :reason, #lease = :now",
+			condition: "#status IN (:running, :canceling, :finalizing) AND #attempt = :attempt AND " +
+				"(attribute_not_exists(#failureAttempt) OR #failureAttempt <> :attempt)",
+		},
+		"release": {
+			write:     func(tb *dynamostore.Table[msg]) error { return tb.Release(t.Context(), claim, wireNow) },
+			update:    "SET #released = :attempt, #lease = :now",
+			condition: "#status IN (:running, :canceling, :finalizing) AND #attempt = :attempt",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := &recordingAPI{item: running("1")}
+			if err := tc.write(table(t, api, codec{}, opts)); err != nil {
+				t.Fatalf("write error = %v", err)
+			}
+			if len(api.updates) != 1 {
+				t.Fatalf("updates = %d, want 1", len(api.updates))
+			}
+			if got := *api.updates[0].UpdateExpression; got != tc.update {
+				t.Errorf("update = %s, want %s", got, tc.update)
+			}
+			if got := *api.updates[0].ConditionExpression; got != tc.condition {
+				t.Errorf("condition = %s, want %s", got, tc.condition)
 			}
 		})
 	}
@@ -291,16 +347,146 @@ func TestTable_FailedWhenTheItemIsNoLongerFailed_LeavesItOut(t *testing.T) {
 	}
 }
 
-type failedInCodec struct{ codec }
-
-func (failedInCodec) Fields(msg) (map[string]string, []byte, error) {
-	return map[string]string{"failed_in": "x"}, nil, nil
+// metaCodec returns its key as meta.
+type metaCodec struct {
+	codec
+	key string
 }
 
-func TestTable_TakeWithMetaKeyFailedIn_Rejected(t *testing.T) {
-	_, err := table(t, &recordingAPI{}, failedInCodec{}, opts).Take(t.Context(), "reports", wireMessage("TENANT#t-1"), 5*time.Minute, wireNow)
-	want := `gobworker: invalid message: dynamostore: meta key "failed_in" is an item attribute`
-	if err == nil || err.Error() != want {
-		t.Errorf("Take() error = %v, want %s", err, want)
+func (c metaCodec) Fields(msg) (map[string]string, []byte, error) {
+	return map[string]string{c.key: "x"}, nil, nil
+}
+
+func TestTable_TakeWithMetaKeyOfTheDriver_Rejected(t *testing.T) {
+	for _, tc := range []struct{ key, want string }{
+		{"failed_in", `gobworker: invalid message: dynamostore: meta key "failed_in" is an item attribute`},
+		{"take_token", `gobworker: invalid message: dynamostore: meta key "take_token" is an item attribute`},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			_, err := table(t, &recordingAPI{}, metaCodec{key: tc.key}, opts).Take(t.Context(), "reports", wireMessage("TENANT#t-1"), 5*time.Minute, wireNow)
+			if err == nil || err.Error() != tc.want {
+				t.Errorf("Take() error = %v, want %s", err, tc.want)
+			}
+		})
+	}
+}
+
+// appliedAPI refuses each update as DynamoDB does when item already holds it.
+type appliedAPI struct{ recordingAPI }
+
+func (a *appliedAPI) UpdateItem(context.Context, *dynamodb.UpdateItemInput, ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	return nil, &types.ConditionalCheckFailedException{Item: a.item}
+}
+
+func TestTable_FailAlreadyWritten_ReturnsTheItem(t *testing.T) {
+	item := failedItem("TENANT#t-1#JOB#job-1")
+	item["failure_attempt"] = n("1")
+	api := &appliedAPI{recordingAPI{item: item}}
+	got, err := table(t, api, codec{}, opts).Fail(t.Context(), worker.Claim{Partition: "TENANT#t-1", JobID: "job-1", Attempt: 1}, "boom", true, 5, wireNow)
+	if err != nil || got.Status != worker.StatusFailed || got.Failures != 1 {
+		t.Errorf("Fail() = %+v, %v, want the failed item", got, err)
+	}
+}
+
+func TestTable_FailOfAnEarlierAttempt_Conflicts(t *testing.T) {
+	item := running("1")
+	item["attempt"], item["failure_attempt"] = n("2"), n("1")
+	api := &appliedAPI{recordingAPI{item: item}}
+	if _, err := table(t, api, codec{}, opts).Fail(t.Context(), worker.Claim{Partition: "TENANT#t-1", JobID: "job-1", Attempt: 1}, "boom", false, 5, wireNow); !errors.Is(err, worker.ErrConflict) {
+		t.Errorf("Fail() error = %v, want ErrConflict", err)
+	}
+}
+
+// resentAPI answers a take as DynamoDB answers the SDK's second send of a write whose first answer
+// was lost. A token replaces the one the take sent.
+type resentAPI struct {
+	recordingAPI
+	token []byte
+}
+
+func (a *resentAPI) refuse(token types.AttributeValue, returned types.ReturnValuesOnConditionCheckFailure) error {
+	if returned != types.ReturnValuesOnConditionCheckFailureAllOld {
+		return &types.ConditionalCheckFailedException{}
+	}
+	if a.token != nil {
+		token = &types.AttributeValueMemberB{Value: a.token}
+	}
+	a.item["take_token"] = token
+	return &types.ConditionalCheckFailedException{Item: a.item}
+}
+
+func (a *resentAPI) PutItem(_ context.Context, in *dynamodb.PutItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
+	return nil, a.refuse(in.Item["take_token"], in.ReturnValuesOnConditionCheckFailure)
+}
+
+func (a *resentAPI) UpdateItem(_ context.Context, in *dynamodb.UpdateItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	return nil, a.refuse(in.ExpressionAttributeValues[":token"], in.ReturnValuesOnConditionCheckFailure)
+}
+
+func itemAt(attempt, failures string) map[string]types.AttributeValue {
+	item := running(failures)
+	item["attempt"] = n(attempt)
+	return item
+}
+
+func TestTable_TakeAlreadyWritten_ReturnsTheItem(t *testing.T) {
+	api := &resentAPI{recordingAPI: recordingAPI{item: itemAt("1", "0")}}
+	got, err := table(t, api, codec{}, opts).Take(t.Context(), "reports", wireMessage("TENANT#t-1"), 5*time.Minute, wireNow)
+	if err != nil || got.Attempt != 1 || got.Status != worker.StatusRunning {
+		t.Errorf("Take() = %+v, %v, want attempt 1 running", got, err)
+	}
+}
+
+func TestTable_TakeOfAnItemTakenByAnother_Exists(t *testing.T) {
+	for name, tc := range map[string]struct {
+		attempt string
+		token   []byte
+	}{
+		"another token": {attempt: "1", token: []byte("0123456789abcdef")},
+		// A worker of an earlier release took over and left the token.
+		"a later attempt": {attempt: "2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := &resentAPI{recordingAPI: recordingAPI{item: itemAt(tc.attempt, "0")}, token: tc.token}
+			_, err := table(t, api, codec{}, opts).Take(t.Context(), "reports", wireMessage("TENANT#t-1"), 5*time.Minute, wireNow)
+			if !errors.Is(err, worker.ErrExists) {
+				t.Errorf("Take() error = %v, want ErrExists", err)
+			}
+		})
+	}
+}
+
+// A worker of an earlier release failed the job at the limit and left the token and the attempt.
+func TestTable_TakeOfItsItemFailedByAnother_Exists(t *testing.T) {
+	api := &resentAPI{recordingAPI: recordingAPI{item: failedItem("TENANT#t-1#JOB#job-1")}}
+	_, err := table(t, api, codec{}, opts).Take(t.Context(), "reports", wireMessage("TENANT#t-1"), 5*time.Minute, wireNow)
+	if !errors.Is(err, worker.ErrExists) {
+		t.Errorf("Take() error = %v, want ErrExists", err)
+	}
+}
+
+func TestTable_RetakeAlreadyWritten_ReturnsTheItem(t *testing.T) {
+	api := &resentAPI{recordingAPI: recordingAPI{item: itemAt("2", "1")}}
+	seen := worker.Item[msg]{Message: wireMessage("TENANT#t-1"), Attempt: 1}
+	got, err := table(t, api, codec{}, opts).Retake(t.Context(), seen, true, 5, 5*time.Minute, wireNow)
+	if err != nil || got.Attempt != 2 || got.Failures != 1 {
+		t.Errorf("Retake() = %+v, %v, want attempt 2 with 1 failure", got, err)
+	}
+}
+
+func TestTable_RetakeAtTheLimitAlreadyWritten_ReturnsTheItem(t *testing.T) {
+	api := &resentAPI{recordingAPI: recordingAPI{item: failedItem("TENANT#t-1#JOB#job-1")}}
+	seen := worker.Item[msg]{Message: wireMessage("TENANT#t-1"), Attempt: 1}
+	got, err := table(t, api, codec{}, opts).Retake(t.Context(), seen, true, 1, 5*time.Minute, wireNow)
+	if err != nil || got.Status != worker.StatusFailed || got.Failures != 1 {
+		t.Errorf("Retake() = %+v, %v, want the failed item", got, err)
+	}
+}
+
+func TestTable_RetakeOfAnItemTakenByAnother_Conflicts(t *testing.T) {
+	api := &resentAPI{recordingAPI: recordingAPI{item: itemAt("2", "1")}, token: []byte("0123456789abcdef")}
+	seen := worker.Item[msg]{Message: wireMessage("TENANT#t-1"), Attempt: 1}
+	if _, err := table(t, api, codec{}, opts).Retake(t.Context(), seen, true, 5, 5*time.Minute, wireNow); !errors.Is(err, worker.ErrConflict) {
+		t.Errorf("Retake() error = %v, want ErrConflict", err)
 	}
 }

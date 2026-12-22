@@ -2,8 +2,11 @@ package dynamostore_test
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -114,5 +117,62 @@ func TestTable_ExpiresAt_Integration(t *testing.T) {
 	got, _ := raw()["expires_at"].(*types.AttributeValueMemberN)
 	if want := strconv.FormatInt(now.Add(worker.DefaultRetention).Unix(), 10); got == nil || got.Value != want {
 		t.Errorf("expires_at = %v, want %s", got, want)
+	}
+}
+
+// losing sends a write and answers 500 instead when lose is set, once.
+type losing struct{ lose bool }
+
+func (l *losing) RoundTrip(r *http.Request) (*http.Response, error) {
+	res, err := http.DefaultTransport.RoundTrip(r)
+	target := r.Header.Get("X-Amz-Target")
+	if err != nil || !l.lose || !strings.HasSuffix(target, ".PutItem") && !strings.HasSuffix(target, ".UpdateItem") {
+		return res, err
+	}
+	l.lose = false
+	_ = res.Body.Close()
+	return &http.Response{
+		StatusCode: http.StatusInternalServerError,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader(`{"__type":"com.amazonaws.dynamodb.v20120810#InternalServerError"}`)),
+		Request:    r,
+	}, nil
+}
+
+// losingTable returns a table whose client loses an answer when the transport's lose is set.
+func losingTable(t *testing.T) (*dynamostore.Table[storetest.Msg], *losing) {
+	t.Helper()
+	api := client(t)
+	name := tempTable(t, api)
+	transport := &losing{}
+	o := api.Options()
+	o.HTTPClient = &http.Client{Transport: transport}
+	tb, err := dynamostore.New(dynamodb.New(o), name, storetest.Codec{}, worker.Options{Location: storetest.Zone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tb, transport
+}
+
+func TestTable_TakeAnswerLost_ReturnsTheTake_Integration(t *testing.T) {
+	tb, transport := losingTable(t)
+	transport.lose = true
+	it, err := tb.Take(t.Context(), "reports", storetest.NewMsg(), time.Minute, time.Date(2026, 9, 21, 10, 0, 0, 0, storetest.Zone))
+	if err != nil || transport.lose || it.Attempt != 1 {
+		t.Errorf("Take() = %+v, %v, want attempt 1 after a lost answer", it, err)
+	}
+}
+
+func TestTable_RetakeAnswerLost_CountsOneFailure_Integration(t *testing.T) {
+	tb, transport := losingTable(t)
+	now := time.Date(2026, 9, 21, 10, 0, 0, 0, storetest.Zone)
+	it, err := tb.Take(t.Context(), "reports", storetest.NewMsg(), time.Minute, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport.lose = true
+	it, err = tb.Retake(t.Context(), it, true, worker.DefaultMaxErrors, time.Minute, now.Add(2*time.Minute))
+	if err != nil || transport.lose || it.Attempt != 2 || it.Failures != 1 {
+		t.Errorf("Retake() = %+v, %v, want attempt 2 with 1 failure after a lost answer", it, err)
 	}
 }

@@ -17,7 +17,8 @@ A failure that can be written to the job item stays in the item. A failure that 
 | Stop signal | Releases the job and sends the message again, and counts nothing | Nowhere |
 | Store or queue call fails | `retry` | The dead-letter queue, once the receives are used up |
 | Subscriber error | `retry` | The dead-letter queue |
-| Unreadable body, no handler, no subscriber, or a handler that returns nil without ending the item | `keep` | The dead-letter queue |
+| Unreadable body, no handler or no subscriber | `keep` | The dead-letter queue |
+| Handler returns nil without ending the item | `keep`. After the lease, the next receive takes the job over, counts a failure and runs the handler again | The item, or the dead-letter queue when the receives are used up first |
 | Invalid content (`ErrInvalid`) | Deletes the message | A log line and the `discarded` counter |
 
 An event has no item. An event whose subscriber keeps failing is therefore found only in the dead-letter queue.
@@ -85,7 +86,7 @@ stateDiagram-v2
   running --> running: Checkpoint, Release, Retake, Fail under the limit
   running --> canceling: Cancel
   running --> finalizing: Finalize
-  finalizing --> finalizing: Fail under the limit
+  finalizing --> finalizing: Release, Fail under the limit
   finalizing --> running: Retake after the lease
   finalizing --> succeeded: Finish
   running --> failed: Fail at the limit or Permanent, Retake at the limit
@@ -132,11 +133,13 @@ The values of `error` and `requeue_reason` are closed lists.
 How to read them:
 
 - Failures have no counter of their own. Count the records of a histogram by `error` or by `job.status`
-- `taken_over` marks the receive of a handler whose job another worker took over. Either the handler's write was refused, or the handler returned without ending the item. `taken_over` follows a lease expiry and is not the handler's own fault, so leave it out of the `keep` and `retry` alarms
+- `taken_over` marks the receive of a handler whose job another worker took over. Either the handler's write was refused, or the handler returned without ending the item. A receive that loses a takeover to another worker has `taken_over` too. `taken_over` follows a lease expiry and is not the handler's own fault, so leave it out of the `keep` and `retry` alarms
 - A job that a takeover fails at the failure limit has `job.status` `failed` and no `error`. The lease expiry is counted in `worker.lease_expired`
+- The failure reason of a job that a takeover failed is `gobworker: lease ran out before the attempt ended`. When the reason is a handler's error, that error was the last failure
+- `worker.lease_expired` also counts the takeovers of a job whose handler returned nil without ending the item. Look for `error` `not_terminal` before you look for dying workers
 - A panic outside a handler, for example in a codec or a driver, is recorded as `keep` with `error` `panic`
 - A job that never returns records no histogram. This is why `worker.lease_expired` and `worker.overdue` are counters
-- `job.duration` and `job.status` come from the receive that ended the job. A handler whose job was taken over reports neither. A job that was canceled before it was taken records nothing
+- `job.duration` and `job.status` come from the receive that ended the job. A handler whose job was taken over reports neither. When a canceling job ends after its lease, only the worker that received the message again reports it. A job that was canceled before it was taken records nothing
 - `last_receive` needs the queue to report a receive limit. On a queue that reports no limit, or whose limit the driver could not read, `last_receive` is never set
 - No metric carries the job ID or the tenant. The spans carry both
 - The `worker.job.overdue` span is sent on every heartbeat past the timeout, so count jobs with the counter
@@ -156,7 +159,7 @@ Log messages and keys are not a contract, apart from the few that tests fix. The
 | `job handler failed` | Warn | A handler error, with the failure count |
 | `failures reached the limit` | Warn | A takeover failed the job |
 | `job still running past its timeout` | Error | Overdue, on every heartbeat |
-| `lease expired and is not extended; stopping visibility extension` | Error | The handler stopped checkpointing |
+| `lease expired and is not extended; stopping visibility extension` | Error | The handler stopped checkpointing. If it writes a checkpoint before another worker takes the job over, the extension and the protection resume |
 | `another worker took the job over` | Warn | This worker's writes will now fail |
 | `released the job on stop signal` | Info | A deploy or scale-in handed the job on |
 | `handler panicked` | Error | With the stack |
@@ -166,7 +169,7 @@ Log messages and keys are not a contract, apart from the few that tests fix. The
 - To read one job, call `Get` on the store with the partition and the job ID. The item shows the status, the failure reason, the progress, the attempt and the lease
 - To list the failed jobs, call `Failed` on the store with the service and a time. `Failed` lists the jobs that failed at or after that time, newest first. With `dynamostore`, `Failed` needs the index `failed`; see [dynamostore](deployment.md#dynamostore). A job that failed before the driver wrote `failed_in` is not listed, and a job that was rerun stays listed
 - To run a failed job again, call `Loop.Rerun(ctx, partition, jobID)`. `Rerun` accepts only a `failed` job of a kind that is marked `Rerunnable`. The job is sent as a new job whose ID is derived from the old ID
-- To repeat a failed run of a scheduled task, use `<binary> schedule <name> <scheduled time> --attempt <n>` within `RetryWindow`. To run a missed period, pass only the scheduled time
+- To repeat a failed run of a scheduled task, use `<binary> schedule <name> <scheduled time> --attempt <n>` within `RetryWindow`. This works only for a period of a day. A failed run of a shorter period cannot be repeated. To run a missed period, pass only the scheduled time
 - To stop a job, call `Cancel` on the store. A job that no worker has taken yet gets a `canceled` item. A running job becomes `canceling`, and `Task.Step` ends it as `canceled` at the next step. A handler that never reaches a step or a checkpoint is not stopped
 - To deploy or scale in, cancel the context that was given to `Run`. Running jobs are released and sent again without counting a failure; see [Stopping](deployment.md#stopping)
 - To empty the dead-letter queue, fix the cause first, and then use the [SQS redrive](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html). A message that was kept for a missing handler comes back at once until the handler is deployed. A redriven job message is handled like any redelivery: a terminal item deletes the message, and an expired lease is taken over

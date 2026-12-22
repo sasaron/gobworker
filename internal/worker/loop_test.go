@@ -365,14 +365,15 @@ func TestLoop_StopSignal_SubscriberFinishes(t *testing.T) {
 }
 
 // A kind that needs protection sets it for the kind's period and removes it afterwards. The stop
-// signal closes Stopping either way. A refused protection runs unprotected.
+// signal closes Stopping either way. A refused protection runs unprotected, and is removed too, since
+// the refusal may be a lost answer.
 func TestLoop_Protection_SetForKindPeriod(t *testing.T) {
 	for name, tc := range map[string]struct {
 		refuse error
 		calls  []string
 	}{
 		"set":     {nil, []string{"protect 2h0m0s", "unprotect"}},
-		"refused": {errBoom, []string{"protect 2h0m0s"}},
+		"refused": {errBoom, []string{"protect 2h0m0s", "unprotect"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := message()

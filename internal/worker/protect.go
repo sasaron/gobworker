@@ -14,6 +14,8 @@ type protection[M Message] struct {
 	// until is the end of the protection last set, zero when unprotected. It stays set when
 	// unprotecting failed, so a worker unprotects again before its next receive.
 	until time.Time
+	// unsure means the last call failed. It may have taken effect, so until can't be trusted.
+	unsure bool
 }
 
 // protect adds jr's deadline on its first call and protects up to the latest deadline of the running
@@ -29,7 +31,10 @@ func (l *Loop[M]) protect(ctx context.Context, jr *jobRun[M]) {
 	defer p.mu.Unlock()
 	now := l.now()
 	if _, ok := p.holds[jr]; !ok {
-		p.holds[jr] = now.Add(jr.spec.Protect)
+		if jr.protectUntil.IsZero() {
+			jr.protectUntil = now.Add(jr.spec.Protect)
+		}
+		p.holds[jr] = jr.protectUntil
 	}
 	var target time.Time
 	for _, t := range p.holds {
@@ -37,7 +42,7 @@ func (l *Loop[M]) protect(ctx context.Context, jr *jobRun[M]) {
 			target = t
 		}
 	}
-	if !target.After(p.until) {
+	if !target.After(now) || (!p.unsure && !target.After(p.until)) {
 		return
 	}
 	// The handler's context, which this is, has no deadline.
@@ -45,9 +50,10 @@ func (l *Loop[M]) protect(ctx context.Context, jr *jobRun[M]) {
 	defer cancel()
 	if err := l.protector.Protect(pctx, target.Sub(now)); err != nil {
 		jr.d.logger.WarnContext(ctx, "can't set task protection; running unprotected", "error", err)
+		p.unsure = true
 		return
 	}
-	p.until = target
+	p.until, p.unsure = target, false
 }
 
 // release drops jr's deadline and unprotects when no running job holds one.
@@ -72,14 +78,21 @@ func (l *Loop[M]) unprotect(ctx context.Context) {
 
 func (l *Loop[M]) unprotectLocked(ctx context.Context) {
 	p := &l.protection
-	if len(p.holds) > 0 || p.until.IsZero() {
+	if len(p.holds) > 0 || (p.until.IsZero() && !p.unsure) {
 		return
 	}
 	uctx, cancel := context.WithTimeout(ctx, l.opts.CallTimeout)
 	defer cancel()
 	if err := l.protector.Unprotect(uctx); err != nil {
-		l.logger.WarnContext(ctx, "can't remove task protection; retrying later", "error", err)
+		// With no protection known to be set, one try is enough: a role that may do neither would
+		// fail before every receive.
+		p.unsure = !p.until.IsZero()
+		if p.unsure {
+			l.logger.WarnContext(ctx, "can't remove task protection; retrying later", "error", err)
+		} else {
+			l.logger.WarnContext(ctx, "can't remove task protection", "error", err)
+		}
 		return
 	}
-	p.until = time.Time{}
+	p.until, p.unsure = time.Time{}, false
 }
