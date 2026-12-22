@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"sync"
 )
 
@@ -36,11 +34,11 @@ func NewDispatcher[M Message](service string, queues []QueueConfig[M], opts Opti
 	if service == "" || codec == nil || open == nil {
 		return nil, errors.New("gobworker: missing dispatcher dependencies")
 	}
-	opts = opts.withDefaults()
-	if err := opts.validate(); err != nil {
+	opts, err := ResolveOptions(opts)
+	if err != nil {
 		return nil, err
 	}
-	routes, _, err := config[M]{Queues: queues}.routes(opts)
+	routes, _, err := Config[M]{Queues: queues}.Routes(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -101,42 +99,4 @@ func (d *QueueDispatcher[M]) sender(ctx context.Context, queue string) (Queue, e
 	}
 	close(o.ready)
 	return o.q, o.err
-}
-
-// routes maps every job kind and trigger kind to its queue, and returns the job kinds apart.
-// Validate keeps a job kind or a schedule on one queue; a job kind that is a trigger kind needs opts
-// to be seen, on its own queue as on another.
-func (c config[M]) routes(opts Options) (all, jobs map[string]string, err error) {
-	if err := c.validate(); err != nil {
-		return nil, nil, err
-	}
-	jobs = map[string]string{}
-	for _, q := range c.Queues {
-		for _, s := range q.selections() {
-			for kind := range s.jobs {
-				jobs[kind] = q.Name
-			}
-		}
-	}
-	all = maps.Clone(jobs)
-	for _, q := range c.Queues {
-		for _, s := range q.selections() {
-			for _, name := range slices.Sorted(maps.Keys(s.periods)) {
-				kind := opts.TriggerPrefix + name
-				other, ok := jobs[kind]
-				_, own := s.registry.jobs[kind]
-				switch {
-				case !ok:
-				case other != q.Name:
-					return nil, nil, fmt.Errorf("gobworker: job kind %s on queue %s is the trigger kind of schedule %s on queue %s", kind, other, name, q.Name)
-				case own:
-					return nil, nil, fmt.Errorf("gobworker: job kind %s is also the trigger kind of schedule %s", kind, name)
-				default:
-					return nil, nil, fmt.Errorf("gobworker: queue %s: job kind %s is in two registries, as a job kind or a trigger kind", q.Name, kind)
-				}
-				all[kind] = q.Name
-			}
-		}
-	}
-	return all, jobs, nil
 }

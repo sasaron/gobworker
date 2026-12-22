@@ -139,8 +139,8 @@ type Period struct {
 	Every time.Duration
 }
 
-// validate requires a name of lowercase letters, digits and '-', and a period of whole minutes that divides a day.
-func (p Period) validate() error {
+// CheckPeriod requires a name of lowercase letters, digits and '-', and a period of whole minutes that divides a day.
+func CheckPeriod(p Period) error {
 	if !validName(p.Name) {
 		return fmt.Errorf("gobworker: schedule name %q is not lowercase letters, digits and '-'", p.Name)
 	}
@@ -150,26 +150,27 @@ func (p Period) validate() error {
 	return nil
 }
 
-// floor truncates t to a period boundary counted from midnight in o.Location.
-func (o Options) floor(p Period, t time.Time) time.Time {
+// FloorTime truncates t to a period boundary counted from midnight in o.Location.
+func FloorTime(o Options, p Period, t time.Time) time.Time {
 	t = t.In(o.Location)
 	midnight := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, o.Location)
 	return midnight.Add(t.Sub(midnight).Truncate(p.Every))
 }
 
-// parse reads a scheduled time in o.TimeLayout and rejects one off the period boundaries.
-func (o Options) parse(p Period, v string) (time.Time, error) {
+// ParseTime reads a scheduled time in o.TimeLayout and rejects one off the period boundaries.
+func ParseTime(o Options, p Period, v string) (time.Time, error) {
 	t, err := time.ParseInLocation(o.TimeLayout, v, o.Location)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("gobworker: scheduled time %q is not in the form %s: %w", v, o.TimeLayout, err)
 	}
-	if !o.floor(p, t).Equal(t) {
+	if !FloorTime(o, p, t).Equal(t) {
 		return time.Time{}, fmt.Errorf("gobworker: scheduled time %q is not on a boundary of period %v", v, p.Every)
 	}
 	return t.In(o.Location), nil
 }
 
-func (o Options) format(t time.Time) string { return t.In(o.Location).Format(o.TimeLayout) }
+// FormatTime writes a scheduled time in o.TimeLayout.
+func FormatTime(o Options, t time.Time) string { return t.In(o.Location).Format(o.TimeLayout) }
 
 func validName(v string) bool {
 	if v == "" {
@@ -184,7 +185,7 @@ func validName(v string) bool {
 	return true
 }
 
-// ResolveOptions checks o and fills its zero fields with the library defaults, for the stores.
+// ResolveOptions checks o and fills its zero fields with the library defaults, for the loop and the stores.
 func ResolveOptions(o Options) (Options, error) {
 	if err := o.validate(); err != nil {
 		return Options{}, err

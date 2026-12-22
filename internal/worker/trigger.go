@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
-	"slices"
 	"strconv"
 	"time"
 )
@@ -31,7 +29,7 @@ type triggerEnv[M Message] struct {
 // opens neither the store's other users nor the services the handlers call.
 func (l *Loop[M]) Trigger(ctx context.Context, args []string) error {
 	return trigger(ctx, args, triggerEnv[M]{
-		Service: l.service, Periods: l.periods(), Options: l.opts, RunCodec: l.deps.RunCodec,
+		Service: l.service, Periods: l.config.Periods(), Options: l.opts, RunCodec: l.runCodec,
 		Store: l.store, Dispatch: l.dispatch, Now: l.now, Logger: l.logger,
 	})
 }
@@ -50,7 +48,7 @@ func trigger[M Message](ctx context.Context, args []string, e triggerEnv[M]) err
 		return err
 	}
 	now := e.Now()
-	at := opts.floor(p, now)
+	at := FloorTime(opts, p, now)
 	if req.at != "" {
 		if at, err = givenTime(ctx, e, p, req, at, now); err != nil {
 			return err
@@ -61,17 +59,17 @@ func trigger[M Message](ctx context.Context, args []string, e triggerEnv[M]) err
 		return err
 	}
 	ref := m.JobRef()
-	if err := call(ctx, opts.CallTimeout, func(ctx context.Context) error { return e.Dispatch(ctx, m) }); err != nil {
+	if err := CallWithin(ctx, opts.CallTimeout, func(ctx context.Context) error { return e.Dispatch(ctx, m) }); err != nil {
 		return fmt.Errorf("gobworker: can't send schedule %s: %w", p.Name, err)
 	}
-	e.Logger.InfoContext(ctx, "sent scheduled task", "schedule", p.Name, "scheduled_at", opts.format(at),
+	e.Logger.InfoContext(ctx, "sent scheduled task", "schedule", p.Name, "scheduled_at", FormatTime(opts, at),
 		"attempt", req.attempt, "job_id", ref.ID)
 	return nil
 }
 
 func givenTime[M Message](ctx context.Context, e triggerEnv[M], p Period, req triggerRequest, latest, now time.Time) (time.Time, error) {
 	opts := e.Options
-	given, err := opts.parse(p, req.at)
+	given, err := ParseTime(opts, p, req.at)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -94,7 +92,7 @@ func givenTime[M Message](ctx context.Context, e triggerEnv[M], p Period, req tr
 }
 
 func triggerMessage[M Message](e triggerEnv[M], opts Options, name string, at time.Time, attempt int) (M, error) {
-	return e.RunCodec.Trigger(e.Service, opts.TriggerPrefix+name, name, at, attempt, opts.format(at))
+	return e.RunCodec.Trigger(e.Service, opts.TriggerPrefix+name, name, at, attempt, FormatTime(opts, at))
 }
 
 type triggerRequest struct {
@@ -127,7 +125,7 @@ func parseTrigger(args []string) (triggerRequest, error) {
 func lookupPeriod(periods []Period, name string) (Period, error) {
 	for _, p := range periods {
 		if p.Name == name {
-			return p, p.validate()
+			return p, CheckPeriod(p)
 		}
 	}
 	return Period{}, fmt.Errorf("gobworker: schedule %s is not in the list", name)
@@ -137,21 +135,21 @@ func lookupPeriod(periods []Period, name string) (Period, error) {
 // retry window. Shorter periods leave the work to the next run. Past the window, writes the earlier
 // attempt finished would be repeated without the protection the window stands for.
 func checkRetryable[M Message](ctx context.Context, e triggerEnv[M], opts Options, p Period, at time.Time, attempt int, now time.Time) error {
-	if p.Every < retryEvery {
+	if !Retried(p) {
 		return fmt.Errorf("gobworker: schedule %s runs every %v and is not retried by attempt", p.Name, p.Every)
 	}
 	if at.Before(now.Add(-opts.RetryWindow)) {
-		return fmt.Errorf("gobworker: scheduled time %s is older than the retry window %v", opts.format(at), opts.RetryWindow)
+		return fmt.Errorf("gobworker: scheduled time %s is older than the retry window %v", FormatTime(opts, at), opts.RetryWindow)
 	}
 	it, err := runItem(ctx, e, opts, p, at, attempt-1)
 	if errors.Is(err, ErrNotFound) {
-		return fmt.Errorf("gobworker: %s at %s has no attempt %d", p.Name, opts.format(at), attempt-1)
+		return fmt.Errorf("gobworker: %s at %s has no attempt %d", p.Name, FormatTime(opts, at), attempt-1)
 	}
 	if err != nil {
 		return err
 	}
 	if it.Status != StatusFailed {
-		return fmt.Errorf("gobworker: %s at %s attempt %d is %s, not failed", p.Name, opts.format(at), attempt-1, it.Status)
+		return fmt.Errorf("gobworker: %s at %s attempt %d is %s, not failed", p.Name, FormatTime(opts, at), attempt-1, it.Status)
 	}
 	return nil
 }
@@ -166,7 +164,7 @@ func checkNotFinished[M Message](ctx context.Context, e triggerEnv[M], opts Opti
 		return err
 	}
 	if it.Status.Terminal() {
-		return fmt.Errorf("%w: %s at %s attempt %d is %s", ErrFinished, p.Name, opts.format(at), attempt, it.Status)
+		return fmt.Errorf("%w: %s at %s attempt %d is %s", ErrFinished, p.Name, FormatTime(opts, at), attempt, it.Status)
 	}
 	return nil
 }
@@ -180,17 +178,4 @@ func runItem[M Message](ctx context.Context, e triggerEnv[M], opts Options, p Pe
 	gctx, cancel := context.WithTimeout(ctx, opts.CallTimeout)
 	defer cancel()
 	return e.Store.Get(gctx, ref.Partition, ref.ID)
-}
-
-// periods are the periods of every schedule the loop's queues handle, in configuration order.
-func (l *Loop[M]) periods() []Period {
-	var ps []Period
-	for _, q := range l.deps.Queues {
-		for _, s := range q.selections() {
-			for _, name := range slices.Sorted(maps.Keys(s.periods)) {
-				ps = append(ps, s.periods[name])
-			}
-		}
-	}
-	return ps
 }

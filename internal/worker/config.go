@@ -9,8 +9,8 @@ import (
 	"slices"
 )
 
-// config is Deps.Queues with its checks.
-type config[M Message] struct {
+// Config is Deps.Queues with its checks.
+type Config[M Message] struct {
 	Queues []QueueConfig[M]
 }
 
@@ -81,12 +81,12 @@ func (p Part[M]) selection() selection[M] {
 	return s
 }
 
-// validate requires at least one queue, each with a unique name, a concurrency that is not negative
+// Validate requires at least one queue, each with a unique name, a concurrency that is not negative
 // and at least one registry or part. Registries of one queue must not share a job kind or a period
 // name, since either could take the message; they may share an event key, which goes to each. A job
 // kind or a schedule must not be on two queues, since the jobs the library sends would have two
 // destinations, and one of a registry listed in Parts must not be on none.
-func (c config[M]) validate() error {
+func (c Config[M]) Validate() error {
 	if len(c.Queues) == 0 {
 		return errors.New("gobworker: no queues configured")
 	}
@@ -111,7 +111,7 @@ func (c config[M]) validate() error {
 
 // validateDestinations gives every job kind and schedule one queue, so that the jobs the library
 // sends itself have one destination.
-func (c config[M]) validateDestinations() error {
+func (c Config[M]) validateDestinations() error {
 	kinds, periods := map[string]string{}, map[string]string{}
 	for _, q := range c.Queues {
 		for _, s := range q.selections() {
@@ -134,40 +134,53 @@ func (c config[M]) validateDestinations() error {
 
 // validateCovered puts every job kind and schedule of a registry listed in Parts on some queue, so
 // that Trigger, Rerun and the default dispatcher find a queue for each.
-func (c config[M]) validateCovered() error {
+func (c Config[M]) validateCovered() error {
+	for _, r := range c.parted() {
+		kinds, periods := c.handled(r)
+		for _, kind := range slices.Sorted(maps.Keys(r.jobs)) {
+			if !kinds[kind] {
+				return fmt.Errorf("gobworker: job kind %s is on no queue, though its registry is", kind)
+			}
+		}
+		for _, name := range slices.Sorted(maps.Keys(r.periods)) {
+			if !periods[name] {
+				return fmt.Errorf("gobworker: schedule %s is on no queue, though its registry is", name)
+			}
+		}
+	}
+	return nil
+}
+
+// parted lists each registry that some queue takes a part of.
+func (c Config[M]) parted() []*Registry[M] {
 	var parted []*Registry[M]
-	kinds, periods := map[*Registry[M]]map[string]bool{}, map[*Registry[M]]map[string]bool{}
 	for _, q := range c.Queues {
 		for _, p := range q.Parts {
 			if !slices.Contains(parted, p.Registry) {
 				parted = append(parted, p.Registry)
 			}
 		}
+	}
+	return parted
+}
+
+// handled is what the queues together handle of r.
+func (c Config[M]) handled(r *Registry[M]) (kinds, periods map[string]bool) {
+	kinds, periods = map[string]bool{}, map[string]bool{}
+	for _, q := range c.Queues {
 		for _, s := range q.selections() {
-			if kinds[s.registry] == nil {
-				kinds[s.registry], periods[s.registry] = map[string]bool{}, map[string]bool{}
+			if s.registry != r {
+				continue
 			}
 			for kind := range s.jobs {
-				kinds[s.registry][kind] = true
+				kinds[kind] = true
 			}
 			for name := range s.periods {
-				periods[s.registry][name] = true
+				periods[name] = true
 			}
 		}
 	}
-	for _, r := range parted {
-		for _, kind := range slices.Sorted(maps.Keys(r.jobs)) {
-			if !kinds[r][kind] {
-				return fmt.Errorf("gobworker: job kind %s is on no queue, though its registry is", kind)
-			}
-		}
-		for _, name := range slices.Sorted(maps.Keys(r.periods)) {
-			if !periods[r][name] {
-				return fmt.Errorf("gobworker: schedule %s is on no queue, though its registry is", name)
-			}
-		}
-	}
-	return nil
+	return kinds, periods
 }
 
 // validate checks each entry before what it adds, so that of two faults the earlier entry's is reported.
@@ -258,8 +271,8 @@ func (p Part[M]) validate() error {
 	return nil
 }
 
-// spec finds the job kind in what any queue handles.
-func (c config[M]) spec(kind string) (Spec[M], bool) {
+// Spec finds the job kind in what any queue handles.
+func (c Config[M]) Spec(kind string) (Spec[M], bool) {
 	for _, q := range c.Queues {
 		for _, s := range q.selections() {
 			if spec, ok := s.jobs[kind]; ok {
@@ -270,18 +283,98 @@ func (c config[M]) spec(kind string) (Spec[M], bool) {
 	return Spec[M]{}, false
 }
 
-// lane is one configured queue as the loop reads it.
-type lane[M Message] struct {
-	name        string
-	queue       Queue
-	limits      QueueLimits
-	selections  []selection[M]
-	jobs        map[string]Spec[M]
-	concurrency int
+// Routes maps every job kind and trigger kind to its queue, and returns the job kinds apart.
+// Validate keeps a job kind or a schedule on one queue; a job kind that is a trigger kind needs opts
+// to be seen, on its own queue as on another.
+func (c Config[M]) Routes(opts Options) (all, jobs map[string]string, err error) {
+	if invalid := c.Validate(); invalid != nil {
+		return nil, nil, invalid
+	}
+	jobs = map[string]string{}
+	for _, q := range c.Queues {
+		for _, s := range q.selections() {
+			for kind := range s.jobs {
+				jobs[kind] = q.Name
+			}
+		}
+	}
+	all = maps.Clone(jobs)
+	for _, q := range c.Queues {
+		for _, s := range q.selections() {
+			for _, name := range slices.Sorted(maps.Keys(s.periods)) {
+				kind := opts.TriggerPrefix + name
+				other, ok := jobs[kind]
+				_, own := s.registry.jobs[kind]
+				switch {
+				case !ok:
+				case other != q.Name:
+					return nil, nil, fmt.Errorf("gobworker: job kind %s on queue %s is the trigger kind of schedule %s on queue %s", kind, other, name, q.Name)
+				case own:
+					return nil, nil, fmt.Errorf("gobworker: job kind %s is also the trigger kind of schedule %s", kind, name)
+				default:
+					return nil, nil, fmt.Errorf("gobworker: queue %s: job kind %s is in two registries, as a job kind or a trigger kind", q.Name, kind)
+				}
+				all[kind] = q.Name
+			}
+		}
+	}
+	return all, jobs, nil
 }
 
-// laneJobs merges the job kinds the lane handles. Units of long scheduled tasks go through dispatch.
-func laneJobs[M Message](q QueueConfig[M], dispatch func(ctx context.Context, m M) error, opts Options, service string, rc RunCodec[M], logger *slog.Logger) (map[string]Spec[M], error) {
+// Periods are the periods of every schedule the queues handle, in configuration order.
+func (c Config[M]) Periods() []Period {
+	var ps []Period
+	for _, q := range c.Queues {
+		for _, s := range q.selections() {
+			for _, name := range slices.Sorted(maps.Keys(s.periods)) {
+				ps = append(ps, s.periods[name])
+			}
+		}
+	}
+	return ps
+}
+
+// CheckUnitKinds is for the default dispatcher only: a caller's dispatcher may route a kind elsewhere.
+func (c Config[M]) CheckUnitKinds(jobKinds map[string]string) error {
+	for _, qc := range c.Queues {
+		for _, s := range qc.selections() {
+			for _, name := range slices.Sorted(maps.Keys(s.periods)) {
+				sj, ok := s.registry.scheduledJobs[name]
+				if !ok {
+					continue
+				}
+				if kind := sj.Kind; jobKinds[kind] == "" {
+					return fmt.Errorf("gobworker: schedule %s sends units of job kind %s, which no queue handles", name, kind)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// CloneQueues keeps a caller's later change to the slices from reaching Run.
+func CloneQueues[M Message](queues []QueueConfig[M]) []QueueConfig[M] {
+	queues = slices.Clone(queues)
+	for i := range queues {
+		queues[i].Registries = slices.Clone(queues[i].Registries)
+		queues[i].Parts = slices.Clone(queues[i].Parts)
+		for j := range queues[i].Parts {
+			p := &queues[i].Parts[j]
+			p.Jobs, p.Schedules = slices.Clone(p.Jobs), slices.Clone(p.Schedules)
+		}
+	}
+	return queues
+}
+
+// Handlers are what one queue handles, with the zero fields of the job kinds filled.
+type Handlers[M Message] struct {
+	// Jobs are the job kinds, including the trigger kinds of scheduled tasks.
+	Jobs       map[string]Spec[M]
+	selections []selection[M]
+}
+
+// NewHandlers merges the job kinds q handles. Units of long scheduled tasks go through dispatch.
+func NewHandlers[M Message](q QueueConfig[M], dispatch func(ctx context.Context, m M) error, opts Options, service string, rc RunCodec[M], logger *slog.Logger) (*Handlers[M], error) {
 	jobs := map[string]Spec[M]{}
 	for _, s := range q.selections() {
 		sj, err := s.registry.loopJobs(s.jobs, s.periods, opts, service, dispatch, rc, logger)
@@ -295,14 +388,14 @@ func laneJobs[M Message](q QueueConfig[M], dispatch func(ctx context.Context, m 
 			jobs[kind] = spec
 		}
 	}
-	return jobs, nil
+	return &Handlers[M]{Jobs: jobs, selections: q.selections()}, nil
 }
 
-// subscribers lists the one subscriber each registry has for key, in the order of the queue's
-// registries and then its parts, among those whose events the lane handles.
-func (ln *lane[M]) subscribers(key string) []subscriber {
-	var fns []subscriber
-	for _, s := range ln.selections {
+// Subscribers lists the one subscriber each registry has for key, in the order of the queue's
+// registries and then its parts, among those whose events the queue handles.
+func (h *Handlers[M]) Subscribers(key string) []Subscriber {
+	var fns []Subscriber
+	for _, s := range h.selections {
 		if !s.events {
 			continue
 		}

@@ -149,7 +149,7 @@ func TestTrigger_NoRunCodec_Rejected(t *testing.T) {
 // a job ID by attempt. The same attempt again is sent with the same job ID for the loop to drop.
 func TestTrigger_Attempt_RetriesFailedDailyRun(t *testing.T) {
 	now := t0.Add(42 * time.Minute)
-	day := worker.Floor(schedOpts, daily, now)
+	day := worker.FloorTime(schedOpts, daily, now)
 	at := format(day)
 	tf := newTrigger(now, hourly, daily)
 
@@ -183,7 +183,7 @@ func TestTrigger_Attempt_RetriesFailedDailyRun(t *testing.T) {
 	}
 	want := triggerID(service, "daily", day, 1)
 	for _, m := range sent {
-		got, err := worker.Parse(schedOpts, daily, m.Payload)
+		got, err := worker.ParseTime(schedOpts, daily, m.Payload)
 		if m.ID != want || err != nil || !got.Equal(day) {
 			t.Errorf("sent %s at %v, %v, want %s at %v", m.ID, got, err, want, day)
 		}

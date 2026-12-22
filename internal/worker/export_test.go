@@ -3,14 +3,7 @@ package worker
 import (
 	"context"
 	"fmt"
-	"time"
 )
-
-func Floor(o Options, p Period, t time.Time) time.Time { return o.withDefaults().floor(p, t) }
-
-func Parse(o Options, p Period, v string) (time.Time, error) {
-	return o.withDefaults().parse(p, v)
-}
 
 // Concurrency lists each lane of l as name=concurrency, in configuration order.
 func Concurrency[M Message](l *Loop[M]) []string {
@@ -22,7 +15,7 @@ func Concurrency[M Message](l *Loop[M]) []string {
 }
 
 func ValidateQueues[M Message](queues []QueueConfig[M]) error {
-	return config[M]{Queues: queues}.validate()
+	return Config[M]{Queues: queues}.Validate()
 }
 
 // Start opens the queues of l and checks its job kinds, as Run and Once do first.

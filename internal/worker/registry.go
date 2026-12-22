@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// subscriber handles one event; Subscribe documents its contract.
-type subscriber = func(ctx context.Context, value any) (requeueAfter time.Duration, err error)
+// Subscriber handles one event; Subscribe documents its contract.
+type Subscriber = func(ctx context.Context, value any) (requeueAfter time.Duration, err error)
 
 // Registry holds the job kinds, subscriptions and scheduled tasks of one service, as registered.
 // Run fills zero fields from Deps.Options. Finish registering before New: New routes the job kinds
@@ -18,8 +18,8 @@ type subscriber = func(ctx context.Context, value any) (requeueAfter time.Durati
 // for concurrent use.
 type Registry[M Message] struct {
 	jobs           map[string]Spec[M]
-	exact          map[string]subscriber
-	prefixes       map[string]subscriber
+	exact          map[string]Subscriber
+	prefixes       map[string]Subscriber
 	periods        map[string]Period
 	scheduledFuncs map[string]scheduledFunc
 	scheduledJobs  map[string]scheduledJobs[M]
@@ -30,8 +30,8 @@ type Registry[M Message] struct {
 func NewRegistry[M Message](periods ...Period) *Registry[M] {
 	r := &Registry[M]{
 		jobs:           map[string]Spec[M]{},
-		exact:          map[string]subscriber{},
-		prefixes:       map[string]subscriber{},
+		exact:          map[string]Subscriber{},
+		prefixes:       map[string]Subscriber{},
 		periods:        map[string]Period{},
 		scheduledFuncs: map[string]scheduledFunc{},
 		scheduledJobs:  map[string]scheduledJobs[M]{},
@@ -51,7 +51,7 @@ func (r *Registry[M]) AddJob(kind string, s Spec[M]) error {
 	if _, ok := r.jobs[kind]; ok {
 		return fmt.Errorf("gobworker: job kind %s registered twice", kind)
 	}
-	if err := s.validate(); err != nil {
+	if err := CheckSpec(s); err != nil {
 		return fmt.Errorf("gobworker: job kind %s: %w", kind, err)
 	}
 	r.jobs[kind] = s
@@ -111,7 +111,7 @@ func (r *Registry[M]) Subscribed(key string) bool {
 	return ok
 }
 
-func (r *Registry[M]) subscriber(key string) (subscriber, bool) {
+func (r *Registry[M]) subscriber(key string) (Subscriber, bool) {
 	if fn, ok := r.exact[key]; ok {
 		return fn, true
 	}
@@ -162,7 +162,7 @@ func (r *Registry[M]) checkSchedule(name string) error {
 	if !ok {
 		return fmt.Errorf("gobworker: schedule %s is not in the list", name)
 	}
-	if err := p.validate(); err != nil {
+	if err := CheckPeriod(p); err != nil {
 		return fmt.Errorf("gobworker: schedule %s: %w", name, err)
 	}
 	_, short := r.scheduledFuncs[name]
@@ -192,17 +192,9 @@ func (r *Registry[M]) Validate() error {
 // Without requeueing, a requeueAfter is returned as an error for redelivery, and so is a body that
 // is not an event.
 func (r *Registry[M]) HandleEvent(ctx context.Context, c Codec[M], body []byte) error {
-	env, err := c.Decode(body)
-	switch {
-	case errors.Is(err, ErrInvalid):
-		return fmt.Errorf("gobworker: invalid event: %w", err)
-	case err != nil:
-		return fmt.Errorf("gobworker: unreadable event: %w", err)
-	case env.Kind == DropEnvelope:
-		return nil
-	}
-	if env.Kind != EventEnvelope {
-		return fmt.Errorf("gobworker: message %s is not an event", env.ID)
+	env, ok, err := DecodeEvent(c, body)
+	if err != nil || !ok {
+		return err
 	}
 	fn, ok := r.subscriber(env.Key)
 	if !ok {
@@ -229,8 +221,8 @@ func (r *Registry[M]) loopJobs(kinds map[string]Spec[M], periods map[string]Peri
 	}
 	jobs := make(map[string]Spec[M], len(kinds)+len(periods))
 	for kind, s := range kinds {
-		s = s.withDefaults(opts)
-		if err := s.validate(); err != nil {
+		s = FillSpec(s, opts)
+		if err := CheckSpec(s); err != nil {
 			return nil, fmt.Errorf("gobworker: job kind %s: %w", kind, err)
 		}
 		jobs[kind] = s
@@ -249,16 +241,16 @@ func (r *Registry[M]) loopJobs(kinds map[string]Spec[M], periods map[string]Peri
 	return jobs, nil
 }
 
-// call runs fn under a deadline: the trigger handler's context has none.
-func call(ctx context.Context, timeout time.Duration, fn func(context.Context) error) error {
+// CallWithin runs fn under a deadline: the trigger handler's context has none.
+func CallWithin(ctx context.Context, timeout time.Duration, fn func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return fn(ctx)
 }
 
-// retryEvery is the shortest period whose failed runs are retried like other jobs; a daily run's
+// Retried reports whether a failed run of p is retried like other jobs. Only a daily run is, since its
 // next chance is a day away.
-const retryEvery = 24 * time.Hour
+func Retried(p Period) bool { return p.Every >= 24*time.Hour }
 
 // triggerSpec runs a scheduled task at the time in its trigger message and finishes the item.
 // Short tasks don't watch the stop signal, so they are protected for the longer of the period and
@@ -277,24 +269,24 @@ func triggerSpec[M Message](p Period, s scheduledFunc, o Options, rc RunCodec[M]
 			if err != nil {
 				return Permanent(fmt.Errorf("%w: schedule %s: %w", ErrInvalid, p.Name, err))
 			}
-			at, err := o.parse(p, v)
+			at, err := ParseTime(o, p, v)
 			if err != nil {
 				return Permanent(err)
 			}
 			if herr := s.Handler(ctx, at); herr != nil {
-				err := fmt.Errorf("gobworker: schedule %s (%s): %w", p.Name, o.format(at), herr)
-				if p.Every >= retryEvery {
+				err := fmt.Errorf("gobworker: schedule %s (%s): %w", p.Name, FormatTime(o, at), herr)
+				if Retried(p) {
 					return err
 				}
 				return Permanent(err)
 			}
-			if err := call(ctx, o.CallTimeout, t.Finalize); err != nil {
+			if err := CallWithin(ctx, o.CallTimeout, t.Finalize); err != nil {
 				return err
 			}
-			if err := call(ctx, o.CallTimeout, func(ctx context.Context) error { return t.Finish(ctx, "") }); err != nil {
+			if err := CallWithin(ctx, o.CallTimeout, func(ctx context.Context) error { return t.Finish(ctx, "") }); err != nil {
 				return err
 			}
-			logger.InfoContext(ctx, "finished scheduled task", "schedule", p.Name, "scheduled_at", o.format(at))
+			logger.InfoContext(ctx, "finished scheduled task", "schedule", p.Name, "scheduled_at", FormatTime(o, at))
 			return nil
 		},
 	}

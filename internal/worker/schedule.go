@@ -61,7 +61,7 @@ func (s scheduledJobs[M]) spec(service, name string, dispatch func(ctx context.C
 			}
 			for _, u := range units {
 				m := rc.Scheduled(u.Message, service, s.Kind, name, at, u.Key)
-				if err := call(ctx, timeout, func(ctx context.Context) error { return dispatch(ctx, m) }); err != nil {
+				if err := CallWithin(ctx, timeout, func(ctx context.Context) error { return dispatch(ctx, m) }); err != nil {
 					errs = append(errs, fmt.Errorf("gobworker: can't send unit %q: %w", u.Key, err))
 				}
 			}
