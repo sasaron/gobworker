@@ -10,7 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/sasaron/gobworker/internal/worker"
+	"github.com/sasaron/gobworker/internal/job"
 )
 
 // The specversion attribute names the major and minor version only.
@@ -30,7 +30,7 @@ type Event struct {
 	Data json.RawMessage
 }
 
-var _ worker.Identified = Event{}
+var _ job.Identified = Event{}
 
 // EventSource is the source attribute.
 func (e Event) EventSource() string { return e.Source }
@@ -108,22 +108,22 @@ func checkData(e Event) error {
 }
 
 // Decode reads a queue body for Codec.Decode; its error wraps ErrUnreadable or ErrInvalid.
-func Decode[M worker.Message](body []byte) (worker.Envelope[M], error) {
+func Decode[M job.Message](body []byte) (job.Envelope[M], error) {
 	e, err := parse(body)
 	if err != nil {
-		return worker.Envelope[M]{ID: e.ID, Type: e.Type}, err
+		return job.Envelope[M]{ID: e.ID, Type: e.Type}, err
 	}
-	return worker.Envelope[M]{Kind: worker.EventEnvelope, ID: e.ID, Type: e.Type, Key: e.Type, Value: e}, nil
+	return job.Envelope[M]{Kind: job.EventEnvelope, ID: e.ID, Type: e.Type, Key: e.Type, Value: e}, nil
 }
 
 func parse(body []byte) (Event, error) {
 	// A map matches member names exactly; a struct would also take "ID" for id.
 	var members map[string]json.RawMessage
 	if err := json.Unmarshal(body, &members); err != nil {
-		return Event{}, fmt.Errorf("%w: body is not a JSON object: %w", worker.ErrUnreadable, err)
+		return Event{}, fmt.Errorf("%w: body is not a JSON object: %w", job.ErrUnreadable, err)
 	}
 	if members == nil {
-		return Event{}, fmt.Errorf("%w: body is not a JSON object", worker.ErrUnreadable)
+		return Event{}, fmt.Errorf("%w: body is not a JSON object", job.ErrUnreadable)
 	}
 	version, versionErr := attribute(members, "specversion", false)
 	var e Event
@@ -135,9 +135,9 @@ func parse(body []byte) (Event, error) {
 	switch {
 	// Without a specversion nothing says the body is a CloudEvent, so it is kept, not deleted.
 	case versionErr != nil || version == "":
-		return e, fmt.Errorf("%w: body has no CloudEvents specversion", worker.ErrUnreadable)
+		return e, fmt.Errorf("%w: body has no CloudEvents specversion", job.ErrUnreadable)
 	case version != specVersion:
-		return e, fmt.Errorf("%w: CloudEvents specversion %q, not %q", worker.ErrUnreadable, version, specVersion)
+		return e, fmt.Errorf("%w: CloudEvents specversion %q, not %q", job.ErrUnreadable, version, specVersion)
 	}
 	for _, err := range errs {
 		if err != nil {
@@ -148,9 +148,9 @@ func parse(body []byte) (Event, error) {
 	switch encoded := string(members["data_base64"]); {
 	case encoded == "" || encoded == "null":
 	case hasData:
-		return e, fmt.Errorf("%w: CloudEvent has both data and data_base64", worker.ErrInvalid)
+		return e, fmt.Errorf("%w: CloudEvent has both data and data_base64", job.ErrInvalid)
 	default:
-		return e, fmt.Errorf("%w: CloudEvent has binary data (data_base64)", worker.ErrUnreadable)
+		return e, fmt.Errorf("%w: CloudEvent has binary data (data_base64)", job.ErrUnreadable)
 	}
 	e.Data = members["data"]
 	return e, nil
@@ -161,14 +161,14 @@ func attribute(members map[string]json.RawMessage, name string, required bool) (
 	var s *string
 	if raw, ok := members[name]; ok {
 		if err := json.Unmarshal(raw, &s); err != nil {
-			return "", fmt.Errorf("%w: CloudEvent attribute %s is not a string", worker.ErrInvalid, name)
+			return "", fmt.Errorf("%w: CloudEvent attribute %s is not a string", job.ErrInvalid, name)
 		}
 	}
 	switch {
 	case s != nil && *s != "":
 		return *s, nil
 	case required:
-		return "", fmt.Errorf("%w: CloudEvent has no %s", worker.ErrInvalid, name)
+		return "", fmt.Errorf("%w: CloudEvent has no %s", job.ErrInvalid, name)
 	}
 	return "", nil
 }

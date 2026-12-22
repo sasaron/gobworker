@@ -1,4 +1,4 @@
-package worker
+package job
 
 import (
 	"context"
@@ -28,6 +28,15 @@ func catch(fn func() error) (err error) {
 		}
 	}()
 	return fn()
+}
+
+// PanicCause returns what a recovered p panicked with and the stack it panicked on, which for a unit
+// of Parallel is the unit's.
+func PanicCause(p any) (cause any, stack []byte) {
+	if u, ok := p.(*unitPanic); ok {
+		return u.value, u.stack
+	}
+	return p, debug.Stack()
 }
 
 // firstOf keeps the first error, except that a panic replaces an error that is none.

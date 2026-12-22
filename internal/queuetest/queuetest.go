@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasaron/gobworker/internal/worker"
+	"github.com/sasaron/gobworker/internal/job"
 )
 
 const (
@@ -16,11 +16,11 @@ const (
 
 type fixture struct {
 	t     *testing.T
-	queue worker.Queue
+	queue job.Queue
 }
 
 // Run runs every case on queues from newQueue, which give a message up after maxReceives receives.
-func Run(t *testing.T, newQueue func(t *testing.T, maxReceives int) worker.Queue) {
+func Run(t *testing.T, newQueue func(t *testing.T, maxReceives int) job.Queue) {
 	t.Helper()
 	for name, fn := range map[string]func(*fixture){
 		"receive counts from one":             receiveCountsFromOne,
@@ -48,7 +48,7 @@ func (f *fixture) send() {
 	}
 }
 
-func (f *fixture) receive() worker.Received {
+func (f *fixture) receive() job.Received {
 	f.t.Helper()
 	r, ok, err := f.queue.Receive(f.t.Context(), wait)
 	if err != nil || !ok {
@@ -66,7 +66,7 @@ func (f *fixture) empty() {
 	}
 }
 
-func (f *fixture) show(r worker.Received) {
+func (f *fixture) show(r job.Received) {
 	f.t.Helper()
 	if err := f.queue.ChangeVisibility(f.t.Context(), r, 0); err != nil {
 		f.t.Fatalf("ChangeVisibility() error = %v", err)

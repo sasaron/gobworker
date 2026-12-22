@@ -10,7 +10,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/sasaron/gobworker/internal/job"
 	"github.com/sasaron/gobworker/internal/memqueue"
+	"github.com/sasaron/gobworker/internal/registry"
 	"github.com/sasaron/gobworker/internal/worker"
 )
 
@@ -32,20 +34,20 @@ func newLanes(t *testing.T, concurrency int) *lanes {
 	for _, name := range []string{"imports", "reports", "events"} {
 		ls.queues[name] = memqueue.New(memqueue.Options{})
 	}
-	events := worker.NewRegistry[msg]()
-	ls.f.deps.Queues = []worker.QueueConfig[msg]{
-		{Name: "imports", Concurrency: concurrency, Registries: []*worker.Registry[msg]{ls.f.reg}},
-		{Name: "reports", Registries: []*worker.Registry[msg]{events}},
-		{Name: "events", Registries: []*worker.Registry[msg]{events}},
+	events := registry.New[msg]()
+	ls.f.deps.Queues = []registry.QueueConfig[msg]{
+		{Name: "imports", Concurrency: concurrency, Registries: []*registry.Registry[msg]{ls.f.reg}},
+		{Name: "reports", Registries: []*registry.Registry[msg]{events}},
+		{Name: "events", Registries: []*registry.Registry[msg]{events}},
 	}
-	ls.f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) { return ls.queues[name], nil }
+	ls.f.deps.OpenQueue = func(_ context.Context, name string) (job.Queue, error) { return ls.queues[name], nil }
 	// A job holds its slot until release, then steps once, so it sees the stop signal there.
-	if err := ls.f.reg.AddJob("import", worker.Spec[msg]{Handler: func(ctx context.Context, task *worker.Task[msg]) error {
+	if err := ls.f.reg.AddJob("import", job.Spec[msg]{Handler: func(ctx context.Context, task *job.Task[msg]) error {
 		ls.mu.Lock()
 		ls.started = append(ls.started, task.Message.ID)
 		ls.mu.Unlock()
 		<-ls.release
-		if _, err := task.Step(ctx, func(context.Context) (worker.Progress, error) { return worker.Progress{}, nil }); err != nil {
+		if _, err := task.Step(ctx, func(context.Context) (job.Progress, error) { return job.Progress{}, nil }); err != nil {
 			return err
 		}
 		if err := task.Finalize(ctx); err != nil {
@@ -162,7 +164,7 @@ func TestRun_Stop_ReleasesRunningJobs(t *testing.T) {
 			m := message()
 			m.ID = id
 			it := ls.f.store.item(m)
-			if it.Status != worker.StatusRunning || it.ReleasedAttempt != 1 {
+			if it.Status != job.StatusRunning || it.ReleasedAttempt != 1 {
 				t.Errorf("%s: status %s, released attempt %d, want running and 1", id, it.Status, it.ReleasedAttempt)
 			}
 		}
@@ -170,6 +172,8 @@ func TestRun_Stop_ReleasesRunningJobs(t *testing.T) {
 }
 
 // runUntilIdle runs l until every worker waits, then stops it and checks that Run returns nil.
+//
+//declscope:shared
 func runUntilIdle(t *testing.T, l *worker.Loop[msg]) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -187,18 +191,18 @@ func TestRun_OwnRegistries_HandleOnTheirQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t)
 		qs := map[string]*memqueue.Queue{}
-		regs := map[string]*worker.Registry[msg]{}
+		regs := map[string]*registry.Registry[msg]{}
 		for _, n := range []string{"imports", "reports", "events"} {
 			qs[n] = memqueue.New(memqueue.Options{})
-			regs[n] = worker.NewRegistry[msg]()
+			regs[n] = registry.New[msg]()
 		}
-		f.deps.Queues = []worker.QueueConfig[msg]{
-			{Name: "imports", Registries: []*worker.Registry[msg]{regs["imports"]}},
-			{Name: "reports", Registries: []*worker.Registry[msg]{regs["reports"]}},
-			{Name: "events", Registries: []*worker.Registry[msg]{regs["events"]}},
+		f.deps.Queues = []registry.QueueConfig[msg]{
+			{Name: "imports", Registries: []*registry.Registry[msg]{regs["imports"]}},
+			{Name: "reports", Registries: []*registry.Registry[msg]{regs["reports"]}},
+			{Name: "events", Registries: []*registry.Registry[msg]{regs["events"]}},
 		}
-		f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) { return qs[name], nil }
-		if err := regs["reports"].AddJob("report", worker.Spec[msg]{Handler: complete}); err != nil {
+		f.deps.OpenQueue = func(_ context.Context, name string) (job.Queue, error) { return qs[name], nil }
+		if err := regs["reports"].AddJob("report", job.Spec[msg]{Handler: complete}); err != nil {
 			t.Fatal(err)
 		}
 		if err := regs["events"].Subscribe("item.created", func(context.Context, any) (time.Duration, error) {
@@ -225,16 +229,18 @@ func TestRun_OwnRegistries_HandleOnTheirQueue(t *testing.T) {
 		if em := qs["events"].Messages(); len(em) != 2 || !em[0].Deleted || em[1].Deleted {
 			t.Errorf("events messages = %+v, want the event requeued on its queue", em)
 		}
-		if got := f.store.item(m).Status; got != worker.StatusSucceeded {
-			t.Errorf("status = %s, want %s", got, worker.StatusSucceeded)
+		if got := f.store.item(m).Status; got != job.StatusSucceeded {
+			t.Errorf("status = %s, want %s", got, job.StatusSucceeded)
 		}
 	})
 }
 
 // panicky panics in Decode on one body, as a broken codec would.
-type panicky struct{ worker.Codec[msg] }
+//
+//declscope:shared
+type panicky struct{ job.Codec[msg] }
 
-func (p panicky) Decode(body []byte) (worker.Envelope[msg], error) {
+func (p panicky) Decode(body []byte) (job.Envelope[msg], error) {
 	if string(body) == "panic" {
 		panic("broken codec")
 	}
@@ -275,11 +281,11 @@ type failing struct {
 	calls int
 }
 
-func (q *failing) Receive(context.Context, time.Duration) (worker.Received, bool, error) {
+func (q *failing) Receive(context.Context, time.Duration) (job.Received, bool, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.calls++
-	return worker.Received{}, false, errors.New("receive failed")
+	return job.Received{}, false, errors.New("receive failed")
 }
 
 // Each worker of a failing queue waits ReceiveRetry after an error, while other queues are handled.
@@ -287,8 +293,8 @@ func TestRun_ReceiveFails_EachWorkerWaitsOthersGoOn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t, eventBody(t, "item.created", "a"))
 		bad := &failing{Queue: memqueue.New(memqueue.Options{})}
-		f.deps.Queues = append(f.deps.Queues, worker.QueueConfig[msg]{Name: "bad", Concurrency: 2, Registries: []*worker.Registry[msg]{f.reg}})
-		f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) {
+		f.deps.Queues = append(f.deps.Queues, registry.QueueConfig[msg]{Name: "bad", Concurrency: 2, Registries: []*registry.Registry[msg]{f.reg}})
+		f.deps.OpenQueue = func(_ context.Context, name string) (job.Queue, error) {
 			if name == "bad" {
 				return bad, nil
 			}
@@ -324,7 +330,7 @@ func TestRun_OverlappingJobs_ProtectedUntilLastEnds(t *testing.T) {
 		p := &protector{}
 		f.deps.Protector = p
 		ends := map[string]chan struct{}{"job-1": make(chan struct{}), "job-2": make(chan struct{})}
-		if err := f.reg.AddJob("import", worker.Spec[msg]{Protect: time.Hour, Timeout: time.Hour, Handler: func(ctx context.Context, task *worker.Task[msg]) error {
+		if err := f.reg.AddJob("import", job.Spec[msg]{Protect: time.Hour, Timeout: time.Hour, Handler: func(ctx context.Context, task *job.Task[msg]) error {
 			<-ends[task.Message.ID]
 			return complete(ctx, task)
 		}}); err != nil {
@@ -378,7 +384,7 @@ func TestRun_JobWithinProtection_NoSecondProtect(t *testing.T) {
 		f.deps.Protector = p
 		end := make(chan struct{})
 		for kind, d := range map[string]time.Duration{"long": 2 * time.Hour, "short": time.Hour} {
-			if err := f.reg.AddJob(kind, worker.Spec[msg]{Protect: d, Timeout: d, Handler: func(ctx context.Context, task *worker.Task[msg]) error {
+			if err := f.reg.AddJob(kind, job.Spec[msg]{Protect: d, Timeout: d, Handler: func(ctx context.Context, task *job.Task[msg]) error {
 				<-end
 				return complete(ctx, task)
 			}}); err != nil {

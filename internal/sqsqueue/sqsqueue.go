@@ -18,7 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/aws/smithy-go"
 
-	"github.com/sasaron/gobworker/internal/worker"
+	"github.com/sasaron/gobworker/internal/job"
 )
 
 // SQS limits on DelaySeconds, VisibilityTimeout and WaitTimeSeconds.
@@ -46,7 +46,7 @@ type Client interface {
 	GetQueueAttributes(context.Context, *sqs.GetQueueAttributesInput, ...func(*sqs.Options)) (*sqs.GetQueueAttributesOutput, error)
 }
 
-// Queue is a worker.Queue on one SQS standard queue. It is safe for concurrent use.
+// Queue is a job.Queue on one SQS standard queue. It is safe for concurrent use.
 type Queue struct {
 	api         API
 	url         string
@@ -114,8 +114,8 @@ func maxReceives(policy string) (int, error) {
 func (q *Queue) URL() string { return q.url }
 
 // Limits are the SQS maximums and the redrive policy's maxReceiveCount.
-func (q *Queue) Limits() worker.QueueLimits {
-	return worker.QueueLimits{MaxDelay: MaxDelay, MaxVisibility: MaxVisibility, MaxReceiveWait: MaxReceiveWait, MaxReceives: q.maxReceives, MaxReceivesUnknown: q.unknown, System: System}
+func (q *Queue) Limits() job.QueueLimits {
+	return job.QueueLimits{MaxDelay: MaxDelay, MaxVisibility: MaxVisibility, MaxReceiveWait: MaxReceiveWait, MaxReceives: q.maxReceives, MaxReceivesUnknown: q.unknown, System: System}
 }
 
 // Send rejects a delay over MaxDelay before calling SQS.
@@ -137,9 +137,9 @@ func (q *Queue) Send(ctx context.Context, body []byte, delay time.Duration) erro
 // Receive takes one message at a time: with a batch, later messages would wait for earlier ones
 // while their visibility runs out and another worker gets them too. It rejects a wait over
 // MaxReceiveWait before calling SQS.
-func (q *Queue) Receive(ctx context.Context, wait time.Duration) (worker.Received, bool, error) {
+func (q *Queue) Receive(ctx context.Context, wait time.Duration) (job.Received, bool, error) {
 	if wait > MaxReceiveWait {
-		return worker.Received{}, false, fmt.Errorf("sqsqueue: receive wait %v is longer than %v", wait, MaxReceiveWait)
+		return job.Received{}, false, fmt.Errorf("sqsqueue: receive wait %v is longer than %v", wait, MaxReceiveWait)
 	}
 	out, err := q.api.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
 		QueueUrl:                    &q.url,
@@ -148,17 +148,17 @@ func (q *Queue) Receive(ctx context.Context, wait time.Duration) (worker.Receive
 		MessageSystemAttributeNames: []types.MessageSystemAttributeName{types.MessageSystemAttributeNameApproximateReceiveCount},
 	})
 	if err != nil {
-		return worker.Received{}, false, fmt.Errorf("sqsqueue: can't receive: %w", err)
+		return job.Received{}, false, fmt.Errorf("sqsqueue: can't receive: %w", err)
 	}
 	if len(out.Messages) == 0 {
-		return worker.Received{}, false, nil
+		return job.Received{}, false, nil
 	}
 	m := out.Messages[0]
 	n, err := strconv.Atoi(m.Attributes[string(types.MessageSystemAttributeNameApproximateReceiveCount)])
 	if err != nil {
-		return worker.Received{}, false, fmt.Errorf("sqsqueue: can't read ApproximateReceiveCount: %w", err)
+		return job.Received{}, false, fmt.Errorf("sqsqueue: can't read ApproximateReceiveCount: %w", err)
 	}
-	return worker.Received{
+	return job.Received{
 		ID:           aws.ToString(m.MessageId),
 		Body:         []byte(aws.ToString(m.Body)),
 		Handle:       aws.ToString(m.ReceiptHandle),
@@ -167,7 +167,7 @@ func (q *Queue) Receive(ctx context.Context, wait time.Duration) (worker.Receive
 }
 
 // Delete deletes a received message.
-func (q *Queue) Delete(ctx context.Context, r worker.Received) error {
+func (q *Queue) Delete(ctx context.Context, r job.Received) error {
 	if _, err := q.api.DeleteMessage(ctx, &sqs.DeleteMessageInput{
 		QueueUrl:      &q.url,
 		ReceiptHandle: &r.Handle,
@@ -178,7 +178,7 @@ func (q *Queue) Delete(ctx context.Context, r worker.Received) error {
 }
 
 // ChangeVisibility rejects a visibility over MaxVisibility before calling SQS.
-func (q *Queue) ChangeVisibility(ctx context.Context, r worker.Received, d time.Duration) error {
+func (q *Queue) ChangeVisibility(ctx context.Context, r job.Received, d time.Duration) error {
 	if d > MaxVisibility {
 		return fmt.Errorf("sqsqueue: visibility %v is longer than %v", d, MaxVisibility)
 	}
@@ -193,7 +193,7 @@ func (q *Queue) ChangeVisibility(ctx context.Context, r worker.Received, d time.
 }
 
 // Requeue sends before deleting: deleting first would lose the message on a crash in between.
-func (q *Queue) Requeue(ctx context.Context, r worker.Received, delay time.Duration) error {
+func (q *Queue) Requeue(ctx context.Context, r job.Received, delay time.Duration) error {
 	if err := q.Send(ctx, r.Body, delay); err != nil {
 		return err
 	}

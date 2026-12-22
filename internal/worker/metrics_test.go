@@ -13,9 +13,10 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
-	"github.com/sasaron/gobworker/internal/worker"
+	"github.com/sasaron/gobworker/internal/job"
 )
 
+//declscope:shared
 type point struct {
 	attrs  map[string]string
 	count  uint64
@@ -24,6 +25,7 @@ type point struct {
 	unit   string
 }
 
+//declscope:shared
 func histogram(t *testing.T, reader *sdkmetric.ManualReader, name string) []point {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
@@ -52,8 +54,9 @@ func histogram(t *testing.T, reader *sdkmetric.ManualReader, name string) []poin
 	return ps
 }
 
-func slow(f *fixture, d time.Duration) func(context.Context, *worker.Task[msg]) error {
-	return func(ctx context.Context, task *worker.Task[msg]) error {
+//declscope:shared
+func slow(f *fixture, d time.Duration) func(context.Context, *job.Task[msg]) error {
+	return func(ctx context.Context, task *job.Task[msg]) error {
 		f.clock.set(t0.Add(d))
 		return complete(ctx, task)
 	}
@@ -61,8 +64,8 @@ func slow(f *fixture, d time.Duration) func(context.Context, *worker.Task[msg]) 
 
 func TestLoop_JobHandled_RecordsHandleDuration(t *testing.T) {
 	reader := readMetrics(t)
-	f := observed(t, worker.Options{}, jobBody(t, message()))
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: slow(f, 90*time.Second)})
+	f := observed(t, job.Options{}, jobBody(t, message()))
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: slow(f, 90*time.Second)})
 
 	f.once(t.Context(), 1)
 	got := histogram(t, reader, "acme.worker.handle.duration")
@@ -82,8 +85,8 @@ func TestLoop_JobHandled_RecordsHandleDuration(t *testing.T) {
 
 func TestLoop_JobEnded_RecordsJobDuration(t *testing.T) {
 	reader := readMetrics(t)
-	f := observed(t, worker.Options{}, jobBody(t, message()))
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: slow(f, 90*time.Second)})
+	f := observed(t, job.Options{}, jobBody(t, message()))
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: slow(f, 90*time.Second)})
 
 	f.once(t.Context(), 1)
 	got := histogram(t, reader, "acme.job.duration")
@@ -101,9 +104,9 @@ func TestLoop_JobEnded_RecordsJobDuration(t *testing.T) {
 func TestLoop_TakeoverCountsFailure_CountsLeaseExpired(t *testing.T) {
 	reader := readMetrics(t)
 	m := message()
-	f := observed(t, worker.Options{}, jobBody(t, m))
-	f.store.Put(worker.Item[msg]{Message: m, Status: worker.StatusRunning, LeaseUntil: t0.Add(-time.Second), Attempt: 1})
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: complete})
+	f := observed(t, job.Options{}, jobBody(t, m))
+	f.store.Put(job.Item[msg]{Message: m, Status: job.StatusRunning, LeaseUntil: t0.Add(-time.Second), Attempt: 1})
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: complete})
 
 	f.once(t.Context(), 1)
 	if got := sum(t, reader, "acme.worker.lease_expired", "acme.job.kind"); !maps.Equal(got, map[string]int64{"import": 1}) {
@@ -116,13 +119,13 @@ func TestLoop_OverdueOnTwoHeartbeats_CountsOverdueOnce(t *testing.T) {
 		sr, reader := recordSpans(t), readMetrics(t)
 		const hb = 10 * time.Millisecond
 		m := message()
-		f := observed(t, worker.Options{Heartbeat: hb}, jobBody(t, m))
-		_ = f.reg.AddJob("import", worker.Spec[msg]{Timeout: time.Hour, Handler: func(context.Context, *worker.Task[msg]) error {
+		f := observed(t, job.Options{Heartbeat: hb}, jobBody(t, m))
+		_ = f.reg.AddJob("import", job.Spec[msg]{Timeout: time.Hour, Handler: func(context.Context, *job.Task[msg]) error {
 			later := t0.Add(2 * time.Hour)
 			f.clock.set(later)
-			f.store.edit(m, func(it *worker.Item[msg]) { it.LeaseUntil = later.Add(worker.DefaultLease) })
+			f.store.edit(m, func(it *job.Item[msg]) { it.LeaseUntil = later.Add(job.DefaultLease) })
 			f.store.awaitGets(2)
-			return worker.ErrReleased
+			return job.ErrReleased
 		}})
 
 		f.once(t.Context(), 1)
@@ -135,6 +138,7 @@ func TestLoop_OverdueOnTwoHeartbeats_CountsOverdueOnce(t *testing.T) {
 	})
 }
 
+//declscope:shared
 func mismatched(t *testing.T) string {
 	t.Helper()
 	var body map[string]any
@@ -150,8 +154,8 @@ func mismatched(t *testing.T) string {
 }
 
 func TestLoop_Failure_SetsErrorAndOutcome(t *testing.T) {
-	job := func(h func(context.Context, *worker.Task[msg]) error) func(*testing.T, *fixture) {
-		return func(_ *testing.T, f *fixture) { _ = f.reg.AddJob("import", worker.Spec[msg]{Handler: h}) }
+	importJob := func(h func(context.Context, *job.Task[msg]) error) func(*testing.T, *fixture) {
+		return func(_ *testing.T, f *fixture) { _ = f.reg.AddJob("import", job.Spec[msg]{Handler: h}) }
 	}
 	event, invalid := eventBody(t, "item.created", "a"), mismatched(t)
 	for name, tc := range map[string]struct {
@@ -159,16 +163,16 @@ func TestLoop_Failure_SetsErrorAndOutcome(t *testing.T) {
 		arrange func(*testing.T, *fixture)
 		outcome string
 	}{
-		"handler":   {arrange: job(func(context.Context, *worker.Task[msg]) error { return errBoom }), outcome: "requeue"},
-		"permanent": {arrange: job(func(context.Context, *worker.Task[msg]) error { return worker.Permanent(errBoom) }), outcome: "ack"},
-		"panic":     {arrange: job(func(context.Context, *worker.Task[msg]) error { panic("boom") }), outcome: "requeue"},
+		"handler":   {arrange: importJob(func(context.Context, *job.Task[msg]) error { return errBoom }), outcome: "requeue"},
+		"permanent": {arrange: importJob(func(context.Context, *job.Task[msg]) error { return job.Permanent(errBoom) }), outcome: "ack"},
+		"panic":     {arrange: importJob(func(context.Context, *job.Task[msg]) error { panic("boom") }), outcome: "requeue"},
 		"not_terminal": {
-			arrange: job(func(context.Context, *worker.Task[msg]) error { return nil }), outcome: "keep",
+			arrange: importJob(func(context.Context, *job.Task[msg]) error { return nil }), outcome: "keep",
 		},
 		"store": {
 			arrange: func(_ *testing.T, f *fixture) {
 				f.store.fail["take"] = errBoom
-				_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: complete})
+				_ = f.reg.AddJob("import", job.Spec[msg]{Handler: complete})
 			},
 			outcome: "retry",
 		},
@@ -192,7 +196,7 @@ func TestLoop_Failure_SetsErrorAndOutcome(t *testing.T) {
 			if body == "" {
 				body = jobBody(t, message())
 			}
-			f := observed(t, worker.Options{}, body)
+			f := observed(t, job.Options{}, body)
 			tc.arrange(t, f)
 
 			f.once(t.Context(), 1)
@@ -209,7 +213,7 @@ func TestLoop_Failure_SetsErrorAndOutcome(t *testing.T) {
 
 func TestLoop_SubscriberPanics_ErrorIsPanic(t *testing.T) {
 	sr := recordSpans(t)
-	f := observed(t, worker.Options{}, eventBody(t, "item.created", "a"))
+	f := observed(t, job.Options{}, eventBody(t, "item.created", "a"))
 	_ = f.reg.Subscribe("item.created", func(context.Context, any) (time.Duration, error) { panic("boom") })
 
 	f.once(t.Context(), 1)
@@ -220,8 +224,8 @@ func TestLoop_SubscriberPanics_ErrorIsPanic(t *testing.T) {
 
 func TestLoop_Handled_SetsNoError(t *testing.T) {
 	sr, reader := recordSpans(t), readMetrics(t)
-	f := observed(t, worker.Options{}, jobBody(t, message()))
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: complete})
+	f := observed(t, job.Options{}, jobBody(t, message()))
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: complete})
 
 	f.once(t.Context(), 1)
 	if got := spanAttr(sr, "worker.handle", "acme.worker.error"); len(got) != 0 {
@@ -244,18 +248,18 @@ func TestLoop_Requeue_SetsReason(t *testing.T) {
 			},
 		},
 		"lease_held": {arrange: func(f *fixture, m msg) {
-			f.store.Put(worker.Item[msg]{Message: m, Status: worker.StatusRunning, LeaseUntil: t0.Add(time.Minute), Attempt: 1})
-			_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: complete})
+			f.store.Put(job.Item[msg]{Message: m, Status: job.StatusRunning, LeaseUntil: t0.Add(time.Minute), Attempt: 1})
+			_ = f.reg.AddJob("import", job.Spec[msg]{Handler: complete})
 		}},
 		"released": {arrange: func(f *fixture, _ msg) {
-			_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(context.Context, *worker.Task[msg]) error { return worker.ErrReleased }})
+			_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(context.Context, *job.Task[msg]) error { return job.ErrReleased }})
 		}},
 		"backoff": {arrange: func(f *fixture, _ msg) {
-			_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(context.Context, *worker.Task[msg]) error { return errBoom }})
+			_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(context.Context, *job.Task[msg]) error { return errBoom }})
 		}},
 		"canceling": {arrange: func(f *fixture, m msg) {
-			_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(context.Context, *worker.Task[msg]) error {
-				f.store.edit(m, func(it *worker.Item[msg]) { it.Status = worker.StatusCanceling })
+			_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(context.Context, *job.Task[msg]) error {
+				f.store.edit(m, func(it *job.Item[msg]) { it.Status = job.StatusCanceling })
 				return errBoom
 			}})
 		}},
@@ -267,7 +271,7 @@ func TestLoop_Requeue_SetsReason(t *testing.T) {
 			if body == "" {
 				body = jobBody(t, m)
 			}
-			f := observed(t, worker.Options{}, body)
+			f := observed(t, job.Options{}, body)
 			tc.arrange(f, m)
 
 			f.once(t.Context(), 1)
@@ -284,7 +288,7 @@ func TestLoop_Requeue_SetsReason(t *testing.T) {
 
 func failingEvent(t *testing.T, count int) *fixture {
 	t.Helper()
-	f := observed(t, worker.Options{}, eventBody(t, "item.created", "a"))
+	f := observed(t, job.Options{}, eventBody(t, "item.created", "a"))
 	f.queue.counts["m-0"] = count
 	_ = f.reg.Subscribe("item.created", func(context.Context, any) (time.Duration, error) { return 0, errBoom })
 	return f
@@ -318,7 +322,7 @@ func TestLoop_RetryBeforeTheLastReceive_NoLastReceive(t *testing.T) {
 
 func TestLoop_AckOnTheLastReceive_NoLastReceive(t *testing.T) {
 	sr := recordSpans(t)
-	f := observed(t, worker.Options{}, eventBody(t, "item.created", "a"))
+	f := observed(t, job.Options{}, eventBody(t, "item.created", "a"))
 	f.queue.counts["m-0"] = 5
 	_ = f.reg.Subscribe("item.created", func(context.Context, any) (time.Duration, error) { return 0, nil })
 
@@ -331,9 +335,9 @@ func TestLoop_AckOnTheLastReceive_NoLastReceive(t *testing.T) {
 func TestLoop_HandlerOfTakenOverJobReturns_NoJobStatus(t *testing.T) {
 	sr, reader := recordSpans(t), readMetrics(t)
 	m := message()
-	f := observed(t, worker.Options{}, jobBody(t, m))
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(context.Context, *worker.Task[msg]) error {
-		f.store.edit(m, func(it *worker.Item[msg]) { it.Attempt, it.Status, it.FinishedAt = 2, worker.StatusSucceeded, t0 })
+	f := observed(t, job.Options{}, jobBody(t, m))
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(context.Context, *job.Task[msg]) error {
+		f.store.edit(m, func(it *job.Item[msg]) { it.Attempt, it.Status, it.FinishedAt = 2, job.StatusSucceeded, t0 })
 		return nil
 	}})
 
@@ -352,11 +356,11 @@ func TestLoop_HandlerOfTakenOverJobReturns_NoJobStatus(t *testing.T) {
 func TestLoop_CancelingPastItsLease_EndsWithJobStatusAndDuration(t *testing.T) {
 	sr, reader := recordSpans(t), readMetrics(t)
 	m := message()
-	f := observed(t, worker.Options{}, jobBody(t, m))
-	f.store.Put(worker.Item[msg]{
-		Message: m, Status: worker.StatusCanceling, CreatedAt: t0.Add(-10 * time.Minute), LeaseUntil: t0.Add(-time.Second), Attempt: 1,
+	f := observed(t, job.Options{}, jobBody(t, m))
+	f.store.Put(job.Item[msg]{
+		Message: m, Status: job.StatusCanceling, CreatedAt: t0.Add(-10 * time.Minute), LeaseUntil: t0.Add(-time.Second), Attempt: 1,
 	})
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: complete})
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: complete})
 
 	f.once(t.Context(), 1)
 	if got := asStrings(spanAttr(sr, "worker.handle", "acme.job.status")); !slices.Equal(got, []string{"canceled"}) {
@@ -370,10 +374,10 @@ func TestLoop_CancelingPastItsLease_EndsWithJobStatusAndDuration(t *testing.T) {
 
 func TestLoop_JobFailsForGood_RecordsJobDurationAsFailed(t *testing.T) {
 	reader := readMetrics(t)
-	f := observed(t, worker.Options{}, jobBody(t, message()))
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(context.Context, *worker.Task[msg]) error {
+	f := observed(t, job.Options{}, jobBody(t, message()))
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(context.Context, *job.Task[msg]) error {
 		f.clock.set(t0.Add(30 * time.Second))
-		return worker.Permanent(errBoom)
+		return job.Permanent(errBoom)
 	}})
 
 	f.once(t.Context(), 1)
@@ -389,15 +393,15 @@ func TestLoop_HandlerOfTakenOverJob_ErrorIsTakenOver(t *testing.T) {
 		outcome string
 	}{
 		"returns an error":       {result: errBoom, outcome: "retry"},
-		"returns a release":      {result: worker.ErrReleased, outcome: "retry"},
+		"returns a release":      {result: job.ErrReleased, outcome: "retry"},
 		"returns nil unfinished": {outcome: "keep"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			sr := recordSpans(t)
 			m := message()
-			f := observed(t, worker.Options{}, jobBody(t, m))
-			_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(context.Context, *worker.Task[msg]) error {
-				f.store.edit(m, func(it *worker.Item[msg]) { it.Attempt = 2 })
+			f := observed(t, job.Options{}, jobBody(t, m))
+			_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(context.Context, *job.Task[msg]) error {
+				f.store.edit(m, func(it *job.Item[msg]) { it.Attempt = 2 })
 				return tc.result
 			}})
 
@@ -415,7 +419,7 @@ func TestLoop_HandlerOfTakenOverJob_ErrorIsTakenOver(t *testing.T) {
 func TestRun_CodecPanics_RecordsKeepWithPanic(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reader := readMetrics(t)
-		f := observed(t, worker.Options{}, "panic")
+		f := observed(t, job.Options{}, "panic")
 		f.deps.Codec = panicky{f.deps.Codec}
 
 		runUntilIdle(t, f.loop())
@@ -431,8 +435,8 @@ func TestLoop_HeartbeatSeesTheJobEnded_RecordsJobDurationOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reader := readMetrics(t)
 		const hb = 10 * time.Millisecond
-		f := observed(t, worker.Options{Heartbeat: hb}, jobBody(t, message()))
-		_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(ctx context.Context, task *worker.Task[msg]) error {
+		f := observed(t, job.Options{Heartbeat: hb}, jobBody(t, message()))
+		_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(ctx context.Context, task *job.Task[msg]) error {
 			f.clock.set(t0.Add(45 * time.Second))
 			err := complete(ctx, task)
 			f.store.awaitGets(1)
@@ -450,12 +454,12 @@ func TestLoop_HeartbeatSeesTheJobEnded_RecordsJobDurationOnce(t *testing.T) {
 func TestLoop_TakeoverReachesTheLimit_RecordsJobDurationAsFailed(t *testing.T) {
 	sr, reader := recordSpans(t), readMetrics(t)
 	m := message()
-	f := observed(t, worker.Options{}, jobBody(t, m))
-	f.store.Put(worker.Item[msg]{
-		Message: m, Status: worker.StatusRunning, CreatedAt: t0.Add(-20 * time.Minute), LeaseUntil: t0.Add(-time.Second),
-		Attempt: 1, Failures: worker.DefaultMaxErrors - 1,
+	f := observed(t, job.Options{}, jobBody(t, m))
+	f.store.Put(job.Item[msg]{
+		Message: m, Status: job.StatusRunning, CreatedAt: t0.Add(-20 * time.Minute), LeaseUntil: t0.Add(-time.Second),
+		Attempt: 1, Failures: job.DefaultMaxErrors - 1,
 	})
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: complete})
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: complete})
 
 	f.once(t.Context(), 1)
 	got := histogram(t, reader, "acme.job.duration")

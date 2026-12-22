@@ -1,4 +1,4 @@
-package worker
+package job
 
 import (
 	"context"
@@ -30,11 +30,13 @@ type Spec[M Message] struct {
 	Rerunnable bool
 }
 
-func (s Spec[M]) backoffAfter(failures int) time.Duration {
+// BackoffAfter is the wait of s after a number of failures.
+func BackoffAfter[M Message](s Spec[M], failures int) time.Duration {
 	return s.Backoff[min(max(failures, 1), len(s.Backoff))-1]
 }
 
-func (s Spec[M]) withDefaults(o Options) Spec[M] {
+// FillSpec takes the zero fields of s from o.
+func FillSpec[M Message](s Spec[M], o Options) Spec[M] {
 	if s.Lease == 0 {
 		s.Lease = o.Lease
 	}
@@ -50,9 +52,9 @@ func (s Spec[M]) withDefaults(o Options) Spec[M] {
 	return s
 }
 
-// validate compares Protect with Timeout only when Timeout is set; AddJob does not fill it. Run
+// CheckSpec checks s alone. It compares Protect with Timeout only when Timeout is set; AddJob does not fill it. Run
 // compares Protect with the default timeout, and with the queue and protector limits.
-func (s Spec[M]) validate() error {
+func CheckSpec[M Message](s Spec[M]) error {
 	if s.Handler == nil {
 		return errors.New("gobworker: no handler")
 	}
@@ -99,7 +101,7 @@ type Task[M Message] struct {
 // task writes to s, extends the lease by lease on each write and reads the time from now. Build a
 // Task only with NewTask: the zero Task has nothing to write to.
 func NewTask[M Message](it Item[M], s Store[M], stop <-chan struct{}, lease time.Duration, now func() time.Time) *Task[M] {
-	return &Task[M]{Message: it.Message, Claim: it.claim(), lease: lease, store: s, stop: stop, now: now}
+	return &Task[M]{Message: it.Message, Claim: ClaimOf(it), lease: lease, store: s, stop: stop, now: now}
 }
 
 // Stopping closes on the stop signal.
@@ -125,7 +127,7 @@ func (t *Task[M]) Finish(ctx context.Context, result string) error {
 // MarkCanceled ends a canceling job as canceled.
 func (t *Task[M]) MarkCanceled(ctx context.Context) error {
 	err := t.store.MarkCanceled(ctx, t.Claim, t.now())
-	return t.written(ctx, err, func(it Item[M]) bool { return it.Status == StatusCanceled && !it.expiredCancel() })
+	return t.written(ctx, err, func(it Item[M]) bool { return it.Status == StatusCanceled && !ExpiredCancel(it) })
 }
 
 // written clears a conflict with this attempt's own write: a client that lost the answer sends the

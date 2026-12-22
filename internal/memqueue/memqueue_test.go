@@ -3,19 +3,19 @@ package memqueue_test
 import (
 	"testing"
 
+	"github.com/sasaron/gobworker/internal/job"
 	"github.com/sasaron/gobworker/internal/memqueue"
 	"github.com/sasaron/gobworker/internal/queuetest"
-	"github.com/sasaron/gobworker/internal/worker"
 )
 
 func TestQueue_Conformance(t *testing.T) {
-	queuetest.Run(t, func(_ *testing.T, maxReceives int) worker.Queue {
-		return memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxDelay: memqueue.DefaultMaxDelay, MaxReceives: maxReceives}})
+	queuetest.Run(t, func(_ *testing.T, maxReceives int) job.Queue {
+		return memqueue.New(memqueue.Options{Limits: job.QueueLimits{MaxDelay: memqueue.DefaultMaxDelay, MaxReceives: maxReceives}})
 	})
 }
 
 func TestQueue_ReceivedMaxReceivesTimes_MarkedDead(t *testing.T) {
-	q := memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxReceives: 2}})
+	q := memqueue.New(memqueue.Options{Limits: job.QueueLimits{MaxReceives: 2}})
 	if err := q.Send(t.Context(), []byte("body"), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestQueue_NoReceiveLimit_ReceivedBeyondAnyCount(t *testing.T) {
 	if err := q.Send(t.Context(), []byte("body"), 0); err != nil {
 		t.Fatal(err)
 	}
-	var last worker.Received
+	var last job.Received
 	for range 50 {
 		r, ok, err := q.Receive(t.Context(), 0)
 		if err != nil || !ok {

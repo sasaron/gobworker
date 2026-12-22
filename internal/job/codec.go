@@ -1,7 +1,9 @@
-package worker
+package job
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -66,6 +68,22 @@ const (
 	// DropEnvelope is a notice to delete without handling, such as a test notification.
 	DropEnvelope
 )
+
+// DecodeEvent reads a body that must be an event. ok is false for a drop.
+func DecodeEvent[M Message](c Codec[M], body []byte) (env Envelope[M], ok bool, err error) {
+	env, err = c.Decode(body)
+	switch {
+	case errors.Is(err, ErrInvalid):
+		return env, false, fmt.Errorf("gobworker: invalid event: %w", err)
+	case err != nil:
+		return env, false, fmt.Errorf("gobworker: unreadable event: %w", err)
+	case env.Kind == DropEnvelope:
+		return env, false, nil
+	case env.Kind != EventEnvelope:
+		return env, false, fmt.Errorf("gobworker: message %s is not an event", env.ID)
+	}
+	return env, true, nil
+}
 
 // Envelope is a decoded queue body.
 type Envelope[M Message] struct {

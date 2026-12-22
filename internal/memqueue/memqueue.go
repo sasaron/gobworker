@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sasaron/gobworker/internal/worker"
+	"github.com/sasaron/gobworker/internal/job"
 )
 
 // Defaults match Amazon SQS, so a loop tested here clamps delays the same way.
@@ -26,7 +26,7 @@ type Options struct {
 	Visibility time.Duration
 	// Limits are returned by Queue.Limits. Zero is DefaultMaxDelay, DefaultMaxVisibility,
 	// DefaultMaxReceiveWait and DefaultSystem.
-	Limits worker.QueueLimits
+	Limits job.QueueLimits
 	// Now decides when messages are visible; nil is time.Now. Waiting in Receive uses real timers.
 	Now func() time.Time
 }
@@ -49,7 +49,7 @@ type Message struct {
 	Dead bool
 }
 
-// Queue is a worker.Queue in memory. It is safe for concurrent use.
+// Queue is a job.Queue in memory. It is safe for concurrent use.
 type Queue struct {
 	mu       sync.Mutex
 	opts     Options
@@ -62,8 +62,8 @@ func New(o Options) *Queue {
 	if o.Visibility <= 0 {
 		o.Visibility = DefaultVisibility
 	}
-	if o.Limits == (worker.QueueLimits{}) {
-		o.Limits = worker.QueueLimits{MaxDelay: DefaultMaxDelay, MaxVisibility: DefaultMaxVisibility, MaxReceiveWait: DefaultMaxReceiveWait, System: DefaultSystem}
+	if o.Limits == (job.QueueLimits{}) {
+		o.Limits = job.QueueLimits{MaxDelay: DefaultMaxDelay, MaxVisibility: DefaultMaxVisibility, MaxReceiveWait: DefaultMaxReceiveWait, System: DefaultSystem}
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -72,7 +72,7 @@ func New(o Options) *Queue {
 }
 
 // Limits returns Options.Limits.
-func (q *Queue) Limits() worker.QueueLimits { return q.opts.Limits }
+func (q *Queue) Limits() job.QueueLimits { return q.opts.Limits }
 
 // Messages returns all messages in the order they were sent.
 func (q *Queue) Messages() []Message {
@@ -106,7 +106,7 @@ func (q *Queue) Send(_ context.Context, body []byte, delay time.Duration) error 
 }
 
 // Receive returns the first visible message, waiting up to wait for one. The handle is the message ID.
-func (q *Queue) Receive(ctx context.Context, wait time.Duration) (worker.Received, bool, error) {
+func (q *Queue) Receive(ctx context.Context, wait time.Duration) (job.Received, bool, error) {
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	for {
@@ -116,15 +116,15 @@ func (q *Queue) Receive(ctx context.Context, wait time.Duration) (worker.Receive
 		}
 		select {
 		case <-ctx.Done():
-			return worker.Received{}, false, ctx.Err()
+			return job.Received{}, false, ctx.Err()
 		case <-timer.C:
-			return worker.Received{}, false, nil
+			return job.Received{}, false, nil
 		case <-notify:
 		}
 	}
 }
 
-func (q *Queue) take() (worker.Received, bool, <-chan struct{}) {
+func (q *Queue) take() (job.Received, bool, <-chan struct{}) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	now := q.opts.Now()
@@ -138,9 +138,9 @@ func (q *Queue) take() (worker.Received, bool, <-chan struct{}) {
 		}
 		m.ReceiveCount++
 		m.VisibleAt = now.Add(q.opts.Visibility)
-		return worker.Received{ID: m.ID, Body: append([]byte(nil), m.Body...), Handle: m.ID, ReceiveCount: m.ReceiveCount}, true, nil
+		return job.Received{ID: m.ID, Body: append([]byte(nil), m.Body...), Handle: m.ID, ReceiveCount: m.ReceiveCount}, true, nil
 	}
-	return worker.Received{}, false, q.notify
+	return job.Received{}, false, q.notify
 }
 
 func (q *Queue) find(handle string) (*Message, error) {
@@ -153,7 +153,7 @@ func (q *Queue) find(handle string) (*Message, error) {
 }
 
 // Delete marks the message deleted.
-func (q *Queue) Delete(_ context.Context, r worker.Received) error {
+func (q *Queue) Delete(_ context.Context, r job.Received) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	m, err := q.find(r.Handle)
@@ -165,7 +165,7 @@ func (q *Queue) Delete(_ context.Context, r worker.Received) error {
 }
 
 // ChangeVisibility hides the message for d from now.
-func (q *Queue) ChangeVisibility(_ context.Context, r worker.Received, d time.Duration) error {
+func (q *Queue) ChangeVisibility(_ context.Context, r job.Received, d time.Duration) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	m, err := q.find(r.Handle)
@@ -177,7 +177,7 @@ func (q *Queue) ChangeVisibility(_ context.Context, r worker.Received, d time.Du
 }
 
 // Requeue sends the body again after delay, then deletes the message.
-func (q *Queue) Requeue(ctx context.Context, r worker.Received, delay time.Duration) error {
+func (q *Queue) Requeue(ctx context.Context, r job.Received, delay time.Duration) error {
 	if err := q.Send(ctx, r.Body, delay); err != nil {
 		return err
 	}

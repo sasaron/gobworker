@@ -1,0 +1,11 @@
+# golangci-lint with the linters that it does not include. Keep the version equal to the one in
+# .github/workflows/ci.yml.
+version: v2.15.0
+name: custom-gcl
+plugins:
+  - module: github.com/sasaron/funcshape
+    import: github.com/sasaron/funcshape/pkg/plugin
+    version: v0.5.0
+  - module: github.com/sasaron/gobworker/lint/declscope
+    import: github.com/sasaron/gobworker/lint/declscope
+    path: ./lint/declscope

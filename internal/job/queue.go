@@ -1,7 +1,9 @@
-package worker
+package job
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 )
 
@@ -31,6 +33,44 @@ type QueueLimits struct {
 	MaxReceivesUnknown string
 	// System names the messaging system for Options.Semconv, as "aws.sqs".
 	System string
+}
+
+// allows rejects options that ask for more than the queue does, and limits that contradict themselves.
+func (l QueueLimits) allows(o Options) error {
+	if l.MaxReceiveWait > 0 && o.ReceiveWait > l.MaxReceiveWait {
+		return fmt.Errorf("receive wait %v is longer than the queue's maximum %v", o.ReceiveWait, l.MaxReceiveWait)
+	}
+	if l.MaxVisibility > 0 && o.RedeliveryMax > l.MaxVisibility {
+		return fmt.Errorf("redelivery max %v is longer than the queue's maximum visibility %v", o.RedeliveryMax, l.MaxVisibility)
+	}
+	if l.MaxReceives < 0 {
+		return fmt.Errorf("the queue's maximum receives %d is negative", l.MaxReceives)
+	}
+	if l.MaxReceives > 0 && l.MaxReceivesUnknown != "" {
+		return fmt.Errorf("the queue reports maximum receives %d and that it is unknown", l.MaxReceives)
+	}
+	if o.Semconv && l.System == "" {
+		return errors.New("the queue reports no messaging system, which Options.Semconv needs")
+	}
+	return nil
+}
+
+// CheckOptions checks o against the limits of a queue.
+func CheckOptions(o Options, l QueueLimits) error { return l.allows(o) }
+
+// CheckSpecLimits checks the lease and the backoff of s against the limits of its queue.
+func CheckSpecLimits[M Message](s Spec[M], l QueueLimits) error {
+	if l.MaxVisibility > 0 && s.Lease > l.MaxVisibility {
+		return fmt.Errorf("lease %v is longer than the queue's maximum visibility %v", s.Lease, l.MaxVisibility)
+	}
+	if l.MaxDelay > 0 {
+		for _, b := range s.Backoff {
+			if b > l.MaxDelay {
+				return fmt.Errorf("backoff %v is longer than the queue's maximum delay %v", b, l.MaxDelay)
+			}
+		}
+	}
+	return nil
 }
 
 // Queue is a queue the loop reads. Receive returns at most one message: each worker handles one at

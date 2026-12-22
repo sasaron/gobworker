@@ -1,7 +1,7 @@
-// Package worker implements gobworker: it runs jobs and event handlers from a message queue. A job
-// keeps its state in a job item, so a job survives redelivery, worker restarts and deploys, and runs
-// to a terminal status at most once per attempt number.
-package worker
+// Package job defines what the loop, the drivers and the applications share: the job item and its
+// states, the job kinds and their options, and the interfaces of the queue, the store, the protector
+// and the codecs.
+package job
 
 import (
 	"errors"
@@ -48,8 +48,8 @@ type Ref struct {
 	Kind string
 }
 
-// checkRef is the loop's rule for a decoded job: the ID is a key part and the kind picks the handler.
-func checkRef(r Ref) error {
+// CheckRef is the loop's rule for a decoded job: the ID is a key part and the kind picks the handler.
+func CheckRef(r Ref) error {
 	switch {
 	case r.ID == "" || strings.Contains(r.ID, "#"):
 		return fmt.Errorf("%w: job ID %q is empty or has '#'", ErrInvalid, r.ID)
@@ -139,12 +139,6 @@ type Claim struct {
 	Attempt int
 }
 
-// claim is the claim of the item's current attempt.
-func (it Item[M]) claim() Claim {
-	ref := it.Message.JobRef()
-	return Claim{Partition: ref.Partition, JobID: ref.ID, Attempt: it.Attempt}
-}
-
 // Progress holds counts from the start of the job, not increments; increments double count on redelivery.
 type Progress struct {
 	// Total is the number of units of work.
@@ -194,11 +188,14 @@ var (
 // LeaseExpiredReason is the failure reason the stores write when a takeover fails the job.
 const LeaseExpiredReason = "gobworker: lease ran out before the attempt ended"
 
-// expiredCancel reports whether another worker's CancelExpired ended the item. It keeps the attempt,
-// but unlike the handler's own cancellation it needs a lease that ran out.
-func (it Item[M]) expiredCancel() bool {
-	return it.Status == StatusCanceled && it.FinishedAt.After(it.LeaseUntil)
+// ClaimOf is the claim of the item's current attempt, for the loop and the stores.
+func ClaimOf[M Message](it Item[M]) Claim {
+	ref := it.Message.JobRef()
+	return Claim{Partition: ref.Partition, JobID: ref.ID, Attempt: it.Attempt}
 }
 
-// ClaimOf is the claim of the item's current attempt, for the stores.
-func ClaimOf[M Message](it Item[M]) Claim { return it.claim() }
+// ExpiredCancel reports whether another worker's CancelExpired ended the item. It keeps the attempt,
+// but unlike the handler's own cancellation it needs a lease that ran out.
+func ExpiredCancel[M Message](it Item[M]) bool {
+	return it.Status == StatusCanceled && it.FinishedAt.After(it.LeaseUntil)
+}

@@ -16,14 +16,14 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/sasaron/gobworker/internal/job"
 	"github.com/sasaron/gobworker/internal/memqueue"
-	"github.com/sasaron/gobworker/internal/worker"
 )
 
-func oneJob(t *testing.T, semconv bool, h func(context.Context, *worker.Task[msg]) error) {
+func oneJob(t *testing.T, semconv bool, h func(context.Context, *job.Task[msg]) error) {
 	t.Helper()
-	f := observed(t, worker.Options{Semconv: semconv}, jobBody(t, message()))
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: h})
+	f := observed(t, job.Options{Semconv: semconv}, jobBody(t, message()))
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: h})
 	f.once(t.Context(), 1)
 }
 
@@ -54,7 +54,7 @@ func metricNames(t *testing.T, reader *sdkmetric.ManualReader) []string {
 
 func TestLoop_SemconvOff_EmitsNoConventionNames(t *testing.T) {
 	sr, reader := recordSpans(t), readMetrics(t)
-	oneJob(t, false, func(context.Context, *worker.Task[msg]) error { return errBoom })
+	oneJob(t, false, func(context.Context, *job.Task[msg]) error { return errBoom })
 
 	span := onlySpan(t, sr)
 	if span.Name() != "worker.handle" || span.Status().Code != codes.Unset {
@@ -104,7 +104,7 @@ func TestLoop_SemconvOn_KeepsTheLibrarysOwnAttributes(t *testing.T) {
 
 func TestLoop_SemconvOnAndFailure_SetsErrorTypeAndStatus(t *testing.T) {
 	sr := recordSpans(t)
-	oneJob(t, true, func(context.Context, *worker.Task[msg]) error { return errBoom })
+	oneJob(t, true, func(context.Context, *job.Task[msg]) error { return errBoom })
 
 	span := onlySpan(t, sr)
 	if got := asStrings(spanAttr(sr, "process jobs", "error.type")); !slices.Equal(got, []string{"handler"}) {
@@ -126,8 +126,8 @@ func TestLoop_SemconvOnAndHandled_SetsNoErrorType(t *testing.T) {
 
 func TestLoop_SemconvOn_RecordsProcessDuration(t *testing.T) {
 	reader := readMetrics(t)
-	f := observed(t, worker.Options{Semconv: true}, jobBody(t, message()))
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: slow(f, 3*time.Second)})
+	f := observed(t, job.Options{Semconv: true}, jobBody(t, message()))
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: slow(f, 3*time.Second)})
 
 	f.once(t.Context(), 1)
 	got := histogram(t, reader, "messaging.process.duration")
@@ -144,7 +144,7 @@ func TestLoop_SemconvOn_RecordsProcessDuration(t *testing.T) {
 
 func TestLoop_SemconvOnAndFailure_ProcessDurationHasErrorType(t *testing.T) {
 	reader := readMetrics(t)
-	oneJob(t, true, func(context.Context, *worker.Task[msg]) error { return errBoom })
+	oneJob(t, true, func(context.Context, *job.Task[msg]) error { return errBoom })
 
 	if got := histogram(t, reader, "messaging.process.duration"); len(got) != 1 || got[0].attrs["error.type"] != "handler" {
 		t.Errorf("process duration = %+v, want error.type handler", got)
@@ -165,9 +165,9 @@ func TestLoop_SemconvOn_CountsTheConsumedMessage(t *testing.T) {
 }
 
 func TestRun_SemconvOnAndQueueWithoutSystem_Rejected(t *testing.T) {
-	f := newFixtureWith(t, worker.Options{Semconv: true}, nil)
-	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) {
-		return memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxReceives: 5}}), nil
+	f := newFixtureWith(t, job.Options{Semconv: true}, nil)
+	f.deps.OpenQueue = func(context.Context, string) (job.Queue, error) {
+		return memqueue.New(memqueue.Options{Limits: job.QueueLimits{MaxReceives: 5}}), nil
 	}
 
 	_, err := build(t.Context(), f.deps)

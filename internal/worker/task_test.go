@@ -9,31 +9,32 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/sasaron/gobworker/internal/job"
 	"github.com/sasaron/gobworker/internal/memstore"
-	"github.com/sasaron/gobworker/internal/worker"
+	"github.com/sasaron/gobworker/internal/registry"
 )
 
-func noop(context.Context, *worker.Task[msg]) error { return nil }
+func noop(context.Context, *job.Task[msg]) error { return nil }
 
 // AddJob refuses a Spec that fails its checks.
 func TestRegistry_AddJob_ChecksSpec(t *testing.T) {
 	for name, tc := range map[string]struct {
-		spec worker.Spec[msg]
+		spec job.Spec[msg]
 		ok   bool
 	}{
-		"unprotected":                  {worker.Spec[msg]{Handler: noop}, true},
-		"no handler":                   {worker.Spec[msg]{}, false},
-		"protect at timeout":           {worker.Spec[msg]{Handler: noop, Protect: 6 * time.Hour, Timeout: 6 * time.Hour}, true},
-		"protect below timeout":        {worker.Spec[msg]{Handler: noop, Protect: time.Hour, Timeout: 6 * time.Hour}, false},
-		"protect with shorter timeout": {worker.Spec[msg]{Handler: noop, Protect: time.Hour, Timeout: 30 * time.Minute}, true},
-		"negative protect":             {worker.Spec[msg]{Handler: noop, Protect: -time.Minute}, false},
-		"negative lease":               {worker.Spec[msg]{Handler: noop, Lease: -time.Minute}, false},
-		"negative timeout":             {worker.Spec[msg]{Handler: noop, Timeout: -time.Minute}, false},
-		"negative max errors":          {worker.Spec[msg]{Handler: noop, MaxErrors: -1}, false},
-		"negative backoff":             {worker.Spec[msg]{Handler: noop, Backoff: []time.Duration{-time.Second}}, false},
+		"unprotected":                  {job.Spec[msg]{Handler: noop}, true},
+		"no handler":                   {job.Spec[msg]{}, false},
+		"protect at timeout":           {job.Spec[msg]{Handler: noop, Protect: 6 * time.Hour, Timeout: 6 * time.Hour}, true},
+		"protect below timeout":        {job.Spec[msg]{Handler: noop, Protect: time.Hour, Timeout: 6 * time.Hour}, false},
+		"protect with shorter timeout": {job.Spec[msg]{Handler: noop, Protect: time.Hour, Timeout: 30 * time.Minute}, true},
+		"negative protect":             {job.Spec[msg]{Handler: noop, Protect: -time.Minute}, false},
+		"negative lease":               {job.Spec[msg]{Handler: noop, Lease: -time.Minute}, false},
+		"negative timeout":             {job.Spec[msg]{Handler: noop, Timeout: -time.Minute}, false},
+		"negative max errors":          {job.Spec[msg]{Handler: noop, MaxErrors: -1}, false},
+		"negative backoff":             {job.Spec[msg]{Handler: noop, Backoff: []time.Duration{-time.Second}}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := worker.NewRegistry[msg]().AddJob("import", tc.spec); (err == nil) != tc.ok {
+			if err := registry.New[msg]().AddJob("import", tc.spec); (err == nil) != tc.ok {
 				t.Errorf("AddJob() error = %v, want ok=%v", err, tc.ok)
 			}
 		})
@@ -43,8 +44,8 @@ func TestRegistry_AddJob_ChecksSpec(t *testing.T) {
 // New fills zero fields of a kind from Deps.Options.
 func TestNew_FillsSpecFromOptions(t *testing.T) {
 	m := message()
-	f := newFixtureWith(t, worker.Options{Lease: 20 * time.Minute, Backoff: []time.Duration{7 * time.Second}}, nil, jobBody(t, m))
-	_ = f.reg.AddJob("import", worker.Spec[msg]{Handler: func(context.Context, *worker.Task[msg]) error { return errBoom }})
+	f := newFixtureWith(t, job.Options{Lease: 20 * time.Minute, Backoff: []time.Duration{7 * time.Second}}, nil, jobBody(t, m))
+	_ = f.reg.AddJob("import", job.Spec[msg]{Handler: func(context.Context, *job.Task[msg]) error { return errBoom }})
 
 	f.once(t.Context(), 1)
 	if got := f.visibility("m-0"); got != 20*time.Minute {
@@ -58,17 +59,17 @@ func TestNew_FillsSpecFromOptions(t *testing.T) {
 // stepRecorder is a store that records the progress Step writes and the status it reads back.
 type stepRecorder struct {
 	*memstore.Store[msg]
-	progress []worker.Progress
-	status   worker.Status
+	progress []job.Progress
+	status   job.Status
 	canceled int
 }
 
-func (r *stepRecorder) Checkpoint(_ context.Context, _ worker.Claim, p worker.Progress, _ time.Duration, _ time.Time) (worker.Status, error) {
+func (r *stepRecorder) Checkpoint(_ context.Context, _ job.Claim, p job.Progress, _ time.Duration, _ time.Time) (job.Status, error) {
 	r.progress = append(r.progress, p)
 	return r.status, nil
 }
 
-func (r *stepRecorder) MarkCanceled(context.Context, worker.Claim, time.Time) error {
+func (r *stepRecorder) MarkCanceled(context.Context, job.Claim, time.Time) error {
 	r.canceled++
 	return nil
 }
@@ -76,19 +77,19 @@ func (r *stepRecorder) MarkCanceled(context.Context, worker.Claim, time.Time) er
 func epoch() time.Time { return time.Unix(0, 0) }
 
 func TestTask_Step(t *testing.T) {
-	progress := func(context.Context) (worker.Progress, error) {
-		return worker.Progress{Total: 2, Succeeded: 1}, nil
+	progress := func(context.Context) (job.Progress, error) {
+		return job.Progress{Total: 2, Succeeded: 1}, nil
 	}
-	newTask := func(r *stepRecorder, stop chan struct{}) *worker.Task[msg] {
-		return worker.NewTask[msg](worker.Item[msg]{}, r, stop, worker.DefaultLease, epoch)
+	newTask := func(r *stepRecorder, stop chan struct{}) *job.Task[msg] {
+		return job.NewTask[msg](job.Item[msg]{}, r, stop, job.DefaultLease, epoch)
 	}
 	t.Run("writes progress after the step", func(t *testing.T) {
-		r := &stepRecorder{Store: memstore.New[msg](itemCodec{}), status: worker.StatusRunning}
+		r := &stepRecorder{Store: memstore.New[msg](itemCodec{}), status: job.StatusRunning}
 		canceled, err := newTask(r, make(chan struct{})).Step(t.Context(), progress)
 		if err != nil || canceled {
 			t.Fatalf("Step() = %v, %v", canceled, err)
 		}
-		if !slices.Equal(r.progress, []worker.Progress{{Total: 2, Succeeded: 1}}) {
+		if !slices.Equal(r.progress, []job.Progress{{Total: 2, Succeeded: 1}}) {
 			t.Errorf("progress = %v", r.progress)
 		}
 	})
@@ -96,27 +97,27 @@ func TestTask_Step(t *testing.T) {
 		stop := make(chan struct{})
 		close(stop)
 		called := false
-		r := &stepRecorder{Store: memstore.New[msg](itemCodec{}), status: worker.StatusRunning}
-		_, err := newTask(r, stop).Step(t.Context(), func(context.Context) (worker.Progress, error) {
+		r := &stepRecorder{Store: memstore.New[msg](itemCodec{}), status: job.StatusRunning}
+		_, err := newTask(r, stop).Step(t.Context(), func(context.Context) (job.Progress, error) {
 			called = true
-			return worker.Progress{}, nil
+			return job.Progress{}, nil
 		})
-		if !errors.Is(err, worker.ErrReleased) || called || len(r.progress) != 0 {
+		if !errors.Is(err, job.ErrReleased) || called || len(r.progress) != 0 {
 			t.Errorf("Step() error = %v, called = %v, progress = %v, want ErrReleased without the step", err, called, r.progress)
 		}
 	})
 	t.Run("returns a step error without progress", func(t *testing.T) {
 		boom := errors.New("boom")
-		r := &stepRecorder{Store: memstore.New[msg](itemCodec{}), status: worker.StatusRunning}
-		_, err := newTask(r, make(chan struct{})).Step(t.Context(), func(context.Context) (worker.Progress, error) {
-			return worker.Progress{Total: 1}, boom
+		r := &stepRecorder{Store: memstore.New[msg](itemCodec{}), status: job.StatusRunning}
+		_, err := newTask(r, make(chan struct{})).Step(t.Context(), func(context.Context) (job.Progress, error) {
+			return job.Progress{Total: 1}, boom
 		})
 		if !errors.Is(err, boom) || len(r.progress) != 0 {
 			t.Errorf("Step() error = %v, progress = %v, want boom without progress", err, r.progress)
 		}
 	})
 	t.Run("marks canceled while canceling", func(t *testing.T) {
-		r := &stepRecorder{Store: memstore.New[msg](itemCodec{}), status: worker.StatusCanceling}
+		r := &stepRecorder{Store: memstore.New[msg](itemCodec{}), status: job.StatusCanceling}
 		canceled, err := newTask(r, make(chan struct{})).Step(t.Context(), progress)
 		if err != nil || !canceled || r.canceled != 1 {
 			t.Errorf("Step() = %v, %v, MarkCanceled calls = %d, want canceled once", canceled, err, r.canceled)
@@ -124,8 +125,9 @@ func TestTask_Step(t *testing.T) {
 	})
 }
 
-func parallelTask(stop <-chan struct{}) *worker.Task[msg] {
-	return worker.NewTask[msg](worker.Item[msg]{}, nil, stop, worker.DefaultLease, nil)
+//declscope:shared
+func parallelTask(stop <-chan struct{}) *job.Task[msg] {
+	return job.NewTask[msg](job.Item[msg]{}, nil, stop, job.DefaultLease, nil)
 }
 
 // Each unit sleeps on the bubble's clock, so all units that Parallel lets start run at once and the
@@ -167,7 +169,7 @@ func TestTask_Parallel_StopSignal_Releases(t *testing.T) {
 		}
 		return nil
 	}, func(context.Context, int) error { return nil })
-	if !errors.Is(err, worker.ErrReleased) {
+	if !errors.Is(err, job.ErrReleased) {
 		t.Fatalf("Parallel() error = %v, want ErrReleased", err)
 	}
 	if started.Load() != 2 {

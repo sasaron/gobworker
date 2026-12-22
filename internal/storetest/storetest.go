@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sasaron/gobworker/internal/worker"
+	"github.com/sasaron/gobworker/internal/job"
 )
 
 // Msg is the message the cases store. Tenant is the partition.
@@ -26,8 +26,8 @@ type Msg struct {
 }
 
 // JobRef keys the item by tenant and ID.
-func (m Msg) JobRef() worker.Ref {
-	return worker.Ref{Partition: m.Tenant, ID: m.ID, Kind: m.Kind}
+func (m Msg) JobRef() job.Ref {
+	return job.Ref{Partition: m.Tenant, ID: m.ID, Kind: m.Kind}
 }
 
 // Codec stores the actor as the meta attribute "actor_id".
@@ -39,15 +39,15 @@ func (Codec) Fields(m Msg) (map[string]string, []byte, error) {
 }
 
 // Restore is the inverse of Fields.
-func (Codec) Restore(ref worker.Ref, meta map[string]string, payload []byte) (Msg, error) {
+func (Codec) Restore(ref job.Ref, meta map[string]string, payload []byte) (Msg, error) {
 	return Msg{ID: ref.ID, Kind: ref.Kind, Tenant: ref.Partition, Actor: meta["actor_id"], Payload: payload}, nil
 }
 
 // Store is a driver under test.
 type Store interface {
-	worker.Store[Msg]
-	Cancel(ctx context.Context, partition, jobID string, now time.Time) (worker.Status, error)
-	Failed(ctx context.Context, service string, since time.Time) iter.Seq2[worker.Item[Msg], error]
+	job.Store[Msg]
+	Cancel(ctx context.Context, partition, jobID string, now time.Time) (job.Status, error)
+	Failed(ctx context.Context, service string, since time.Time) iter.Seq2[job.Item[Msg], error]
 }
 
 const (
@@ -74,7 +74,7 @@ type fixture struct {
 	store Store
 }
 
-func (f *fixture) take(m Msg, at time.Time) worker.Item[Msg] {
+func (f *fixture) take(m Msg, at time.Time) job.Item[Msg] {
 	f.t.Helper()
 	it, err := f.store.Take(f.t.Context(), service, m, lease, at)
 	if err != nil {
@@ -83,7 +83,7 @@ func (f *fixture) take(m Msg, at time.Time) worker.Item[Msg] {
 	return it
 }
 
-func (f *fixture) get(m Msg) worker.Item[Msg] {
+func (f *fixture) get(m Msg) job.Item[Msg] {
 	f.t.Helper()
 	it, err := f.store.Get(f.t.Context(), m.Tenant, m.ID)
 	if err != nil {
@@ -92,8 +92,8 @@ func (f *fixture) get(m Msg) worker.Item[Msg] {
 	return it
 }
 
-func claim(m Msg, attempt int) worker.Claim {
-	return worker.Claim{Partition: m.Tenant, JobID: m.ID, Attempt: attempt}
+func claim(m Msg, attempt int) job.Claim {
+	return job.Claim{Partition: m.Tenant, JobID: m.ID, Attempt: attempt}
 }
 
 // Run runs every case on a store from newStore.
@@ -137,17 +137,17 @@ func takeOnce(f *fixture) {
 	t := f.t
 	m := NewMsg()
 	it := f.take(m, t0)
-	if it.Status != worker.StatusRunning || it.Attempt != 1 || !it.LeaseUntil.Equal(t0.Add(lease)) {
+	if it.Status != job.StatusRunning || it.Attempt != 1 || !it.LeaseUntil.Equal(t0.Add(lease)) {
 		t.Fatalf("taken item = %+v", it)
 	}
 	second := m
 	second.Kind = "other"
-	if _, err := f.store.Take(t.Context(), service, second, lease, t0.Add(time.Hour)); !errors.Is(err, worker.ErrExists) {
+	if _, err := f.store.Take(t.Context(), service, second, lease, t0.Add(time.Hour)); !errors.Is(err, job.ErrExists) {
 		t.Fatalf("second Take() error = %v, want ErrExists", err)
 	}
 	got := f.get(m)
 	if got.Message.Kind != m.Kind || got.Message.Actor != m.Actor || !bytes.Equal(got.Message.Payload, m.Payload) || got.Service != service ||
-		got.Status != worker.StatusRunning || got.Attempt != 1 || got.Failures != 0 {
+		got.Status != job.StatusRunning || got.Attempt != 1 || got.Failures != 0 {
 		t.Errorf("item = %+v", got)
 	}
 	if !got.CreatedAt.Equal(t0) || !got.LeaseUntil.Equal(t0.Add(lease)) || !got.FinishedAt.IsZero() {
@@ -165,17 +165,17 @@ func partitionIsolation(f *fixture) {
 		"another kind, same ID": "GROUP#" + m.Tenant[len("TENANT#"):],
 	} {
 		t.Run(name, func(t *testing.T) {
-			c := worker.Claim{Partition: other, JobID: m.ID, Attempt: 1}
-			if _, err := f.store.Get(t.Context(), other, m.ID); !errors.Is(err, worker.ErrNotFound) {
+			c := job.Claim{Partition: other, JobID: m.ID, Attempt: 1}
+			if _, err := f.store.Get(t.Context(), other, m.ID); !errors.Is(err, job.ErrNotFound) {
 				t.Errorf("Get() error = %v, want ErrNotFound", err)
 			}
-			if _, err := f.store.Checkpoint(t.Context(), c, worker.Progress{Total: 1}, lease, t0); !errors.Is(err, worker.ErrNotFound) {
+			if _, err := f.store.Checkpoint(t.Context(), c, job.Progress{Total: 1}, lease, t0); !errors.Is(err, job.ErrNotFound) {
 				t.Errorf("Checkpoint() error = %v, want ErrNotFound", err)
 			}
-			if err := f.store.Release(t.Context(), c, t0); !errors.Is(err, worker.ErrNotFound) {
+			if err := f.store.Release(t.Context(), c, t0); !errors.Is(err, job.ErrNotFound) {
 				t.Errorf("Release() error = %v, want ErrNotFound", err)
 			}
-			if got := f.get(m); got.Progress != (worker.Progress{}) || got.ReleasedAttempt != 0 {
+			if got := f.get(m); got.Progress != (job.Progress{}) || got.ReleasedAttempt != 0 {
 				t.Errorf("written from another partition: %+v", got)
 			}
 		})
@@ -189,22 +189,22 @@ func retakeAfterExpiredLease(f *fixture) {
 	m := NewMsg()
 	it := f.take(m, t0)
 	for _, at := range []time.Time{t0.Add(lease - time.Second), t0.Add(lease)} {
-		if _, err := f.store.Retake(t.Context(), it, true, worker.DefaultMaxErrors, lease, at); !errors.Is(err, worker.ErrConflict) {
+		if _, err := f.store.Retake(t.Context(), it, true, job.DefaultMaxErrors, lease, at); !errors.Is(err, job.ErrConflict) {
 			t.Fatalf("Retake() under lease error = %v, want ErrConflict", err)
 		}
 	}
 	after := t0.Add(lease + time.Millisecond)
-	it2, err := f.store.Retake(t.Context(), it, true, worker.DefaultMaxErrors, lease, after)
+	it2, err := f.store.Retake(t.Context(), it, true, job.DefaultMaxErrors, lease, after)
 	if err != nil {
 		t.Fatalf("Retake() after the lease error = %v", err)
 	}
-	if it2.Attempt != 2 || it2.Failures != 1 || !it2.LeaseUntil.Equal(after.Add(lease)) || it2.Status != worker.StatusRunning {
+	if it2.Attempt != 2 || it2.Failures != 1 || !it2.LeaseUntil.Equal(after.Add(lease)) || it2.Status != job.StatusRunning {
 		t.Errorf("taken over item = %+v", it2)
 	}
-	if _, err = f.store.Retake(t.Context(), it, true, worker.DefaultMaxErrors, lease, after.Add(lease+time.Second)); !errors.Is(err, worker.ErrConflict) {
+	if _, err = f.store.Retake(t.Context(), it, true, job.DefaultMaxErrors, lease, after.Add(lease+time.Second)); !errors.Is(err, job.ErrConflict) {
 		t.Errorf("Retake() from a stale read error = %v, want ErrConflict", err)
 	}
-	it3, err := f.store.Retake(t.Context(), it2, false, worker.DefaultMaxErrors, lease, after.Add(lease+time.Second))
+	it3, err := f.store.Retake(t.Context(), it2, false, job.DefaultMaxErrors, lease, after.Add(lease+time.Second))
 	if err != nil || it3.Attempt != 3 || it3.Failures != 1 {
 		t.Errorf("Retake() without counting = %+v, %v", it3, err)
 	}
@@ -215,19 +215,19 @@ func retakeExhaustsFailures(f *fixture) {
 	m := NewMsg()
 	it := f.take(m, t0)
 	at := t0
-	for i := 1; i < worker.DefaultMaxErrors; i++ {
+	for i := 1; i < job.DefaultMaxErrors; i++ {
 		at = at.Add(lease + time.Second)
 		var err error
-		if it, err = f.store.Retake(t.Context(), it, true, worker.DefaultMaxErrors, lease, at); err != nil {
+		if it, err = f.store.Retake(t.Context(), it, true, job.DefaultMaxErrors, lease, at); err != nil {
 			t.Fatalf("Retake() %d error = %v", i, err)
 		}
 	}
 	at = at.Add(lease + time.Second)
-	it, err := f.store.Retake(t.Context(), it, true, worker.DefaultMaxErrors, lease, at)
+	it, err := f.store.Retake(t.Context(), it, true, job.DefaultMaxErrors, lease, at)
 	if err != nil {
 		t.Fatalf("Retake() at the limit error = %v", err)
 	}
-	if it.Status != worker.StatusFailed || it.Failures != worker.DefaultMaxErrors || !it.FinishedAt.Equal(at) {
+	if it.Status != job.StatusFailed || it.Failures != job.DefaultMaxErrors || !it.FinishedAt.Equal(at) {
 		t.Errorf("item at the limit = %+v", it)
 	}
 }
@@ -238,20 +238,20 @@ func checkpointExtendsLease(f *fixture) {
 	m := NewMsg()
 	it := f.take(m, t0)
 	at := t0.Add(4 * time.Minute)
-	p := worker.Progress{Total: 1000, Succeeded: 100, Failed: 3}
+	p := job.Progress{Total: 1000, Succeeded: 100, Failed: 3}
 	for range 2 {
 		st, err := f.store.Checkpoint(t.Context(), claim(m, 1), p, lease, at)
-		if err != nil || st != worker.StatusRunning {
+		if err != nil || st != job.StatusRunning {
 			t.Fatalf("Checkpoint() = %s, %v", st, err)
 		}
 	}
 	if got := f.get(m); got.Progress != p || !got.LeaseUntil.Equal(at.Add(lease)) {
 		t.Errorf("item = %+v", got)
 	}
-	if _, err := f.store.Retake(t.Context(), it, true, worker.DefaultMaxErrors, lease, t0.Add(lease+time.Minute)); !errors.Is(err, worker.ErrConflict) {
+	if _, err := f.store.Retake(t.Context(), it, true, job.DefaultMaxErrors, lease, t0.Add(lease+time.Minute)); !errors.Is(err, job.ErrConflict) {
 		t.Fatalf("Retake() under the extended lease error = %v, want ErrConflict", err)
 	}
-	if _, err := f.store.Retake(t.Context(), it, true, worker.DefaultMaxErrors, lease, at.Add(lease+time.Millisecond)); err != nil {
+	if _, err := f.store.Retake(t.Context(), it, true, job.DefaultMaxErrors, lease, at.Add(lease+time.Millisecond)); err != nil {
 		t.Fatalf("Retake() after the extended lease error = %v", err)
 	}
 }
@@ -262,30 +262,30 @@ func writesAfterTakeover(f *fixture) {
 	m := NewMsg()
 	old := f.take(m, t0)
 	at := t0.Add(lease + time.Second)
-	cur, err := f.store.Retake(t.Context(), old, true, worker.DefaultMaxErrors, lease, at)
+	cur, err := f.store.Retake(t.Context(), old, true, job.DefaultMaxErrors, lease, at)
 	if err != nil {
 		t.Fatalf("Retake() error = %v", err)
 	}
-	p := worker.Progress{Total: 1000, Succeeded: 600}
-	if st, err := f.store.Checkpoint(t.Context(), claim(m, cur.Attempt), p, lease, at); err != nil || st != worker.StatusRunning {
+	p := job.Progress{Total: 1000, Succeeded: 600}
+	if st, err := f.store.Checkpoint(t.Context(), claim(m, cur.Attempt), p, lease, at); err != nil || st != job.StatusRunning {
 		t.Fatalf("new holder's Checkpoint() = %s, %v", st, err)
 	}
 	later := at.Add(time.Minute)
 	stale := claim(m, old.Attempt)
-	if _, err := f.store.Checkpoint(t.Context(), stale, worker.Progress{Total: 1000, Succeeded: 100, Failed: 1}, lease, later); !errors.Is(err, worker.ErrConflict) {
+	if _, err := f.store.Checkpoint(t.Context(), stale, job.Progress{Total: 1000, Succeeded: 100, Failed: 1}, lease, later); !errors.Is(err, job.ErrConflict) {
 		t.Errorf("old Checkpoint() error = %v, want ErrConflict", err)
 	}
-	if _, err := f.store.Fail(t.Context(), stale, "old", false, worker.DefaultMaxErrors, later); !errors.Is(err, worker.ErrConflict) {
+	if _, err := f.store.Fail(t.Context(), stale, "old", false, job.DefaultMaxErrors, later); !errors.Is(err, job.ErrConflict) {
 		t.Errorf("old Fail() error = %v, want ErrConflict", err)
 	}
-	if err := f.store.Release(t.Context(), stale, later); !errors.Is(err, worker.ErrConflict) {
+	if err := f.store.Release(t.Context(), stale, later); !errors.Is(err, job.ErrConflict) {
 		t.Errorf("old Release() error = %v, want ErrConflict", err)
 	}
-	if err := f.store.Finalize(t.Context(), stale, lease, later); !errors.Is(err, worker.ErrConflict) {
+	if err := f.store.Finalize(t.Context(), stale, lease, later); !errors.Is(err, job.ErrConflict) {
 		t.Errorf("old Finalize() error = %v, want ErrConflict", err)
 	}
 	got := f.get(m)
-	if got.Progress != p || !got.LeaseUntil.Equal(at.Add(lease)) || got.Failures != 1 || got.ReleasedAttempt != 0 || got.Status != worker.StatusRunning {
+	if got.Progress != p || !got.LeaseUntil.Equal(at.Add(lease)) || got.Failures != 1 || got.ReleasedAttempt != 0 || got.Status != job.StatusRunning {
 		t.Errorf("the old handler wrote: %+v", got)
 	}
 }
@@ -296,26 +296,26 @@ func fail(f *fixture) {
 	m := NewMsg()
 	it := f.take(m, t0)
 	at := t0
-	for i := 1; i <= worker.DefaultMaxErrors; i++ {
+	for i := 1; i <= job.DefaultMaxErrors; i++ {
 		at = at.Add(time.Minute)
 		reason := fmt.Sprintf("reason %d", i)
-		got, err := f.store.Fail(t.Context(), claim(m, it.Attempt), reason, false, worker.DefaultMaxErrors, at)
+		got, err := f.store.Fail(t.Context(), claim(m, it.Attempt), reason, false, job.DefaultMaxErrors, at)
 		if err != nil {
 			t.Fatalf("Fail() %d error = %v", i, err)
 		}
 		if got.Failures != i || got.FailureAttempt != it.Attempt || got.FailureReason != reason || !got.LeaseUntil.Equal(at) {
 			t.Errorf("item after failure %d = %+v", i, got)
 		}
-		if i < worker.DefaultMaxErrors {
-			if got.Status != worker.StatusRunning {
+		if i < job.DefaultMaxErrors {
+			if got.Status != job.StatusRunning {
 				t.Errorf("failure %d made it %s", i, got.Status)
 			}
-			if it, err = f.store.Retake(t.Context(), got, false, worker.DefaultMaxErrors, lease, at.Add(time.Second)); err != nil {
+			if it, err = f.store.Retake(t.Context(), got, false, job.DefaultMaxErrors, lease, at.Add(time.Second)); err != nil {
 				t.Fatalf("Retake() error = %v", err)
 			}
 			continue
 		}
-		if got.Status != worker.StatusFailed || !got.FinishedAt.Equal(at) {
+		if got.Status != job.StatusFailed || !got.FinishedAt.Equal(at) {
 			t.Errorf("item at the limit = %+v", got)
 		}
 	}
@@ -327,11 +327,11 @@ func failPermanent(f *fixture) {
 	m := NewMsg()
 	it := f.take(m, t0)
 	at := t0.Add(time.Minute)
-	got, err := f.store.Fail(t.Context(), worker.ClaimOf(it), "unreadable", true, worker.DefaultMaxErrors, at)
+	got, err := f.store.Fail(t.Context(), job.ClaimOf(it), "unreadable", true, job.DefaultMaxErrors, at)
 	if err != nil {
 		t.Fatalf("Fail() error = %v", err)
 	}
-	if got.Status != worker.StatusFailed || got.Failures != 1 || got.FailureReason != "unreadable" || !got.FinishedAt.Equal(at) {
+	if got.Status != job.StatusFailed || got.Failures != 1 || got.FailureReason != "unreadable" || !got.FinishedAt.Equal(at) {
 		t.Errorf("item = %+v", got)
 	}
 
@@ -340,23 +340,23 @@ func failPermanent(f *fixture) {
 	if _, err = f.store.Cancel(t.Context(), canceling.Tenant, canceling.ID, t0); err != nil {
 		t.Fatalf("Cancel() error = %v", err)
 	}
-	got, err = f.store.Fail(t.Context(), worker.ClaimOf(it), "unreadable", true, worker.DefaultMaxErrors, at)
+	got, err = f.store.Fail(t.Context(), job.ClaimOf(it), "unreadable", true, job.DefaultMaxErrors, at)
 	if err != nil {
 		t.Fatalf("Fail() while canceling error = %v", err)
 	}
-	if got.Status != worker.StatusCanceling || got.Failures != 1 {
+	if got.Status != job.StatusCanceling || got.Failures != 1 {
 		t.Errorf("canceling item = %+v", got)
 	}
 }
 
 // failAgain fails one attempt twice, as a client does that lost the first answer.
-func failAgain(f *fixture, permanent bool, maxErrors int) worker.Item[Msg] {
+func failAgain(f *fixture, permanent bool, maxErrors int) job.Item[Msg] {
 	f.t.Helper()
 	it := f.take(NewMsg(), t0)
-	var got worker.Item[Msg]
+	var got job.Item[Msg]
 	for range 2 {
 		var err error
-		if got, err = f.store.Fail(f.t.Context(), worker.ClaimOf(it), "boom", permanent, maxErrors, t0); err != nil {
+		if got, err = f.store.Fail(f.t.Context(), job.ClaimOf(it), "boom", permanent, maxErrors, t0); err != nil {
 			f.t.Fatalf("Fail() error = %v", err)
 		}
 	}
@@ -364,26 +364,26 @@ func failAgain(f *fixture, permanent bool, maxErrors int) worker.Item[Msg] {
 }
 
 func failTwice(f *fixture) {
-	if got := failAgain(f, false, 5); got.Status != worker.StatusRunning || got.Failures != 1 {
+	if got := failAgain(f, false, 5); got.Status != job.StatusRunning || got.Failures != 1 {
 		f.t.Errorf("item = %s with %d failures, want running with 1", got.Status, got.Failures)
 	}
 }
 
 func failPermanentTwice(f *fixture) {
-	if got := failAgain(f, true, 5); got.Status != worker.StatusFailed || got.Failures != 1 {
+	if got := failAgain(f, true, 5); got.Status != job.StatusFailed || got.Failures != 1 {
 		f.t.Errorf("item = %s with %d failures, want failed with 1", got.Status, got.Failures)
 	}
 }
 
 func failAtLimitTwice(f *fixture) {
-	if got := failAgain(f, false, 1); got.Status != worker.StatusFailed || got.Failures != 1 {
+	if got := failAgain(f, false, 1); got.Status != job.StatusFailed || got.Failures != 1 {
 		f.t.Errorf("item = %s with %d failures, want failed with 1", got.Status, got.Failures)
 	}
 }
 
 func releaseFinalizing(f *fixture) {
 	it := f.take(NewMsg(), t0)
-	c := worker.ClaimOf(it)
+	c := job.ClaimOf(it)
 	if err := f.store.Finalize(f.t.Context(), c, lease, t0); err != nil {
 		f.t.Fatalf("Finalize() error = %v", err)
 	}
@@ -414,25 +414,25 @@ func finalizingFailAndRetake(f *fixture) {
 	m := NewMsg()
 	it := f.take(m, t0)
 	at := t0.Add(time.Minute)
-	if err := f.store.Finalize(t.Context(), worker.ClaimOf(it), lease, at); err != nil {
+	if err := f.store.Finalize(t.Context(), job.ClaimOf(it), lease, at); err != nil {
 		t.Fatalf("Finalize() error = %v", err)
 	}
-	got, err := f.store.Fail(t.Context(), worker.ClaimOf(it), "can't put", false, worker.DefaultMaxErrors, at)
-	if err != nil || got.Status != worker.StatusFinalizing || got.Failures != 1 {
+	got, err := f.store.Fail(t.Context(), job.ClaimOf(it), "can't put", false, job.DefaultMaxErrors, at)
+	if err != nil || got.Status != job.StatusFinalizing || got.Failures != 1 {
 		t.Fatalf("Fail() while finalizing = %+v, %v", got, err)
 	}
-	retaken, err := f.store.Retake(t.Context(), got, false, worker.DefaultMaxErrors, lease, at.Add(time.Second))
+	retaken, err := f.store.Retake(t.Context(), got, false, job.DefaultMaxErrors, lease, at.Add(time.Second))
 	if err != nil {
 		t.Fatalf("Retake() error = %v", err)
 	}
-	if retaken.Status != worker.StatusRunning || retaken.Attempt != 2 || retaken.Failures != 1 {
+	if retaken.Status != job.StatusRunning || retaken.Attempt != 2 || retaken.Failures != 1 {
 		t.Errorf("retaken item = %+v", retaken)
 	}
-	if err = f.store.Finalize(t.Context(), worker.ClaimOf(retaken), lease, at.Add(time.Minute)); err != nil {
+	if err = f.store.Finalize(t.Context(), job.ClaimOf(retaken), lease, at.Add(time.Minute)); err != nil {
 		t.Fatalf("Finalize() after retake error = %v", err)
 	}
-	got, err = f.store.Fail(t.Context(), worker.ClaimOf(retaken), "unreadable", true, worker.DefaultMaxErrors, at.Add(time.Minute))
-	if err != nil || got.Status != worker.StatusFailed || got.Failures != 2 {
+	got, err = f.store.Fail(t.Context(), job.ClaimOf(retaken), "unreadable", true, job.DefaultMaxErrors, at.Add(time.Minute))
+	if err != nil || got.Status != job.StatusFailed || got.Failures != 2 {
 		t.Errorf("permanent failure while finalizing = %+v, %v", got, err)
 	}
 }
@@ -442,24 +442,24 @@ func retakeExpiredFinalizing(f *fixture) {
 	t := f.t
 	m := NewMsg()
 	it := f.take(m, t0)
-	if err := f.store.Finalize(t.Context(), worker.ClaimOf(it), lease, t0); err != nil {
+	if err := f.store.Finalize(t.Context(), job.ClaimOf(it), lease, t0); err != nil {
 		t.Fatalf("Finalize() error = %v", err)
 	}
 	after := t0.Add(lease + time.Second)
 	if _, err := f.store.Retake(t.Context(), f.get(m), true, 1, lease, after); err != nil {
 		t.Fatalf("Retake() with limit 1 error = %v", err)
 	}
-	if got := f.get(m); got.Status != worker.StatusFailed || got.Failures != 1 {
+	if got := f.get(m); got.Status != job.StatusFailed || got.Failures != 1 {
 		t.Errorf("item at the limit = %+v", got)
 	}
 
 	other := NewMsg()
 	it = f.take(other, t0)
-	if err := f.store.Finalize(t.Context(), worker.ClaimOf(it), lease, t0); err != nil {
+	if err := f.store.Finalize(t.Context(), job.ClaimOf(it), lease, t0); err != nil {
 		t.Fatalf("Finalize() error = %v", err)
 	}
-	got, err := f.store.Retake(t.Context(), f.get(other), true, worker.DefaultMaxErrors, lease, after)
-	if err != nil || got.Status != worker.StatusRunning || got.Attempt != 2 || got.Failures != 1 {
+	got, err := f.store.Retake(t.Context(), f.get(other), true, job.DefaultMaxErrors, lease, after)
+	if err != nil || got.Status != job.StatusRunning || got.Attempt != 2 || got.Failures != 1 {
 		t.Errorf("retaken item = %+v, %v", got, err)
 	}
 }
@@ -474,10 +474,10 @@ func release(f *fixture) {
 		t.Fatalf("Release() error = %v", err)
 	}
 	got := f.get(m)
-	if got.ReleasedAttempt != 1 || got.Failures != 0 || !got.LeaseUntil.Equal(at) || got.Status != worker.StatusRunning {
+	if got.ReleasedAttempt != 1 || got.Failures != 0 || !got.LeaseUntil.Equal(at) || got.Status != job.StatusRunning {
 		t.Errorf("item = %+v", got)
 	}
-	if _, err := f.store.Retake(t.Context(), got, false, worker.DefaultMaxErrors, lease, at.Add(time.Second)); err != nil {
+	if _, err := f.store.Retake(t.Context(), got, false, job.DefaultMaxErrors, lease, at.Add(time.Second)); err != nil {
 		t.Errorf("Retake() after release error = %v", err)
 	}
 }
@@ -491,23 +491,23 @@ func finalizeAndFinish(f *fixture) {
 	if err := f.store.Finalize(t.Context(), claim(m, 1), lease, at); err != nil {
 		t.Fatalf("Finalize() error = %v", err)
 	}
-	if err := f.store.Finalize(t.Context(), claim(m, 1), lease, at); !errors.Is(err, worker.ErrConflict) {
+	if err := f.store.Finalize(t.Context(), claim(m, 1), lease, at); !errors.Is(err, job.ErrConflict) {
 		t.Errorf("second Finalize() error = %v, want ErrConflict", err)
 	}
-	if _, err := f.store.Checkpoint(t.Context(), claim(m, 1), worker.Progress{}, lease, at); !errors.Is(err, worker.ErrConflict) {
+	if _, err := f.store.Checkpoint(t.Context(), claim(m, 1), job.Progress{}, lease, at); !errors.Is(err, job.ErrConflict) {
 		t.Errorf("Checkpoint() while finalizing error = %v, want ErrConflict", err)
 	}
-	if got := f.get(m); got.Status != worker.StatusFinalizing || !got.LeaseUntil.Equal(at.Add(lease)) {
+	if got := f.get(m); got.Status != job.StatusFinalizing || !got.LeaseUntil.Equal(at.Add(lease)) {
 		t.Errorf("finalizing item = %+v", got)
 	}
 	done := at.Add(time.Minute)
 	if err := f.store.Finish(t.Context(), claim(m, 1), "result-1", done); err != nil {
 		t.Fatalf("Finish() error = %v", err)
 	}
-	if got := f.get(m); got.Status != worker.StatusSucceeded || got.Result != "result-1" || !got.FinishedAt.Equal(done) {
+	if got := f.get(m); got.Status != job.StatusSucceeded || got.Result != "result-1" || !got.FinishedAt.Equal(done) {
 		t.Errorf("terminal item = %+v", got)
 	}
-	if err := f.store.Finish(t.Context(), claim(m, 1), "", done); !errors.Is(err, worker.ErrConflict) {
+	if err := f.store.Finish(t.Context(), claim(m, 1), "", done); !errors.Is(err, job.ErrConflict) {
 		t.Errorf("Finish() after the end error = %v, want ErrConflict", err)
 	}
 }
@@ -523,20 +523,20 @@ func cancelBeforeTake(f *fixture) {
 	t := f.t
 	m := NewMsg()
 	st, err := f.store.Cancel(t.Context(), m.Tenant, m.ID, t0)
-	if err != nil || st != worker.StatusCanceled {
+	if err != nil || st != job.StatusCanceled {
 		t.Fatalf("Cancel() before the take = %s, %v", st, err)
 	}
-	if _, err := f.store.Take(t.Context(), service, m, lease, t0); !errors.Is(err, worker.ErrExists) {
+	if _, err := f.store.Take(t.Context(), service, m, lease, t0); !errors.Is(err, job.ErrExists) {
 		t.Errorf("Take() after cancel error = %v, want ErrExists", err)
 	}
 	got := f.get(m)
-	if got.Status != worker.StatusCanceled || got.Attempt != 0 || got.Message.Kind != "" || !got.FinishedAt.Equal(t0) {
+	if got.Status != job.StatusCanceled || got.Attempt != 0 || got.Message.Kind != "" || !got.FinishedAt.Equal(t0) {
 		t.Errorf("canceled item = %+v", got)
 	}
 	if ref := got.Message.JobRef(); ref.Partition != m.Tenant || ref.ID != m.ID {
 		t.Errorf("canceled item key = %q, %q, want %q, %q", ref.Partition, ref.ID, m.Tenant, m.ID)
 	}
-	if st, err := f.store.Cancel(t.Context(), m.Tenant, m.ID, t0); err != nil || st != worker.StatusCanceled {
+	if st, err := f.store.Cancel(t.Context(), m.Tenant, m.ID, t0); err != nil || st != job.StatusCanceled {
 		t.Errorf("second Cancel() = %s, %v", st, err)
 	}
 }
@@ -546,16 +546,16 @@ func cancelWhileRunning(f *fixture) {
 	t := f.t
 	m := NewMsg()
 	f.take(m, t0)
-	if st, err := f.store.Cancel(t.Context(), m.Tenant, m.ID, t0); err != nil || st != worker.StatusCanceling {
+	if st, err := f.store.Cancel(t.Context(), m.Tenant, m.ID, t0); err != nil || st != job.StatusCanceling {
 		t.Fatalf("Cancel() while running = %s, %v", st, err)
 	}
-	if st, err := f.store.Checkpoint(t.Context(), claim(m, 1), worker.Progress{Total: 10, Succeeded: 5}, lease, t0); err != nil || st != worker.StatusCanceling {
+	if st, err := f.store.Checkpoint(t.Context(), claim(m, 1), job.Progress{Total: 10, Succeeded: 5}, lease, t0); err != nil || st != job.StatusCanceling {
 		t.Fatalf("Checkpoint() while canceling = %s, %v", st, err)
 	}
 	if err := f.store.MarkCanceled(t.Context(), claim(m, 1), t0.Add(time.Second)); err != nil {
 		t.Fatalf("MarkCanceled() error = %v", err)
 	}
-	if got := f.get(m); got.Status != worker.StatusCanceled || got.Progress.Succeeded != 5 {
+	if got := f.get(m); got.Status != job.StatusCanceled || got.Progress.Succeeded != 5 {
 		t.Errorf("item ended at a checkpoint = %+v", got)
 	}
 }
@@ -564,7 +564,7 @@ func cancelWhileRunning(f *fixture) {
 func cancellationKeepsLease(f *fixture) {
 	t := f.t
 	for name, tc := range map[string]struct {
-		write func(ctx context.Context, c worker.Claim, now time.Time) error
+		write func(ctx context.Context, c job.Claim, now time.Time) error
 		at    time.Time
 	}{
 		"MarkCanceled":  {f.store.MarkCanceled, t0.Add(time.Second)},
@@ -593,13 +593,13 @@ func cancelAfterLease(f *fixture) {
 		t.Fatal(err)
 	}
 	seen := f.get(m)
-	if err := f.store.CancelExpired(t.Context(), worker.ClaimOf(seen), t0.Add(time.Minute)); !errors.Is(err, worker.ErrConflict) {
+	if err := f.store.CancelExpired(t.Context(), job.ClaimOf(seen), t0.Add(time.Minute)); !errors.Is(err, job.ErrConflict) {
 		t.Errorf("CancelExpired() under lease error = %v, want ErrConflict", err)
 	}
-	if err := f.store.CancelExpired(t.Context(), worker.ClaimOf(seen), t0.Add(lease+time.Second)); err != nil {
+	if err := f.store.CancelExpired(t.Context(), job.ClaimOf(seen), t0.Add(lease+time.Second)); err != nil {
 		t.Fatalf("CancelExpired() error = %v", err)
 	}
-	if got := f.get(m); got.Status != worker.StatusCanceled || got.Attempt != it.Attempt {
+	if got := f.get(m); got.Status != job.StatusCanceled || got.Attempt != it.Attempt {
 		t.Errorf("item after the lease = %+v", got)
 	}
 }
@@ -609,7 +609,7 @@ var badKeys = [][2]string{{"TENANT#t-1", ""}, {"TENANT#t-1", "a#JOB#b"}, {"", "j
 func cancelRejects(f *fixture) {
 	t := f.t
 	for _, c := range badKeys {
-		if _, err := f.store.Cancel(t.Context(), c[0], c[1], t0); !errors.Is(err, worker.ErrInvalid) {
+		if _, err := f.store.Cancel(t.Context(), c[0], c[1], t0); !errors.Is(err, job.ErrInvalid) {
 			t.Errorf("Cancel(%q, %q) error = %v, want ErrInvalid", c[0], c[1], err)
 		}
 	}
@@ -619,7 +619,7 @@ func takeRejects(f *fixture) {
 	t := f.t
 	for _, c := range badKeys {
 		m := Msg{ID: c[1], Kind: "import", Tenant: c[0], Actor: "user-1"}
-		if _, err := f.store.Take(t.Context(), service, m, lease, t0); !errors.Is(err, worker.ErrInvalid) {
+		if _, err := f.store.Take(t.Context(), service, m, lease, t0); !errors.Is(err, job.ErrInvalid) {
 			t.Errorf("Take(%q, %q) error = %v, want ErrInvalid", c[0], c[1], err)
 		}
 	}
@@ -628,10 +628,10 @@ func takeRejects(f *fixture) {
 func missing(f *fixture) {
 	t := f.t
 	m := NewMsg()
-	if _, err := f.store.Get(t.Context(), m.Tenant, m.ID); !errors.Is(err, worker.ErrNotFound) {
+	if _, err := f.store.Get(t.Context(), m.Tenant, m.ID); !errors.Is(err, job.ErrNotFound) {
 		t.Errorf("Get() error = %v, want ErrNotFound", err)
 	}
-	if err := f.store.Finalize(t.Context(), claim(m, 1), lease, t0); !errors.Is(err, worker.ErrNotFound) {
+	if err := f.store.Finalize(t.Context(), claim(m, 1), lease, t0); !errors.Is(err, job.ErrNotFound) {
 		t.Errorf("Finalize() error = %v, want ErrNotFound", err)
 	}
 }
@@ -646,7 +646,7 @@ func (f *fixture) failAs(svc string, at time.Time) Msg {
 	if err != nil {
 		f.t.Fatalf("Take() error = %v", err)
 	}
-	if _, err := f.store.Fail(f.t.Context(), worker.ClaimOf(it), "broken", true, worker.DefaultMaxErrors, at); err != nil {
+	if _, err := f.store.Fail(f.t.Context(), job.ClaimOf(it), "broken", true, job.DefaultMaxErrors, at); err != nil {
 		f.t.Fatalf("Fail() error = %v", err)
 	}
 	return m
@@ -659,7 +659,7 @@ func (f *fixture) failed(svc string, since time.Time) []string {
 		if err != nil {
 			f.t.Fatalf("Failed() error = %v", err)
 		}
-		if it.Status != worker.StatusFailed || it.Service != svc {
+		if it.Status != job.StatusFailed || it.Service != svc {
 			f.t.Errorf("Failed() yielded %+v, want a failed job of %s", it, svc)
 		}
 		ids = append(ids, it.Message.ID)
@@ -677,7 +677,7 @@ func failedListsEveryWay(f *fixture) {
 	if err != nil {
 		t.Fatalf("Take() error = %v", err)
 	}
-	if _, err = f.store.Fail(t.Context(), worker.ClaimOf(it), "broken", false, 1, t0.Add(2*time.Minute)); err != nil {
+	if _, err = f.store.Fail(t.Context(), job.ClaimOf(it), "broken", false, 1, t0.Add(2*time.Minute)); err != nil {
 		t.Fatalf("Fail() at the limit error = %v", err)
 	}
 
@@ -742,10 +742,10 @@ func failedOnlyFailed(f *fixture) {
 	if err != nil {
 		t.Fatalf("Take() error = %v", err)
 	}
-	if err := f.store.Finalize(t.Context(), worker.ClaimOf(it), lease, t0); err != nil {
+	if err := f.store.Finalize(t.Context(), job.ClaimOf(it), lease, t0); err != nil {
 		t.Fatalf("Finalize() error = %v", err)
 	}
-	if err := f.store.Finish(t.Context(), worker.ClaimOf(it), "ok", t0.Add(time.Minute)); err != nil {
+	if err := f.store.Finish(t.Context(), job.ClaimOf(it), "ok", t0.Add(time.Minute)); err != nil {
 		t.Fatalf("Finish() error = %v", err)
 	}
 

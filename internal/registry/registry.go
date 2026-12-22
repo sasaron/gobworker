@@ -1,4 +1,6 @@
-package worker
+// Package registry holds the job kinds, event subscriptions and scheduled tasks of a service, and
+// checks which queue handles each of them.
+package registry
 
 import (
 	"context"
@@ -7,32 +9,37 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+
+	"github.com/sasaron/gobworker/internal/job"
 )
 
-// subscriber handles one event; Subscribe documents its contract.
-type subscriber = func(ctx context.Context, value any) (requeueAfter time.Duration, err error)
+// Subscriber handles one event; Subscribe documents its contract.
+type Subscriber = func(ctx context.Context, value any) (requeueAfter time.Duration, err error)
 
 // Registry holds the job kinds, subscriptions and scheduled tasks of one service, as registered.
 // Run fills zero fields from Deps.Options. Finish registering before New: New routes the job kinds
 // and Run copies them and the scheduled tasks, while the loop reads the subscriptions as it runs. Registration is not safe
 // for concurrent use.
-type Registry[M Message] struct {
-	jobs           map[string]Spec[M]
-	exact          map[string]subscriber
-	prefixes       map[string]subscriber
-	periods        map[string]Period
+type Registry[M job.Message] struct {
+	//declscope:shared
+	jobs     map[string]job.Spec[M]
+	exact    map[string]Subscriber
+	prefixes map[string]Subscriber
+	//declscope:shared
+	periods        map[string]job.Period
 	scheduledFuncs map[string]scheduledFunc
-	scheduledJobs  map[string]scheduledJobs[M]
+	//declscope:shared
+	scheduledJobs map[string]scheduledJobs[M]
 }
 
-// NewRegistry takes the periods of the service's scheduled tasks; the scheduler process computes
+// New takes the periods of the service's scheduled tasks; the scheduler process computes
 // scheduled times from the same list.
-func NewRegistry[M Message](periods ...Period) *Registry[M] {
+func New[M job.Message](periods ...job.Period) *Registry[M] {
 	r := &Registry[M]{
-		jobs:           map[string]Spec[M]{},
-		exact:          map[string]subscriber{},
-		prefixes:       map[string]subscriber{},
-		periods:        map[string]Period{},
+		jobs:           map[string]job.Spec[M]{},
+		exact:          map[string]Subscriber{},
+		prefixes:       map[string]Subscriber{},
+		periods:        map[string]job.Period{},
 		scheduledFuncs: map[string]scheduledFunc{},
 		scheduledJobs:  map[string]scheduledJobs[M]{},
 	}
@@ -44,14 +51,14 @@ func NewRegistry[M Message](periods ...Period) *Registry[M] {
 
 // AddJob keeps s as given and returns the errors the checks of s alone find. Checks that need Options or
 // the drivers are left to New and Run.
-func (r *Registry[M]) AddJob(kind string, s Spec[M]) error {
+func (r *Registry[M]) AddJob(kind string, s job.Spec[M]) error {
 	if kind == "" {
 		return errors.New("gobworker: empty job kind")
 	}
 	if _, ok := r.jobs[kind]; ok {
 		return fmt.Errorf("gobworker: job kind %s registered twice", kind)
 	}
-	if err := s.validate(); err != nil {
+	if err := job.CheckSpec(s); err != nil {
 		return fmt.Errorf("gobworker: job kind %s: %w", kind, err)
 	}
 	r.jobs[kind] = s
@@ -59,7 +66,7 @@ func (r *Registry[M]) AddJob(kind string, s Spec[M]) error {
 }
 
 // Spec returns the Spec of kind as registered, before Run fills its zero fields.
-func (r *Registry[M]) Spec(kind string) (Spec[M], bool) {
+func (r *Registry[M]) Spec(kind string) (job.Spec[M], bool) {
 	s, ok := r.jobs[kind]
 	return s, ok
 }
@@ -111,7 +118,8 @@ func (r *Registry[M]) Subscribed(key string) bool {
 	return ok
 }
 
-func (r *Registry[M]) subscriber(key string) (subscriber, bool) {
+//declscope:shared
+func (r *Registry[M]) subscriber(key string) (Subscriber, bool) {
 	if fn, ok := r.exact[key]; ok {
 		return fn, true
 	}
@@ -162,7 +170,7 @@ func (r *Registry[M]) checkSchedule(name string) error {
 	if !ok {
 		return fmt.Errorf("gobworker: schedule %s is not in the list", name)
 	}
-	if err := p.validate(); err != nil {
+	if err := job.CheckPeriod(p); err != nil {
 		return fmt.Errorf("gobworker: schedule %s: %w", name, err)
 	}
 	_, short := r.scheduledFuncs[name]
@@ -191,18 +199,10 @@ func (r *Registry[M]) Validate() error {
 // ErrInvalid for a body the loop would count and delete, which the caller does in its place.
 // Without requeueing, a requeueAfter is returned as an error for redelivery, and so is a body that
 // is not an event.
-func (r *Registry[M]) HandleEvent(ctx context.Context, c Codec[M], body []byte) error {
-	env, err := c.Decode(body)
-	switch {
-	case errors.Is(err, ErrInvalid):
-		return fmt.Errorf("gobworker: invalid event: %w", err)
-	case err != nil:
-		return fmt.Errorf("gobworker: unreadable event: %w", err)
-	case env.Kind == DropEnvelope:
-		return nil
-	}
-	if env.Kind != EventEnvelope {
-		return fmt.Errorf("gobworker: message %s is not an event", env.ID)
+func (r *Registry[M]) HandleEvent(ctx context.Context, c job.Codec[M], body []byte) error {
+	env, ok, err := job.DecodeEvent(c, body)
+	if err != nil || !ok {
+		return err
 	}
 	fn, ok := r.subscriber(env.Key)
 	if !ok {
@@ -220,17 +220,19 @@ func (r *Registry[M]) HandleEvent(ctx context.Context, c Codec[M], body []byte) 
 
 // loopJobs returns the given job kinds of r filled from opts, plus one trigger kind per given
 // scheduled task.
-func (r *Registry[M]) loopJobs(kinds map[string]Spec[M], periods map[string]Period, opts Options, service string, dispatch func(ctx context.Context, m M) error, rc RunCodec[M], logger *slog.Logger) (map[string]Spec[M], error) {
+//
+//declscope:shared
+func (r *Registry[M]) loopJobs(kinds map[string]job.Spec[M], periods map[string]job.Period, opts job.Options, service string, dispatch func(ctx context.Context, m M) error, rc job.RunCodec[M], logger *slog.Logger) (map[string]job.Spec[M], error) {
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
 	if len(periods) > 0 && rc == nil {
 		return nil, errors.New("gobworker: scheduled tasks need a RunCodec")
 	}
-	jobs := make(map[string]Spec[M], len(kinds)+len(periods))
+	jobs := make(map[string]job.Spec[M], len(kinds)+len(periods))
 	for kind, s := range kinds {
-		s = s.withDefaults(opts)
-		if err := s.validate(); err != nil {
+		s = job.FillSpec(s, opts)
+		if err := job.CheckSpec(s); err != nil {
 			return nil, fmt.Errorf("gobworker: job kind %s: %w", kind, err)
 		}
 		jobs[kind] = s
@@ -249,52 +251,52 @@ func (r *Registry[M]) loopJobs(kinds map[string]Spec[M], periods map[string]Peri
 	return jobs, nil
 }
 
-// call runs fn under a deadline: the trigger handler's context has none.
-func call(ctx context.Context, timeout time.Duration, fn func(context.Context) error) error {
+// CallWithin runs fn under a deadline: the trigger handler's context has none.
+func CallWithin(ctx context.Context, timeout time.Duration, fn func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return fn(ctx)
 }
 
-// retryEvery is the shortest period whose failed runs are retried like other jobs; a daily run's
+// Retried reports whether a failed run of p is retried like other jobs. Only a daily run is, since its
 // next chance is a day away.
-const retryEvery = 24 * time.Hour
+func Retried(p job.Period) bool { return p.Every >= 24*time.Hour }
 
 // triggerSpec runs a scheduled task at the time in its trigger message and finishes the item.
 // Short tasks don't watch the stop signal, so they are protected for the longer of the period and
 // the timeout; a run must still end within its lease. Failures of shorter periods fail at once and
 // leave the work to the next run.
-func triggerSpec[M Message](p Period, s scheduledFunc, o Options, rc RunCodec[M], logger *slog.Logger) Spec[M] {
+func triggerSpec[M job.Message](p job.Period, s scheduledFunc, o job.Options, rc job.RunCodec[M], logger *slog.Logger) job.Spec[M] {
 	protect := max(p.Every, o.Timeout)
 	lease := s.Lease
 	if lease == 0 {
 		lease = o.Lease
 	}
-	return Spec[M]{
+	return job.Spec[M]{
 		Protect: protect, Timeout: protect, Lease: lease, MaxErrors: o.MaxErrors, Backoff: o.Backoff,
-		Handler: func(ctx context.Context, t *Task[M]) error {
+		Handler: func(ctx context.Context, t *job.Task[M]) error {
 			v, err := rc.ScheduledAt(t.Message)
 			if err != nil {
-				return Permanent(fmt.Errorf("%w: schedule %s: %w", ErrInvalid, p.Name, err))
+				return job.Permanent(fmt.Errorf("%w: schedule %s: %w", job.ErrInvalid, p.Name, err))
 			}
-			at, err := o.parse(p, v)
+			at, err := job.ParseTime(o, p, v)
 			if err != nil {
-				return Permanent(err)
+				return job.Permanent(err)
 			}
 			if herr := s.Handler(ctx, at); herr != nil {
-				err := fmt.Errorf("gobworker: schedule %s (%s): %w", p.Name, o.format(at), herr)
-				if p.Every >= retryEvery {
+				err := fmt.Errorf("gobworker: schedule %s (%s): %w", p.Name, job.FormatTime(o, at), herr)
+				if Retried(p) {
 					return err
 				}
-				return Permanent(err)
+				return job.Permanent(err)
 			}
-			if err := call(ctx, o.CallTimeout, t.Finalize); err != nil {
+			if err := CallWithin(ctx, o.CallTimeout, t.Finalize); err != nil {
 				return err
 			}
-			if err := call(ctx, o.CallTimeout, func(ctx context.Context) error { return t.Finish(ctx, "") }); err != nil {
+			if err := CallWithin(ctx, o.CallTimeout, func(ctx context.Context) error { return t.Finish(ctx, "") }); err != nil {
 				return err
 			}
-			logger.InfoContext(ctx, "finished scheduled task", "schedule", p.Name, "scheduled_at", o.format(at))
+			logger.InfoContext(ctx, "finished scheduled task", "schedule", p.Name, "scheduled_at", job.FormatTime(o, at))
 			return nil
 		},
 	}

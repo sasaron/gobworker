@@ -9,14 +9,16 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/sasaron/gobworker/internal/job"
 	"github.com/sasaron/gobworker/internal/memqueue"
+	"github.com/sasaron/gobworker/internal/registry"
 	"github.com/sasaron/gobworker/internal/worker"
 )
 
 // threeQueues has the fixture's registry read from three queues, each with its own concurrency.
-func threeQueues(f *fixture) []worker.QueueConfig[msg] {
-	regs := []*worker.Registry[msg]{f.reg}
-	return []worker.QueueConfig[msg]{
+func threeQueues(f *fixture) []registry.QueueConfig[msg] {
+	regs := []*registry.Registry[msg]{f.reg}
+	return []registry.QueueConfig[msg]{
 		{Name: "imports", Concurrency: 1, Registries: regs},
 		{Name: "reports", Concurrency: 2, Registries: regs},
 		{Name: "events", Concurrency: 3, Registries: regs},
@@ -28,7 +30,7 @@ func TestRun_ThreeQueues_OpensEachWithItsConcurrency(t *testing.T) {
 	f := newFixture(t)
 	f.deps.Queues = threeQueues(f)
 	var opened []string
-	f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) {
+	f.deps.OpenQueue = func(_ context.Context, name string) (job.Queue, error) {
 		opened = append(opened, name)
 		return f.queue, nil
 	}
@@ -69,7 +71,7 @@ func TestOnce_SeveralQueues_Refused(t *testing.T) {
 // A queue's events go to whichever of its registries subscribes to the key.
 func TestLoop_EventOfSecondRegistry_Handled(t *testing.T) {
 	f := newFixture(t, eventBody(t, "item.created", "a"))
-	second := worker.NewRegistry[msg]()
+	second := registry.New[msg]()
 	var got []string
 	if err := second.Subscribe("item.created", func(_ context.Context, v any) (time.Duration, error) {
 		_, s, err := itemName(v)
@@ -88,72 +90,75 @@ func TestLoop_EventOfSecondRegistry_Handled(t *testing.T) {
 	}
 }
 
+//declscope:shared
 func handled(context.Context, any) (time.Duration, error) { return 0, nil }
 
 // clashing returns two registries given the same registration.
-func clashing(t *testing.T, register func(*worker.Registry[msg]) error, periods ...worker.Period) []*worker.Registry[msg] {
+//
+//declscope:shared
+func clashing(t *testing.T, register func(*registry.Registry[msg]) error, periods ...job.Period) []*registry.Registry[msg] {
 	t.Helper()
-	a, b := worker.NewRegistry[msg](periods...), worker.NewRegistry[msg](periods...)
-	for _, r := range []*worker.Registry[msg]{a, b} {
+	a, b := registry.New[msg](periods...), registry.New[msg](periods...)
+	for _, r := range []*registry.Registry[msg]{a, b} {
 		if err := register(r); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return []*worker.Registry[msg]{a, b}
+	return []*registry.Registry[msg]{a, b}
 }
 
 // Validate rejects a configuration that names no queue, names one twice, or gives a queue a
 // negative concurrency or registries that could both take one message.
 func TestConfig_Validate_Rejects(t *testing.T) {
-	one := []*worker.Registry[msg]{worker.NewRegistry[msg]()}
-	hourly := worker.Period{Name: "hourly", Every: time.Hour}
+	one := []*registry.Registry[msg]{registry.New[msg]()}
+	hourly := job.Period{Name: "hourly", Every: time.Hour}
 	for _, tc := range []struct {
 		name   string
-		queues func(t *testing.T) []worker.QueueConfig[msg]
+		queues func(t *testing.T) []registry.QueueConfig[msg]
 		want   string
 	}{
-		{"no queues", func(*testing.T) []worker.QueueConfig[msg] { return nil }, "gobworker: no queues configured"},
-		{"no name", func(*testing.T) []worker.QueueConfig[msg] {
-			return []worker.QueueConfig[msg]{{Registries: one}}
+		{"no queues", func(*testing.T) []registry.QueueConfig[msg] { return nil }, "gobworker: no queues configured"},
+		{"no name", func(*testing.T) []registry.QueueConfig[msg] {
+			return []registry.QueueConfig[msg]{{Registries: one}}
 		}, "gobworker: queue with no name"},
-		{"repeated name", func(*testing.T) []worker.QueueConfig[msg] {
-			return []worker.QueueConfig[msg]{{Name: "jobs", Registries: one}, {Name: "jobs", Registries: one}}
+		{"repeated name", func(*testing.T) []registry.QueueConfig[msg] {
+			return []registry.QueueConfig[msg]{{Name: "jobs", Registries: one}, {Name: "jobs", Registries: one}}
 		}, "gobworker: queue jobs configured twice"},
-		{"negative concurrency", func(*testing.T) []worker.QueueConfig[msg] {
-			return []worker.QueueConfig[msg]{{Name: "jobs", Concurrency: -1, Registries: one}}
+		{"negative concurrency", func(*testing.T) []registry.QueueConfig[msg] {
+			return []registry.QueueConfig[msg]{{Name: "jobs", Concurrency: -1, Registries: one}}
 		}, "gobworker: queue jobs: concurrency -1 is negative"},
-		{"no registry", func(*testing.T) []worker.QueueConfig[msg] {
-			return []worker.QueueConfig[msg]{{Name: "jobs"}}
+		{"no registry", func(*testing.T) []registry.QueueConfig[msg] {
+			return []registry.QueueConfig[msg]{{Name: "jobs"}}
 		}, "gobworker: queue jobs: no registry"},
-		{"nil registry", func(*testing.T) []worker.QueueConfig[msg] {
-			return []worker.QueueConfig[msg]{{Name: "jobs", Registries: []*worker.Registry[msg]{nil}}}
+		{"nil registry", func(*testing.T) []registry.QueueConfig[msg] {
+			return []registry.QueueConfig[msg]{{Name: "jobs", Registries: []*registry.Registry[msg]{nil}}}
 		}, "gobworker: queue jobs: registry 0 is nil"},
-		{"registry listed twice", func(*testing.T) []worker.QueueConfig[msg] {
-			return []worker.QueueConfig[msg]{{Name: "jobs", Registries: []*worker.Registry[msg]{one[0], one[0]}}}
+		{"registry listed twice", func(*testing.T) []registry.QueueConfig[msg] {
+			return []registry.QueueConfig[msg]{{Name: "jobs", Registries: []*registry.Registry[msg]{one[0], one[0]}}}
 		}, "gobworker: queue jobs: registry 1 is listed twice"},
-		{"job kind in two registries", func(t *testing.T) []worker.QueueConfig[msg] {
+		{"job kind in two registries", func(t *testing.T) []registry.QueueConfig[msg] {
 			t.Helper()
-			regs := clashing(t, func(r *worker.Registry[msg]) error {
-				return r.AddJob("import", worker.Spec[msg]{Handler: complete})
+			regs := clashing(t, func(r *registry.Registry[msg]) error {
+				return r.AddJob("import", job.Spec[msg]{Handler: complete})
 			})
-			return []worker.QueueConfig[msg]{{Name: "jobs", Registries: regs}}
+			return []registry.QueueConfig[msg]{{Name: "jobs", Registries: regs}}
 		}, "gobworker: queue jobs: job kind import is in two registries"},
-		{"period in two registries", func(t *testing.T) []worker.QueueConfig[msg] {
+		{"period in two registries", func(t *testing.T) []registry.QueueConfig[msg] {
 			t.Helper()
-			regs := clashing(t, func(*worker.Registry[msg]) error { return nil }, hourly)
-			return []worker.QueueConfig[msg]{{Name: "jobs", Registries: regs}}
+			regs := clashing(t, func(*registry.Registry[msg]) error { return nil }, hourly)
+			return []registry.QueueConfig[msg]{{Name: "jobs", Registries: regs}}
 		}, "gobworker: queue jobs: schedule hourly is in two registries"},
-		{"job kind on two queues", func(t *testing.T) []worker.QueueConfig[msg] {
+		{"job kind on two queues", func(t *testing.T) []registry.QueueConfig[msg] {
 			t.Helper()
-			regs := clashing(t, func(r *worker.Registry[msg]) error {
-				return r.AddJob("import", worker.Spec[msg]{Handler: complete})
+			regs := clashing(t, func(r *registry.Registry[msg]) error {
+				return r.AddJob("import", job.Spec[msg]{Handler: complete})
 			})
-			return []worker.QueueConfig[msg]{{Name: "a", Registries: regs[:1]}, {Name: "b", Registries: regs[1:]}}
+			return []registry.QueueConfig[msg]{{Name: "a", Registries: regs[:1]}, {Name: "b", Registries: regs[1:]}}
 		}, "gobworker: job kind import is on queues a and b"},
-		{"schedule on two queues", func(t *testing.T) []worker.QueueConfig[msg] {
+		{"schedule on two queues", func(t *testing.T) []registry.QueueConfig[msg] {
 			t.Helper()
-			regs := clashing(t, func(*worker.Registry[msg]) error { return nil }, hourly)
-			return []worker.QueueConfig[msg]{{Name: "a", Registries: regs[:1]}, {Name: "b", Registries: regs[1:]}}
+			regs := clashing(t, func(*registry.Registry[msg]) error { return nil }, hourly)
+			return []registry.QueueConfig[msg]{{Name: "a", Registries: regs[:1]}, {Name: "b", Registries: regs[1:]}}
 		}, "gobworker: schedule hourly is on queues a and b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -168,10 +173,10 @@ func TestConfig_Validate_Rejects(t *testing.T) {
 // Registries are checked in order, so a clash between earlier registries is reported before a
 // later nil one.
 func TestConfig_ClashBeforeNilRegistry_ClashReported(t *testing.T) {
-	regs := clashing(t, func(r *worker.Registry[msg]) error {
-		return r.AddJob("import", worker.Spec[msg]{Handler: complete})
+	regs := clashing(t, func(r *registry.Registry[msg]) error {
+		return r.AddJob("import", job.Spec[msg]{Handler: complete})
 	})
-	queues := []worker.QueueConfig[msg]{{Name: "jobs", Registries: append(regs, nil)}}
+	queues := []registry.QueueConfig[msg]{{Name: "jobs", Registries: append(regs, nil)}}
 	err := worker.ValidateQueues(queues)
 	want := "gobworker: queue jobs: job kind import is in two registries"
 	if err == nil || err.Error() != want {
@@ -181,8 +186,8 @@ func TestConfig_ClashBeforeNilRegistry_ClashReported(t *testing.T) {
 
 // A registry with only event subscriptions may serve several queues.
 func TestConfig_EventRegistryOnSeveralQueues_Accepted(t *testing.T) {
-	one := []*worker.Registry[msg]{worker.NewRegistry[msg]()}
-	queues := []worker.QueueConfig[msg]{{Name: "a", Registries: one}, {Name: "b", Registries: one}}
+	one := []*registry.Registry[msg]{registry.New[msg]()}
+	queues := []registry.QueueConfig[msg]{{Name: "a", Registries: one}, {Name: "b", Registries: one}}
 	if err := worker.ValidateQueues(queues); err != nil {
 		t.Errorf("Validate() error = %v, want nil", err)
 	}
@@ -211,7 +216,7 @@ func TestNew_NoOpenQueue_Rejected(t *testing.T) {
 // An opener's error is returned with the queue's name.
 func TestRun_OpenQueueFails_Rejected(t *testing.T) {
 	f := newFixture(t)
-	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) { return nil, errBoom }
+	f.deps.OpenQueue = func(context.Context, string) (job.Queue, error) { return nil, errBoom }
 	_, err := build(t.Context(), f.deps)
 	want := "gobworker: can't open queue jobs: boom"
 	if err == nil || err.Error() != want || !errors.Is(err, errBoom) {
@@ -222,7 +227,7 @@ func TestRun_OpenQueueFails_Rejected(t *testing.T) {
 // An opener that returns no queue and no error is refused rather than used.
 func TestRun_OpenQueueReturnsNil_Rejected(t *testing.T) {
 	f := newFixture(t)
-	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) { return nil, nil }
+	f.deps.OpenQueue = func(context.Context, string) (job.Queue, error) { return nil, nil }
 	_, err := build(t.Context(), f.deps)
 	want := "gobworker: can't open queue jobs: OpenQueue returned no queue"
 	if err == nil || err.Error() != want {
@@ -234,9 +239,9 @@ func TestRun_OpenQueueReturnsNil_Rejected(t *testing.T) {
 func TestRun_ReceiveWaitBeyondOneQueue_ErrorNamesThatQueue(t *testing.T) {
 	f := newFixture(t)
 	f.deps.Queues = threeQueues(f)
-	f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) {
+	f.deps.OpenQueue = func(_ context.Context, name string) (job.Queue, error) {
 		if name == "reports" {
-			return memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxReceiveWait: time.Second}}), nil
+			return memqueue.New(memqueue.Options{Limits: job.QueueLimits{MaxReceiveWait: time.Second}}), nil
 		}
 		return f.queue, nil
 	}
@@ -249,12 +254,12 @@ func TestRun_ReceiveWaitBeyondOneQueue_ErrorNamesThatQueue(t *testing.T) {
 
 // A trigger kind of one registry and the same job kind in another can't share a queue.
 func TestNew_TriggerKindInAnotherRegistry_Rejected(t *testing.T) {
-	f := newFixtureWith(t, worker.Options{}, []worker.Period{{Name: "hourly", Every: time.Hour}})
+	f := newFixtureWith(t, job.Options{}, []job.Period{{Name: "hourly", Every: time.Hour}})
 	if err := f.reg.AddScheduledFunc("hourly", 0, func(context.Context, time.Time) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	other := worker.NewRegistry[msg]()
-	if err := other.AddJob("schedule:hourly", worker.Spec[msg]{Handler: complete}); err != nil {
+	other := registry.New[msg]()
+	if err := other.AddJob("schedule:hourly", job.Spec[msg]{Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
 	f.deps.Queues[0].Registries = append(f.deps.Queues[0].Registries, other)
@@ -268,14 +273,14 @@ func TestNew_TriggerKindInAnotherRegistry_Rejected(t *testing.T) {
 // A job whose kind is in a queue's second registry is run by that registry's handler.
 func TestLoop_JobOfSecondRegistry_Handled(t *testing.T) {
 	f := newFixture(t, jobBody(t, message()))
-	second := worker.NewRegistry[msg]()
-	if err := second.AddJob("import", worker.Spec[msg]{Handler: complete}); err != nil {
+	second := registry.New[msg]()
+	if err := second.AddJob("import", job.Spec[msg]{Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
 	f.deps.Queues[0].Registries = append(f.deps.Queues[0].Registries, second)
 	f.once(t.Context(), 1)
-	if got := f.store.item(message()).Status; got != worker.StatusSucceeded {
-		t.Errorf("status = %s, want %s", got, worker.StatusSucceeded)
+	if got := f.store.item(message()).Status; got != job.StatusSucceeded {
+		t.Errorf("status = %s, want %s", got, job.StatusSucceeded)
 	}
 }
 
@@ -289,7 +294,7 @@ func TestLoop_PrefixAndExactKeyInTwoRegistries_BothCalled(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	second := worker.NewRegistry[msg]()
+	second := registry.New[msg]()
 	if err := second.Subscribe("item.created", func(context.Context, any) (time.Duration, error) {
 		got = append(got, "exact")
 		return 0, nil
@@ -304,21 +309,21 @@ func TestLoop_PrefixAndExactKeyInTwoRegistries_BothCalled(t *testing.T) {
 }
 
 func TestConfig_EventKeyInTwoRegistries_Accepted(t *testing.T) {
-	regs := clashing(t, func(r *worker.Registry[msg]) error { return r.Subscribe("item.created", handled) })
-	if err := worker.ValidateQueues([]worker.QueueConfig[msg]{{Name: "jobs", Registries: regs}}); err != nil {
+	regs := clashing(t, func(r *registry.Registry[msg]) error { return r.Subscribe("item.created", handled) })
+	if err := worker.ValidateQueues([]registry.QueueConfig[msg]{{Name: "jobs", Registries: regs}}); err != nil {
 		t.Errorf("Validate() error = %v, want nil", err)
 	}
 }
 
 func TestConfig_OverlappingPrefixesInTwoRegistries_Accepted(t *testing.T) {
-	a, b := worker.NewRegistry[msg](), worker.NewRegistry[msg]()
+	a, b := registry.New[msg](), registry.New[msg]()
 	if err := a.SubscribePrefix("item.", handled); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.SubscribePrefix("item.created", handled); err != nil {
 		t.Fatal(err)
 	}
-	if err := worker.ValidateQueues([]worker.QueueConfig[msg]{{Name: "jobs", Registries: []*worker.Registry[msg]{a, b}}}); err != nil {
+	if err := worker.ValidateQueues([]registry.QueueConfig[msg]{{Name: "jobs", Registries: []*registry.Registry[msg]{a, b}}}); err != nil {
 		t.Errorf("Validate() error = %v, want nil", err)
 	}
 }
@@ -330,9 +335,9 @@ type subscriberFunc = func(context.Context, any) (time.Duration, error)
 func twoSubscribers(t *testing.T, f *fixture, first, second subscriberFunc) *[]string {
 	t.Helper()
 	var called []string
-	other := worker.NewRegistry[msg]()
+	other := registry.New[msg]()
 	for _, s := range []struct {
-		reg  *worker.Registry[msg]
+		reg  *registry.Registry[msg]
 		name string
 		fn   subscriberFunc
 	}{{f.reg, "first", first}, {other, "second", second}} {
@@ -435,7 +440,7 @@ func TestLoop_TwoSubscribersRequeue_LongestWaitUsed(t *testing.T) {
 // The first failure settles the message: an unreadable body keeps it as received.
 func TestLoop_UnreadableThenFailure_VisibilityLeft(t *testing.T) {
 	f := newFixture(t, eventBody(t, "item.created", "a"))
-	twoSubscribers(t, f, func(context.Context, any) (time.Duration, error) { return 0, worker.ErrUnreadable }, boom)
+	twoSubscribers(t, f, func(context.Context, any) (time.Duration, error) { return 0, job.ErrUnreadable }, boom)
 	f.once(t.Context(), 1)
 	if got := f.visibility("m-0"); got != receiveVisibility {
 		t.Errorf("visibility = %v, want 17s", got)
@@ -458,8 +463,8 @@ var (
 )
 
 // missingImportsAndEvents opens the fixture's queue except for imports and events, recording the names asked for.
-func missingImportsAndEvents(f *fixture, opened *[]string) func(context.Context, string) (worker.Queue, error) {
-	return func(_ context.Context, name string) (worker.Queue, error) {
+func missingImportsAndEvents(f *fixture, opened *[]string) func(context.Context, string) (job.Queue, error) {
+	return func(_ context.Context, name string) (job.Queue, error) {
 		*opened = append(*opened, name)
 		switch name {
 		case "imports":
@@ -510,7 +515,7 @@ func TestRun_MissingQueue_RestStillOpened(t *testing.T) {
 func TestRun_MissingQueueWithPercentName_NamedVerbatim(t *testing.T) {
 	f := newFixture(t)
 	f.deps.Queues[0].Name = "jobs-%d"
-	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) { return nil, errNoEvents }
+	f.deps.OpenQueue = func(context.Context, string) (job.Queue, error) { return nil, errNoEvents }
 	_, err := build(t.Context(), f.deps)
 	want := "gobworker: can't open queue jobs-%d: no queue events"
 	if err == nil || err.Error() != want {
@@ -522,10 +527,10 @@ func TestRun_MissingQueueWithPercentName_NamedVerbatim(t *testing.T) {
 func TestRun_MissingQueueAndQueueOverLimits_MissingReported(t *testing.T) {
 	f := newFixture(t)
 	f.deps.Queues = threeQueues(f)
-	f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) {
+	f.deps.OpenQueue = func(_ context.Context, name string) (job.Queue, error) {
 		switch name {
 		case "imports":
-			return memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxReceiveWait: time.Second}}), nil
+			return memqueue.New(memqueue.Options{Limits: job.QueueLimits{MaxReceiveWait: time.Second}}), nil
 		case "events":
 			return nil, errNoEvents
 		}
@@ -544,7 +549,7 @@ func TestRun_ContextCancelled_ReportedAsStop(t *testing.T) {
 	f.deps.Queues = threeQueues(f)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	f.deps.OpenQueue = func(ctx context.Context, _ string) (worker.Queue, error) { return nil, ctx.Err() }
+	f.deps.OpenQueue = func(ctx context.Context, _ string) (job.Queue, error) { return nil, ctx.Err() }
 	_, err := build(ctx, f.deps)
 	want := "gobworker: stopped while opening queues: context canceled"
 	if err == nil || err.Error() != want {
@@ -559,7 +564,7 @@ func TestRun_OpenQueue_EachBoundedByCallTimeout(t *testing.T) {
 		f.deps.Queues = threeQueues(f)
 		f.deps.Options.CallTimeout = 3 * time.Second
 		var left []time.Duration
-		f.deps.OpenQueue = func(ctx context.Context, _ string) (worker.Queue, error) {
+		f.deps.OpenQueue = func(ctx context.Context, _ string) (job.Queue, error) {
 			deadline, _ := ctx.Deadline()
 			left = append(left, time.Until(deadline))
 			<-ctx.Done()
@@ -576,8 +581,8 @@ func TestRun_OpenQueue_EachBoundedByCallTimeout(t *testing.T) {
 
 // A job kind that is the trigger kind of a schedule in its own registry is refused before any I/O.
 func TestNew_TriggerKindInSameRegistry_Rejected(t *testing.T) {
-	f := newFixtureWith(t, worker.Options{}, []worker.Period{{Name: "hourly", Every: time.Hour}})
-	if err := f.reg.AddJob("schedule:hourly", worker.Spec[msg]{Handler: complete}); err != nil {
+	f := newFixtureWith(t, job.Options{}, []job.Period{{Name: "hourly", Every: time.Hour}})
+	if err := f.reg.AddJob("schedule:hourly", job.Spec[msg]{Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
 	_, err := worker.New(f.deps)
@@ -593,7 +598,7 @@ func TestRun_JobKindAddedAfterNew_Rejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = f.reg.AddJob("export", worker.Spec[msg]{Handler: complete}); err != nil {
+	if err = f.reg.AddJob("export", job.Spec[msg]{Handler: complete}); err != nil {
 		t.Fatal(err)
 	}
 	err = worker.Start(t.Context(), l)
@@ -604,12 +609,12 @@ func TestRun_JobKindAddedAfterNew_Rejected(t *testing.T) {
 
 // A long scheduled task registered after New is held to the unit kind check of New.
 func TestRun_UnitKindOnNoQueueAddedAfterNew_Rejected(t *testing.T) {
-	f := newFixtureWith(t, worker.Options{}, []worker.Period{{Name: "hourly", Every: time.Hour}})
+	f := newFixtureWith(t, job.Options{}, []job.Period{{Name: "hourly", Every: time.Hour}})
 	l, err := worker.New(f.deps)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = f.reg.AddScheduledJobs("hourly", "nowhere", func(context.Context, time.Time) ([]worker.Unit[msg], error) { return nil, nil }); err != nil {
+	if err = f.reg.AddScheduledJobs("hourly", "nowhere", func(context.Context, time.Time) ([]registry.Unit[msg], error) { return nil, nil }); err != nil {
 		t.Fatal(err)
 	}
 	err = worker.Start(t.Context(), l)
@@ -622,7 +627,7 @@ func TestRun_UnitKindOnNoQueueAddedAfterNew_Rejected(t *testing.T) {
 func TestRun_QueuesChangedAfterNew_OpensQueuesGivenToNew(t *testing.T) {
 	f := newFixture(t)
 	var opened []string
-	f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) {
+	f.deps.OpenQueue = func(_ context.Context, name string) (job.Queue, error) {
 		opened = append(opened, name)
 		return f.queue, nil
 	}
@@ -645,7 +650,7 @@ func TestRun_StartRetried_OpensOnlyFailedQueues(t *testing.T) {
 	f.deps.Queues = threeQueues(f)
 	var opened []string
 	fail := true
-	f.deps.OpenQueue = func(_ context.Context, name string) (worker.Queue, error) {
+	f.deps.OpenQueue = func(_ context.Context, name string) (job.Queue, error) {
 		opened = append(opened, name)
 		if name == "reports" && fail {
 			fail = false
@@ -672,7 +677,7 @@ const noReceiveLimit = `level=WARN msg="queue reports no receive limit; a kept m
 
 func TestRun_QueueWithoutReceiveLimit_LogsWarning(t *testing.T) {
 	f := newFixture(t)
-	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) {
+	f.deps.OpenQueue = func(context.Context, string) (job.Queue, error) {
 		return memqueue.New(memqueue.Options{}), nil
 	}
 
@@ -697,8 +702,8 @@ func TestRun_QueueWithReceiveLimit_LogsNoWarning(t *testing.T) {
 
 const unknownReceiveLimit = `level=WARN msg="queue's receive limit is unknown; the last receive is not marked, and a queue without a limit is not reported" queue=jobs reason="the policy can't be read"`
 
-func unknownLimit(context.Context, string) (worker.Queue, error) {
-	return memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxReceivesUnknown: "the policy can't be read"}}), nil
+func unknownLimit(context.Context, string) (job.Queue, error) {
+	return memqueue.New(memqueue.Options{Limits: job.QueueLimits{MaxReceivesUnknown: "the policy can't be read"}}), nil
 }
 
 func TestRun_QueueWithUnknownReceiveLimit_LogsWarningWithTheReason(t *testing.T) {
@@ -727,8 +732,8 @@ func TestRun_QueueWithUnknownReceiveLimit_DoesNotLogThatItHasNone(t *testing.T) 
 
 func TestRun_ReceiveLimitKnownAndUnknown_Rejected(t *testing.T) {
 	f := newFixture(t)
-	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) {
-		return memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxReceives: 5, MaxReceivesUnknown: "the policy can't be read"}}), nil
+	f.deps.OpenQueue = func(context.Context, string) (job.Queue, error) {
+		return memqueue.New(memqueue.Options{Limits: job.QueueLimits{MaxReceives: 5, MaxReceivesUnknown: "the policy can't be read"}}), nil
 	}
 
 	_, err := build(t.Context(), f.deps)
@@ -740,8 +745,8 @@ func TestRun_ReceiveLimitKnownAndUnknown_Rejected(t *testing.T) {
 
 func TestRun_NegativeReceiveLimit_Rejected(t *testing.T) {
 	f := newFixture(t)
-	f.deps.OpenQueue = func(context.Context, string) (worker.Queue, error) {
-		return memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxReceives: -1}}), nil
+	f.deps.OpenQueue = func(context.Context, string) (job.Queue, error) {
+		return memqueue.New(memqueue.Options{Limits: job.QueueLimits{MaxReceives: -1}}), nil
 	}
 
 	_, err := build(t.Context(), f.deps)

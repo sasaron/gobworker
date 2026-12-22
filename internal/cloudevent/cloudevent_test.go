@@ -7,12 +7,12 @@ import (
 	"testing"
 
 	"github.com/sasaron/gobworker/internal/cloudevent"
-	"github.com/sasaron/gobworker/internal/worker"
+	"github.com/sasaron/gobworker/internal/job"
 )
 
 type msg struct{}
 
-func (msg) JobRef() worker.Ref { return worker.Ref{} }
+func (msg) JobRef() job.Ref { return job.Ref{} }
 
 func TestEncode_JSONData_StructuredBody(t *testing.T) {
 	got, err := cloudevent.Encode(cloudevent.Event{
@@ -158,8 +158,8 @@ func TestDecode_Event_EnvelopeKeyedByType(t *testing.T) {
 		"data" : {"appinfoA":"abc"}
 	}`))
 
-	want := worker.Envelope[msg]{
-		Kind: worker.EventEnvelope,
+	want := job.Envelope[msg]{
+		Kind: job.EventEnvelope,
 		ID:   "C234-1234-1234",
 		Type: "com.example.someevent",
 		Key:  "com.example.someevent",
@@ -237,7 +237,7 @@ func TestDecode_RequiredAttributeAbsent_Invalid(t *testing.T) {
 		t.Run(want, func(t *testing.T) {
 			_, err := cloudevent.Decode[msg]([]byte(body))
 
-			if !errors.Is(err, worker.ErrInvalid) || err.Error() != want {
+			if !errors.Is(err, job.ErrInvalid) || err.Error() != want {
 				t.Errorf("Decode() error = %v, want %s", err, want)
 			}
 		})
@@ -247,7 +247,7 @@ func TestDecode_RequiredAttributeAbsent_Invalid(t *testing.T) {
 func TestDecode_RequiredAttributeNull_Invalid(t *testing.T) {
 	_, err := cloudevent.Decode[msg]([]byte(`{"specversion":"1.0","id":null,"source":"/orders","type":"t"}`))
 
-	if want := "gobworker: invalid message: CloudEvent has no id"; !errors.Is(err, worker.ErrInvalid) || err.Error() != want {
+	if want := "gobworker: invalid message: CloudEvent has no id"; !errors.Is(err, job.ErrInvalid) || err.Error() != want {
 		t.Errorf("Decode() error = %v, want %s", err, want)
 	}
 }
@@ -255,7 +255,7 @@ func TestDecode_RequiredAttributeNull_Invalid(t *testing.T) {
 func TestDecode_RequiredAttributeEmpty_Invalid(t *testing.T) {
 	_, err := cloudevent.Decode[msg]([]byte(`{"specversion":"1.0","id":"e-1","source":"","type":"t"}`))
 
-	if want := "gobworker: invalid message: CloudEvent has no source"; !errors.Is(err, worker.ErrInvalid) || err.Error() != want {
+	if want := "gobworker: invalid message: CloudEvent has no source"; !errors.Is(err, job.ErrInvalid) || err.Error() != want {
 		t.Errorf("Decode() error = %v, want %s", err, want)
 	}
 }
@@ -269,7 +269,7 @@ func TestDecode_AttributeNotString_Invalid(t *testing.T) {
 		t.Run(want, func(t *testing.T) {
 			_, err := cloudevent.Decode[msg]([]byte(body))
 
-			if !errors.Is(err, worker.ErrInvalid) || err.Error() != want {
+			if !errors.Is(err, job.ErrInvalid) || err.Error() != want {
 				t.Errorf("Decode() error = %v, want %s", err, want)
 			}
 		})
@@ -279,7 +279,7 @@ func TestDecode_AttributeNotString_Invalid(t *testing.T) {
 func TestDecode_AttributeNameInUpperCase_NotRead(t *testing.T) {
 	_, err := cloudevent.Decode[msg]([]byte(`{"specversion":"1.0","ID":"e-1","source":"/orders","type":"t"}`))
 
-	if want := "gobworker: invalid message: CloudEvent has no id"; !errors.Is(err, worker.ErrInvalid) || err.Error() != want {
+	if want := "gobworker: invalid message: CloudEvent has no id"; !errors.Is(err, job.ErrInvalid) || err.Error() != want {
 		t.Errorf("Decode() error = %v, want %s", err, want)
 	}
 }
@@ -287,8 +287,8 @@ func TestDecode_AttributeNameInUpperCase_NotRead(t *testing.T) {
 func TestDecode_InvalidEvent_EnvelopeKeepsIDAndType(t *testing.T) {
 	got, err := cloudevent.Decode[msg]([]byte(`{"specversion":"1.0","id":"e-1","type":"com.example.order.created","data":{}}`))
 
-	want := worker.Envelope[msg]{ID: "e-1", Type: "com.example.order.created"}
-	if !errors.Is(err, worker.ErrInvalid) || !reflect.DeepEqual(got, want) {
+	want := job.Envelope[msg]{ID: "e-1", Type: "com.example.order.created"}
+	if !errors.Is(err, job.ErrInvalid) || !reflect.DeepEqual(got, want) {
 		t.Errorf("Decode() = %+v, %v, want %+v and ErrInvalid", got, err, want)
 	}
 }
@@ -307,7 +307,7 @@ func TestDecode_SNSNotification_Unreadable(t *testing.T) {
 	}`))
 
 	want := "gobworker: unreadable message: body has no CloudEvents specversion"
-	if !errors.Is(err, worker.ErrUnreadable) || errors.Is(err, worker.ErrInvalid) || err.Error() != want {
+	if !errors.Is(err, job.ErrUnreadable) || errors.Is(err, job.ErrInvalid) || err.Error() != want {
 		t.Errorf("Decode() error = %v, want %s", err, want)
 	}
 }
@@ -327,7 +327,7 @@ func TestDecode_NoSpecVersion_Unreadable(t *testing.T) {
 			_, err := cloudevent.Decode[msg]([]byte(body))
 
 			want := "gobworker: unreadable message: body has no CloudEvents specversion"
-			if !errors.Is(err, worker.ErrUnreadable) || errors.Is(err, worker.ErrInvalid) || err.Error() != want {
+			if !errors.Is(err, job.ErrUnreadable) || errors.Is(err, job.ErrInvalid) || err.Error() != want {
 				t.Errorf("Decode() error = %v, want %s", err, want)
 			}
 		})
@@ -347,7 +347,7 @@ func TestDecode_BodyNotJSONObject_Unreadable(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			got, err := cloudevent.Decode[msg]([]byte(body))
 
-			if !errors.Is(err, worker.ErrUnreadable) || errors.Is(err, worker.ErrInvalid) || !reflect.DeepEqual(got, worker.Envelope[msg]{}) {
+			if !errors.Is(err, job.ErrUnreadable) || errors.Is(err, job.ErrInvalid) || !reflect.DeepEqual(got, job.Envelope[msg]{}) {
 				t.Errorf("Decode() = %+v, %v, want an empty envelope and ErrUnreadable", got, err)
 			}
 		})
@@ -358,7 +358,7 @@ func TestDecode_OtherSpecVersion_Unreadable(t *testing.T) {
 	_, err := cloudevent.Decode[msg]([]byte(`{"specversion":"0.3","id":"e-1","source":"/orders","type":"t"}`))
 
 	want := `gobworker: unreadable message: CloudEvents specversion "0.3", not "1.0"`
-	if !errors.Is(err, worker.ErrUnreadable) || err.Error() != want {
+	if !errors.Is(err, job.ErrUnreadable) || err.Error() != want {
 		t.Errorf("Decode() error = %v, want %s", err, want)
 	}
 }
@@ -367,7 +367,7 @@ func TestDecode_BinaryData_Unreadable(t *testing.T) {
 	_, err := cloudevent.Decode[msg]([]byte(`{"specversion":"1.0","id":"e-1","source":"/orders","type":"t","data_base64":"Zm9vYg=="}`))
 
 	want := "gobworker: unreadable message: CloudEvent has binary data (data_base64)"
-	if !errors.Is(err, worker.ErrUnreadable) || err.Error() != want {
+	if !errors.Is(err, job.ErrUnreadable) || err.Error() != want {
 		t.Errorf("Decode() error = %v, want %s", err, want)
 	}
 }
@@ -376,13 +376,13 @@ func TestDecode_DataAndBinaryData_Invalid(t *testing.T) {
 	_, err := cloudevent.Decode[msg]([]byte(`{"specversion":"1.0","id":"e-1","source":"/orders","type":"t","data":1,"data_base64":"Zm9vYg=="}`))
 
 	want := "gobworker: invalid message: CloudEvent has both data and data_base64"
-	if !errors.Is(err, worker.ErrInvalid) || err.Error() != want {
+	if !errors.Is(err, job.ErrInvalid) || err.Error() != want {
 		t.Errorf("Decode() error = %v, want %s", err, want)
 	}
 }
 
 func TestEvent_SourceAndID_IdentifyItForEventKey(t *testing.T) {
-	got, ok, err := worker.EventKey(cloudevent.Event{ID: "order-42-created", Source: "/orders", Type: "com.example.order.created"}, "billing")
+	got, ok, err := job.EventKey(cloudevent.Event{ID: "order-42-created", Source: "/orders", Type: "com.example.order.created"}, "billing")
 
 	if want := "b83485e4efc924495af1e2d973438aae6dce0303553d26a9714fc6184e2dc376"; err != nil || !ok || got != want {
 		t.Errorf("EventKey() = %s, %v, %v, want %s", got, ok, err, want)

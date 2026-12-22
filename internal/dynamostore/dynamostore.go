@@ -19,7 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
-	"github.com/sasaron/gobworker/internal/worker"
+	"github.com/sasaron/gobworker/internal/job"
 )
 
 // API is the part of *dynamodb.Client the driver calls.
@@ -30,21 +30,21 @@ type API interface {
 	Query(context.Context, *dynamodb.QueryInput, ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error)
 }
 
-// Table is a worker.Store on one DynamoDB table. It is safe for concurrent use.
-type Table[M worker.Message] struct {
+// Table is a job.Store on one DynamoDB table. It is safe for concurrent use.
+type Table[M job.Message] struct {
 	api       API
 	name      string
-	codec     worker.ItemCodec[M]
+	codec     job.ItemCodec[M]
 	loc       *time.Location
 	retention time.Duration
 }
 
 // New uses Location and Retention of opts.
-func New[M worker.Message](api API, table string, codec worker.ItemCodec[M], opts worker.Options) (*Table[M], error) {
+func New[M job.Message](api API, table string, codec job.ItemCodec[M], opts job.Options) (*Table[M], error) {
 	if api == nil || table == "" || codec == nil {
 		return nil, errors.New("dynamostore: missing API, table name or codec")
 	}
-	opts, err := worker.ResolveOptions(opts)
+	opts, err := job.ResolveOptions(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -125,26 +125,26 @@ func tookIt(av map[string]types.AttributeValue, token types.AttributeValue, atte
 
 // Take creates a running item with a conditional put. The SDK sends a write again when its answer was
 // lost, so an item that holds this take's token is this take.
-func (t *Table[M]) Take(ctx context.Context, service string, m M, lease time.Duration, now time.Time) (worker.Item[M], error) {
+func (t *Table[M]) Take(ctx context.Context, service string, m M, lease time.Duration, now time.Time) (job.Item[M], error) {
 	ref := m.JobRef()
-	if err := worker.ValidateKey(ref.Partition, ref.ID); err != nil {
-		return worker.Item[M]{}, err
+	if err := job.ValidateKey(ref.Partition, ref.ID); err != nil {
+		return job.Item[M]{}, err
 	}
 	meta, payload, err := t.codec.Fields(m)
 	if err != nil {
-		return worker.Item[M]{}, fmt.Errorf("dynamostore: can't encode the message: %w", err)
+		return job.Item[M]{}, fmt.Errorf("dynamostore: can't encode the message: %w", err)
 	}
-	it := worker.Item[M]{Message: m, Service: service, Status: worker.StatusRunning, CreatedAt: now, LeaseUntil: now.Add(lease), Attempt: 1}
+	it := job.Item[M]{Message: m, Service: service, Status: job.StatusRunning, CreatedAt: now, LeaseUntil: now.Add(lease), Attempt: 1}
 	av := key(ref.Partition, ref.ID)
 	for k, v := range meta {
 		if reserved[k] {
-			return worker.Item[M]{}, fmt.Errorf("%w: dynamostore: meta key %q is an item attribute", worker.ErrInvalid, k)
+			return job.Item[M]{}, fmt.Errorf("%w: dynamostore: meta key %q is an item attribute", job.ErrInvalid, k)
 		}
 		av[k] = str(v)
 	}
 	av[attrService] = str(service)
 	av[attrKind] = str(ref.Kind)
-	av[attrStatus] = str(string(worker.StatusRunning))
+	av[attrStatus] = str(string(job.StatusRunning))
 	av[attrCreatedAt] = str(t.formatTime(now))
 	av[attrLeaseUntil] = str(t.formatTime(it.LeaseUntil))
 	av[attrAttempt] = num(1)
@@ -154,7 +154,7 @@ func (t *Table[M]) Take(ctx context.Context, service string, m M, lease time.Dur
 		av[attrPayload] = &types.AttributeValueMemberB{Value: payload}
 	}
 	if err := t.create(ctx, av); err != nil {
-		return worker.Item[M]{}, err
+		return job.Item[M]{}, err
 	}
 	return it, nil
 }
@@ -170,11 +170,11 @@ func (t *Table[M]) create(ctx context.Context, av map[string]types.AttributeValu
 	})
 	if ccf, ok := errors.AsType[*types.ConditionalCheckFailedException](err); ok {
 		// A takeover by an earlier release that fails the job keeps the token and the attempt.
-		ended := worker.Status(stringOf(ccf.Item[attrStatus])).Terminal()
+		ended := job.Status(stringOf(ccf.Item[attrStatus])).Terminal()
 		if !ended && tookIt(ccf.Item, av[attrTakeToken], 1) {
 			return nil
 		}
-		return worker.ErrExists
+		return job.ErrExists
 	}
 	if err != nil {
 		return fmt.Errorf("dynamostore: can't write the job item: %w", err)
@@ -183,17 +183,17 @@ func (t *Table[M]) create(ctx context.Context, av map[string]types.AttributeValu
 }
 
 // Get reads strongly consistent: right after a failed conditional create, the item must be seen.
-func (t *Table[M]) Get(ctx context.Context, partition, jobID string) (worker.Item[M], error) {
+func (t *Table[M]) Get(ctx context.Context, partition, jobID string) (job.Item[M], error) {
 	out, err := t.api.GetItem(ctx, &dynamodb.GetItemInput{
 		TableName:      &t.name,
 		Key:            key(partition, jobID),
 		ConsistentRead: new(true),
 	})
 	if err != nil {
-		return worker.Item[M]{}, fmt.Errorf("dynamostore: can't read the job item: %w", err)
+		return job.Item[M]{}, fmt.Errorf("dynamostore: can't read the job item: %w", err)
 	}
 	if len(out.Item) == 0 {
-		return worker.Item[M]{}, worker.ErrNotFound
+		return job.Item[M]{}, job.ErrNotFound
 	}
 	return t.decode(partition, jobID, out.Item)
 }
@@ -201,7 +201,7 @@ func (t *Table[M]) Get(ctx context.Context, partition, jobID string) (worker.Ite
 // Retake conditions on failures too: a late Fail from the previous holder would otherwise shift the
 // count under the same attempt. A finalizing item whose lease ran out goes back to running. A
 // conflict with an item that holds this take's token is this take, as in Take.
-func (t *Table[M]) Retake(ctx context.Context, seen worker.Item[M], countFailure bool, maxErrors int, lease time.Duration, now time.Time) (worker.Item[M], error) {
+func (t *Table[M]) Retake(ctx context.Context, seen job.Item[M], countFailure bool, maxErrors int, lease time.Duration, now time.Time) (job.Item[M], error) {
 	failures, attempt, token := seen.Failures, seen.Attempt, newToken()
 	if countFailure {
 		failures++
@@ -216,8 +216,8 @@ func (t *Table[M]) Retake(ctx context.Context, seen worker.Item[M], countFailure
 			"#token":    attrTakeToken,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":running":     str(string(worker.StatusRunning)),
-			":finalizing":  str(string(worker.StatusFinalizing)),
+			":running":     str(string(job.StatusRunning)),
+			":finalizing":  str(string(job.StatusFinalizing)),
 			":seenAttempt": num(int64(seen.Attempt)),
 			":seen":        num(int64(seen.Failures)),
 			":now":         str(t.formatTime(now)),
@@ -232,12 +232,12 @@ func (t *Table[M]) Retake(ctx context.Context, seen worker.Item[M], countFailure
 		in.ExpressionAttributeNames["#expires"] = attrExpiresAt
 		in.ExpressionAttributeNames["#failedIn"] = attrFailedIn
 		in.ExpressionAttributeNames["#service"] = attrService
-		in.ExpressionAttributeValues[":failed"] = str(string(worker.StatusFailed))
+		in.ExpressionAttributeValues[":failed"] = str(string(job.StatusFailed))
 		in.ExpressionAttributeValues[":expires"] = t.expiresAt(now)
 		if countFailure {
 			in.UpdateExpression = new(*in.UpdateExpression + ", #reason = :reason")
 			in.ExpressionAttributeNames["#reason"] = attrFailureReason
-			in.ExpressionAttributeValues[":reason"] = str(worker.LeaseExpiredReason)
+			in.ExpressionAttributeValues[":reason"] = str(job.LeaseExpiredReason)
 		}
 	} else {
 		attempt++
@@ -245,19 +245,19 @@ func (t *Table[M]) Retake(ctx context.Context, seen worker.Item[M], countFailure
 		in.ExpressionAttributeValues[":next"] = num(int64(attempt))
 		in.ExpressionAttributeValues[":leaseUntil"] = str(t.formatTime(now.Add(lease)))
 	}
-	c := worker.ClaimOf(seen)
+	c := job.ClaimOf(seen)
 	out, err := t.update(ctx, c.Partition, c.JobID, in)
 	if cerr, ok := errors.AsType[*conflictError](err); ok && tookIt(cerr.item, token, attempt) {
 		out, err = cerr.item, nil
 	}
 	if err != nil {
-		return worker.Item[M]{}, err
+		return job.Item[M]{}, err
 	}
 	return t.decode(c.Partition, c.JobID, out)
 }
 
 // CancelExpired ends a canceling item whose lease ran out.
-func (t *Table[M]) CancelExpired(ctx context.Context, c worker.Claim, now time.Time) error {
+func (t *Table[M]) CancelExpired(ctx context.Context, c job.Claim, now time.Time) error {
 	_, err := t.update(ctx, c.Partition, c.JobID, &dynamodb.UpdateItemInput{
 		UpdateExpression:    new("SET #status = :canceled, #finished = :now, #expires = :expires"),
 		ConditionExpression: new("#status = :canceling AND #attempt = :seenAttempt AND #lease < :now"),
@@ -269,8 +269,8 @@ func (t *Table[M]) CancelExpired(ctx context.Context, c worker.Claim, now time.T
 			"#expires":  attrExpiresAt,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":canceling":   str(string(worker.StatusCanceling)),
-			":canceled":    str(string(worker.StatusCanceled)),
+			":canceling":   str(string(job.StatusCanceling)),
+			":canceled":    str(string(job.StatusCanceled)),
 			":seenAttempt": num(int64(c.Attempt)),
 			":now":         str(t.formatTime(now)),
 			":expires":     t.expiresAt(now),
@@ -280,7 +280,7 @@ func (t *Table[M]) CancelExpired(ctx context.Context, c worker.Claim, now time.T
 }
 
 // Release ends the lease of an attempt stopped on the stop signal.
-func (t *Table[M]) Release(ctx context.Context, c worker.Claim, now time.Time) error {
+func (t *Table[M]) Release(ctx context.Context, c job.Claim, now time.Time) error {
 	_, err := t.update(ctx, c.Partition, c.JobID, &dynamodb.UpdateItemInput{
 		UpdateExpression:    new("SET #released = :attempt, #lease = :now"),
 		ConditionExpression: new("#status IN (:running, :canceling, :finalizing) AND #attempt = :attempt"),
@@ -291,9 +291,9 @@ func (t *Table[M]) Release(ctx context.Context, c worker.Claim, now time.Time) e
 			"#lease":    attrLeaseUntil,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":running":    str(string(worker.StatusRunning)),
-			":canceling":  str(string(worker.StatusCanceling)),
-			":finalizing": str(string(worker.StatusFinalizing)),
+			":running":    str(string(job.StatusRunning)),
+			":canceling":  str(string(job.StatusCanceling)),
+			":finalizing": str(string(job.StatusFinalizing)),
 			":attempt":    num(int64(c.Attempt)),
 			":now":        str(t.formatTime(now)),
 		},
@@ -305,10 +305,10 @@ func (t *Table[M]) Release(ctx context.Context, c worker.Claim, now time.Time) e
 // next Retake. A permanent failure fails in one update, except while canceling, where the loop
 // ends the job as canceled. The SDK sends a write again when its answer was lost, so a conflict with
 // this attempt's own failure is that failure.
-func (t *Table[M]) Fail(ctx context.Context, c worker.Claim, reason string, permanent bool, maxErrors int, now time.Time) (worker.Item[M], error) {
+func (t *Table[M]) Fail(ctx context.Context, c job.Claim, reason string, permanent bool, maxErrors int, now time.Time) (job.Item[M], error) {
 	if permanent {
 		it, err := t.failNow(ctx, c, reason, now)
-		if cerr, ok := errors.AsType[*conflictError](err); !ok || cerr.status != worker.StatusCanceling {
+		if cerr, ok := errors.AsType[*conflictError](err); !ok || cerr.status != job.StatusCanceling {
 			return it, err
 		}
 	}
@@ -324,9 +324,9 @@ func (t *Table[M]) Fail(ctx context.Context, c worker.Claim, reason string, perm
 			"#lease":          attrLeaseUntil,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":running":    str(string(worker.StatusRunning)),
-			":canceling":  str(string(worker.StatusCanceling)),
-			":finalizing": str(string(worker.StatusFinalizing)),
+			":running":    str(string(job.StatusRunning)),
+			":canceling":  str(string(job.StatusCanceling)),
+			":finalizing": str(string(job.StatusFinalizing)),
 			":attempt":    num(int64(c.Attempt)),
 			":one":        num(1),
 			":reason":     str(reason),
@@ -335,13 +335,13 @@ func (t *Table[M]) Fail(ctx context.Context, c worker.Claim, reason string, perm
 		ReturnValues: types.ReturnValueAllNew,
 	})
 	if err != nil {
-		return worker.Item[M]{}, err
+		return job.Item[M]{}, err
 	}
 	it, err := t.decode(c.Partition, c.JobID, out)
 	if err != nil {
-		return worker.Item[M]{}, err
+		return job.Item[M]{}, err
 	}
-	if it.Status == worker.StatusCanceling || it.Status.Terminal() || it.Failures < maxErrors {
+	if it.Status == job.StatusCanceling || it.Status.Terminal() || it.Failures < maxErrors {
 		return it, nil
 	}
 	out, err = t.updateFailure(ctx, c, &dynamodb.UpdateItemInput{
@@ -356,9 +356,9 @@ func (t *Table[M]) Fail(ctx context.Context, c worker.Claim, reason string, perm
 			"#service":  attrService,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":running":    str(string(worker.StatusRunning)),
-			":finalizing": str(string(worker.StatusFinalizing)),
-			":failed":     str(string(worker.StatusFailed)),
+			":running":    str(string(job.StatusRunning)),
+			":finalizing": str(string(job.StatusFinalizing)),
+			":failed":     str(string(job.StatusFailed)),
 			":attempt":    num(int64(c.Attempt)),
 			":now":        str(t.formatTime(now)),
 			":expires":    t.expiresAt(now),
@@ -366,7 +366,7 @@ func (t *Table[M]) Fail(ctx context.Context, c worker.Claim, reason string, perm
 		ReturnValues: types.ReturnValueAllNew,
 	})
 	if err != nil {
-		return worker.Item[M]{}, err
+		return job.Item[M]{}, err
 	}
 	return t.decode(c.Partition, c.JobID, out)
 }
@@ -375,7 +375,7 @@ func (t *Table[M]) Fail(ctx context.Context, c worker.Claim, reason string, perm
 const notFailedYet = "(attribute_not_exists(#failureAttempt) OR #failureAttempt <> :attempt)"
 
 // updateFailure returns the item as it is when it already holds the failure of c's attempt.
-func (t *Table[M]) updateFailure(ctx context.Context, c worker.Claim, in *dynamodb.UpdateItemInput) (map[string]types.AttributeValue, error) {
+func (t *Table[M]) updateFailure(ctx context.Context, c job.Claim, in *dynamodb.UpdateItemInput) (map[string]types.AttributeValue, error) {
 	out, err := t.update(ctx, c.Partition, c.JobID, in)
 	cerr, ok := errors.AsType[*conflictError](err)
 	if !ok {
@@ -389,7 +389,7 @@ func (t *Table[M]) updateFailure(ctx context.Context, c worker.Claim, in *dynamo
 	return cerr.item, nil
 }
 
-func (t *Table[M]) failNow(ctx context.Context, c worker.Claim, reason string, now time.Time) (worker.Item[M], error) {
+func (t *Table[M]) failNow(ctx context.Context, c job.Claim, reason string, now time.Time) (job.Item[M], error) {
 	out, err := t.updateFailure(ctx, c, &dynamodb.UpdateItemInput{
 		UpdateExpression: new("SET #failures = #failures + :one, #failureAttempt = :attempt, #reason = :reason, #lease = :now, " +
 			"#status = :failed, #finished = :now, #expires = :expires, #failedIn = #service"),
@@ -407,9 +407,9 @@ func (t *Table[M]) failNow(ctx context.Context, c worker.Claim, reason string, n
 			"#service":        attrService,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":running":    str(string(worker.StatusRunning)),
-			":finalizing": str(string(worker.StatusFinalizing)),
-			":failed":     str(string(worker.StatusFailed)),
+			":running":    str(string(job.StatusRunning)),
+			":finalizing": str(string(job.StatusFinalizing)),
+			":failed":     str(string(job.StatusFailed)),
 			":attempt":    num(int64(c.Attempt)),
 			":one":        num(1),
 			":reason":     str(reason),
@@ -419,13 +419,13 @@ func (t *Table[M]) failNow(ctx context.Context, c worker.Claim, reason string, n
 		ReturnValues: types.ReturnValueAllNew,
 	})
 	if err != nil {
-		return worker.Item[M]{}, err
+		return job.Item[M]{}, err
 	}
 	return t.decode(c.Partition, c.JobID, out)
 }
 
 // Checkpoint writes progress and extends the lease.
-func (t *Table[M]) Checkpoint(ctx context.Context, c worker.Claim, p worker.Progress, lease time.Duration, now time.Time) (worker.Status, error) {
+func (t *Table[M]) Checkpoint(ctx context.Context, c job.Claim, p job.Progress, lease time.Duration, now time.Time) (job.Status, error) {
 	out, err := t.update(ctx, c.Partition, c.JobID, &dynamodb.UpdateItemInput{
 		UpdateExpression:    new("SET #total = :total, #succeeded = :succeeded, #failed = :failed, #lease = :lease"),
 		ConditionExpression: new("#status IN (:running, :canceling) AND #attempt = :attempt"),
@@ -438,8 +438,8 @@ func (t *Table[M]) Checkpoint(ctx context.Context, c worker.Claim, p worker.Prog
 			"#failed":    attrFailed,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":running":   str(string(worker.StatusRunning)),
-			":canceling": str(string(worker.StatusCanceling)),
+			":running":   str(string(job.StatusRunning)),
+			":canceling": str(string(job.StatusCanceling)),
 			":attempt":   num(int64(c.Attempt)),
 			":total":     num(int64(p.Total)),
 			":succeeded": num(int64(p.Succeeded)),
@@ -451,11 +451,11 @@ func (t *Table[M]) Checkpoint(ctx context.Context, c worker.Claim, p worker.Prog
 	if err != nil {
 		return "", err
 	}
-	return worker.Status(stringOf(out[attrStatus])), nil
+	return job.Status(stringOf(out[attrStatus])), nil
 }
 
 // Finalize extends the lease too, so visibility keeps being extended while finalizing.
-func (t *Table[M]) Finalize(ctx context.Context, c worker.Claim, lease time.Duration, now time.Time) error {
+func (t *Table[M]) Finalize(ctx context.Context, c job.Claim, lease time.Duration, now time.Time) error {
 	_, err := t.update(ctx, c.Partition, c.JobID, &dynamodb.UpdateItemInput{
 		UpdateExpression:    new("SET #status = :finalizing, #lease = :lease"),
 		ConditionExpression: new("#status = :running AND #attempt = :attempt"),
@@ -465,8 +465,8 @@ func (t *Table[M]) Finalize(ctx context.Context, c worker.Claim, lease time.Dura
 			"#lease":   attrLeaseUntil,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":running":    str(string(worker.StatusRunning)),
-			":finalizing": str(string(worker.StatusFinalizing)),
+			":running":    str(string(job.StatusRunning)),
+			":finalizing": str(string(job.StatusFinalizing)),
 			":attempt":    num(int64(c.Attempt)),
 			":lease":      str(t.formatTime(now.Add(lease))),
 		},
@@ -475,7 +475,7 @@ func (t *Table[M]) Finalize(ctx context.Context, c worker.Claim, lease time.Dura
 }
 
 // Finish ends a finalizing item as succeeded.
-func (t *Table[M]) Finish(ctx context.Context, c worker.Claim, result string, now time.Time) error {
+func (t *Table[M]) Finish(ctx context.Context, c job.Claim, result string, now time.Time) error {
 	_, err := t.update(ctx, c.Partition, c.JobID, &dynamodb.UpdateItemInput{
 		UpdateExpression:    new("SET #status = :st, #result = :result, #finished = :now, #expires = :expires"),
 		ConditionExpression: new("#status = :finalizing AND #attempt = :attempt"),
@@ -487,8 +487,8 @@ func (t *Table[M]) Finish(ctx context.Context, c worker.Claim, result string, no
 			"#expires":  attrExpiresAt,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":finalizing": str(string(worker.StatusFinalizing)),
-			":st":         str(string(worker.StatusSucceeded)),
+			":finalizing": str(string(job.StatusFinalizing)),
+			":st":         str(string(job.StatusSucceeded)),
 			":result":     str(result),
 			":attempt":    num(int64(c.Attempt)),
 			":now":        str(t.formatTime(now)),
@@ -499,7 +499,7 @@ func (t *Table[M]) Finish(ctx context.Context, c worker.Claim, result string, no
 }
 
 // MarkCanceled ends a canceling item as canceled.
-func (t *Table[M]) MarkCanceled(ctx context.Context, c worker.Claim, now time.Time) error {
+func (t *Table[M]) MarkCanceled(ctx context.Context, c job.Claim, now time.Time) error {
 	_, err := t.update(ctx, c.Partition, c.JobID, &dynamodb.UpdateItemInput{
 		UpdateExpression:    new("SET #status = :canceled, #finished = :now, #expires = :expires"),
 		ConditionExpression: new("#status = :canceling AND #attempt = :attempt"),
@@ -510,8 +510,8 @@ func (t *Table[M]) MarkCanceled(ctx context.Context, c worker.Claim, now time.Ti
 			"#expires":  attrExpiresAt,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":canceling": str(string(worker.StatusCanceling)),
-			":canceled":  str(string(worker.StatusCanceled)),
+			":canceling": str(string(job.StatusCanceling)),
+			":canceled":  str(string(job.StatusCanceled)),
 			":attempt":   num(int64(c.Attempt)),
 			":now":       str(t.formatTime(now)),
 			":expires":   t.expiresAt(now),
@@ -523,12 +523,12 @@ func (t *Table[M]) MarkCanceled(ctx context.Context, c worker.Claim, now time.Ti
 // Cancel cancels a job. A job not taken yet gets a canceled item, so a later take fails with
 // ErrExists. A running job becomes canceling and its handler or the next receive ends it. Other
 // statuses are returned as they are.
-func (t *Table[M]) Cancel(ctx context.Context, partition, jobID string, now time.Time) (worker.Status, error) {
-	if err := worker.ValidateKey(partition, jobID); err != nil {
+func (t *Table[M]) Cancel(ctx context.Context, partition, jobID string, now time.Time) (job.Status, error) {
+	if err := job.ValidateKey(partition, jobID); err != nil {
 		return "", err
 	}
 	av := key(partition, jobID)
-	av[attrStatus] = str(string(worker.StatusCanceled))
+	av[attrStatus] = str(string(job.StatusCanceled))
 	av[attrCreatedAt] = str(t.formatTime(now))
 	av[attrFinishedAt] = str(t.formatTime(now))
 	av[attrAttempt] = num(0)
@@ -537,8 +537,8 @@ func (t *Table[M]) Cancel(ctx context.Context, partition, jobID string, now time
 	err := t.create(ctx, av)
 	switch {
 	case err == nil:
-		return worker.StatusCanceled, nil
-	case !errors.Is(err, worker.ErrExists):
+		return job.StatusCanceled, nil
+	case !errors.Is(err, job.ErrExists):
 		return "", err
 	}
 	_, err = t.update(ctx, partition, jobID, &dynamodb.UpdateItemInput{
@@ -548,12 +548,12 @@ func (t *Table[M]) Cancel(ctx context.Context, partition, jobID string, now time
 			"#status": attrStatus,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":running":   str(string(worker.StatusRunning)),
-			":canceling": str(string(worker.StatusCanceling)),
+			":running":   str(string(job.StatusRunning)),
+			":canceling": str(string(job.StatusCanceling)),
 		},
 	})
 	if err == nil {
-		return worker.StatusCanceling, nil
+		return job.StatusCanceling, nil
 	}
 	if c, ok := errors.AsType[*conflictError](err); ok {
 		return c.status, nil
@@ -562,33 +562,18 @@ func (t *Table[M]) Cancel(ctx context.Context, partition, jobID string, now time
 }
 
 // Failed yields the jobs service took that failed at or after since, newest first.
-func (t *Table[M]) Failed(ctx context.Context, service string, since time.Time) iter.Seq2[worker.Item[M], error] {
-	return func(yield func(worker.Item[M], error) bool) {
+func (t *Table[M]) Failed(ctx context.Context, service string, since time.Time) iter.Seq2[job.Item[M], error] {
+	return func(yield func(job.Item[M], error) bool) {
 		var start map[string]types.AttributeValue
 		for {
-			out, err := t.api.Query(ctx, &dynamodb.QueryInput{
-				TableName:                 &t.name,
-				IndexName:                 new(failedIndex),
-				KeyConditionExpression:    new("#failedIn = :service AND #finished >= :since"),
-				ExpressionAttributeNames:  map[string]string{"#failedIn": attrFailedIn, "#finished": attrFinishedAt},
-				ExpressionAttributeValues: map[string]types.AttributeValue{":service": str(service), ":since": str(t.formatTime(since))},
-				ScanIndexForward:          new(false),
-				ExclusiveStartKey:         start,
-			})
+			out, err := t.failedKeys(ctx, service, since, start)
 			if err != nil {
-				yield(worker.Item[M]{}, fmt.Errorf("dynamostore: can't list the failed jobs: %w", err))
+				yield(job.Item[M]{}, fmt.Errorf("dynamostore: can't list the failed jobs: %w", err))
 				return
 			}
 			for _, row := range out.Items {
-				// A partition may contain the infix; a job ID has no '#'.
-				key := stringOf(row[attrPK])
-				i := strings.LastIndex(key, jobInfix)
-				if i < 0 {
-					continue
-				}
-				// The index trails the table and holds keys only.
-				it, err := t.Get(ctx, key[:i], key[i+len(jobInfix):])
-				if errors.Is(err, worker.ErrNotFound) || err == nil && it.Status != worker.StatusFailed {
+				it, ok, err := t.failedItem(ctx, row)
+				if !ok {
 					continue
 				}
 				if !yield(it, err) || err != nil {
@@ -602,15 +587,44 @@ func (t *Table[M]) Failed(ctx context.Context, service string, since time.Time) 
 	}
 }
 
+// failedKeys reads one page of the index, which holds keys only.
+func (t *Table[M]) failedKeys(ctx context.Context, service string, since time.Time, start map[string]types.AttributeValue) (*dynamodb.QueryOutput, error) {
+	return t.api.Query(ctx, &dynamodb.QueryInput{
+		TableName:                 &t.name,
+		IndexName:                 new(failedIndex),
+		KeyConditionExpression:    new("#failedIn = :service AND #finished >= :since"),
+		ExpressionAttributeNames:  map[string]string{"#failedIn": attrFailedIn, "#finished": attrFinishedAt},
+		ExpressionAttributeValues: map[string]types.AttributeValue{":service": str(service), ":since": str(t.formatTime(since))},
+		ScanIndexForward:          new(false),
+		ExclusiveStartKey:         start,
+	})
+}
+
+// failedItem reads the item of an index row. ok is false for a row to skip: the index trails the
+// table, so the item may be gone or no longer failed.
+func (t *Table[M]) failedItem(ctx context.Context, row map[string]types.AttributeValue) (it job.Item[M], ok bool, err error) {
+	// A partition may contain the infix; a job ID has no '#'.
+	key := stringOf(row[attrPK])
+	i := strings.LastIndex(key, jobInfix)
+	if i < 0 {
+		return job.Item[M]{}, false, nil
+	}
+	it, err = t.Get(ctx, key[:i], key[i+len(jobInfix):])
+	if errors.Is(err, job.ErrNotFound) || err == nil && it.Status != job.StatusFailed {
+		return job.Item[M]{}, false, nil
+	}
+	return it, true, err
+}
+
 type conflictError struct {
-	status worker.Status
+	status job.Status
 	item   map[string]types.AttributeValue
 }
 
 func (c *conflictError) Error() string {
-	return fmt.Sprintf("%v: %s", worker.ErrConflict, c.status)
+	return fmt.Sprintf("%v: %s", job.ErrConflict, c.status)
 }
-func (c *conflictError) Is(target error) bool { return target == worker.ErrConflict }
+func (c *conflictError) Is(target error) bool { return target == job.ErrConflict }
 
 // update conditions on the item existing through the status check, since UpdateItem would create it.
 func (t *Table[M]) update(ctx context.Context, partition, jobID string, in *dynamodb.UpdateItemInput) (map[string]types.AttributeValue, error) {
@@ -620,9 +634,9 @@ func (t *Table[M]) update(ctx context.Context, partition, jobID string, in *dyna
 	out, err := t.api.UpdateItem(ctx, in)
 	if ccf, ok := errors.AsType[*types.ConditionalCheckFailedException](err); ok {
 		if len(ccf.Item) == 0 {
-			return nil, worker.ErrNotFound
+			return nil, job.ErrNotFound
 		}
-		return nil, &conflictError{status: worker.Status(stringOf(ccf.Item[attrStatus])), item: ccf.Item}
+		return nil, &conflictError{status: job.Status(stringOf(ccf.Item[attrStatus])), item: ccf.Item}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("dynamostore: can't update the job item: %w", err)
@@ -630,7 +644,7 @@ func (t *Table[M]) update(ctx context.Context, partition, jobID string, in *dyna
 	return out.Attributes, nil
 }
 
-func (t *Table[M]) decode(partition, jobID string, av map[string]types.AttributeValue) (worker.Item[M], error) {
+func (t *Table[M]) decode(partition, jobID string, av map[string]types.AttributeValue) (job.Item[M], error) {
 	var meta map[string]string
 	var payload []byte
 	for k, v := range av {
@@ -644,14 +658,14 @@ func (t *Table[M]) decode(partition, jobID string, av map[string]types.Attribute
 	if b, ok := av[attrPayload].(*types.AttributeValueMemberB); ok {
 		payload = b.Value
 	}
-	m, err := t.codec.Restore(worker.Ref{Partition: partition, ID: jobID, Kind: stringOf(av[attrKind])}, meta, payload)
+	m, err := t.codec.Restore(job.Ref{Partition: partition, ID: jobID, Kind: stringOf(av[attrKind])}, meta, payload)
 	if err != nil {
-		return worker.Item[M]{}, fmt.Errorf("dynamostore: can't restore the message: %w", err)
+		return job.Item[M]{}, fmt.Errorf("dynamostore: can't restore the message: %w", err)
 	}
-	it := worker.Item[M]{
+	it := job.Item[M]{
 		Message:       m,
 		Service:       stringOf(av[attrService]),
-		Status:        worker.Status(stringOf(av[attrStatus])),
+		Status:        job.Status(stringOf(av[attrStatus])),
 		FailureReason: stringOf(av[attrFailureReason]),
 		Result:        stringOf(av[attrResult]),
 	}
@@ -664,7 +678,7 @@ func (t *Table[M]) decode(partition, jobID string, av map[string]types.Attribute
 		{attrLeaseUntil, &it.LeaseUntil},
 	} {
 		if *tf.dst, err = timeOf(av[tf.name]); err != nil {
-			return worker.Item[M]{}, fmt.Errorf("dynamostore: can't read %s: %w", tf.name, err)
+			return job.Item[M]{}, fmt.Errorf("dynamostore: can't read %s: %w", tf.name, err)
 		}
 	}
 	for _, nf := range []struct {
@@ -680,7 +694,7 @@ func (t *Table[M]) decode(partition, jobID string, av map[string]types.Attribute
 		{attrFailed, &it.Progress.Failed},
 	} {
 		if *nf.dst, err = intOf(av[nf.name]); err != nil {
-			return worker.Item[M]{}, fmt.Errorf("dynamostore: can't read %s: %w", nf.name, err)
+			return job.Item[M]{}, fmt.Errorf("dynamostore: can't read %s: %w", nf.name, err)
 		}
 	}
 	return it, nil

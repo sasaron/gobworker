@@ -1,3 +1,6 @@
+// Package worker implements gobworker: it runs jobs and event handlers from a message queue. A job
+// keeps its state in a job item, so a job survives redelivery, worker restarts and deploys, and runs
+// to a terminal status at most once per attempt number.
 package worker
 
 import (
@@ -8,7 +11,6 @@ import (
 	"maps"
 	"math/rand/v2"
 	"runtime/debug"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -16,35 +18,39 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/sasaron/gobworker/internal/job"
+	"github.com/sasaron/gobworker/internal/registry"
+	"github.com/sasaron/gobworker/internal/telemetry"
 )
 
 // Deps are what a Loop runs on.
-type Deps[M Message] struct {
+type Deps[M job.Message] struct {
 	// Service names the service in items, logs and telemetry.
 	Service string
 	// Options fill the zero fields of the registries' job kinds; zero fields take the library defaults.
-	Options Options
+	Options job.Options
 	// Queues name the queues the loop reads, how many messages it handles at once on each, and the
 	// registries, or parts of registries, that handle them. They are read independently: no limit is
 	// shared across them and none is read first.
-	Queues []QueueConfig[M]
+	Queues []registry.QueueConfig[M]
 	// OpenQueue opens a queue Queues names. The loop calls it once per queue, on the first of Run,
 	// Once and a job the default dispatcher sends there, and again only after a failed call; the
 	// context has a CallTimeout deadline and ends when OpenQueue returns.
-	OpenQueue func(ctx context.Context, name string) (Queue, error)
+	OpenQueue func(ctx context.Context, name string) (job.Queue, error)
 	// Store keeps the job items.
-	Store Store[M]
+	Store job.Store[M]
 	// Codec reads queue bodies and writes the messages the loop sends.
-	Codec Codec[M]
+	Codec job.Codec[M]
 	// RunCodec is needed when a registry lists periods.
-	RunCodec RunCodec[M]
+	RunCodec job.RunCodec[M]
 	// Dispatch starts the jobs the library sends itself: the units of long scheduled tasks, and the jobs
 	// of Trigger and Rerun. A caller may route a kind or write through its own outbox; workers call it
 	// concurrently. When nil, each job goes to the queue Queues names for its kind, opened on its first
 	// job, and New rejects a unit kind that no queue handles.
 	Dispatch func(ctx context.Context, m M) error
 	// Protector may be nil: then nothing is protected. It protects while any job runs.
-	Protector Protector
+	Protector job.Protector
 	// Now is time.Now when nil. Workers call it concurrently.
 	Now func() time.Time
 	// Logger is slog.Default() when nil.
@@ -58,51 +64,39 @@ type Deps[M Message] struct {
 }
 
 // Loop receives messages from the queues Deps.Queues names and handles them.
-type Loop[M Message] struct {
+type Loop[M job.Message] struct {
+	env[M]
+
 	deps                   Deps[M]
 	minProtect, maxProtect time.Duration
-	dispatch               func(ctx context.Context, m M) error
 	// queues opens and keeps every queue the loop reads or sends to; it is the dispatcher when
 	// Deps.Dispatch is nil.
 	queues  *QueueDispatcher[M]
 	routes  map[string]string
 	startMu sync.Mutex
 	lanes   []*lane[M]
-
-	service   string
-	store     Store[M]
-	codec     Codec[M]
-	protector Protector
-	now       func() time.Time
-	logger    *slog.Logger
-	rand      func() float64
-	opts      Options
-	names     names
-	tracer    trace.Tracer
-	instruments
-
-	protection protection[M]
 }
 
 // New checks the dependencies, the options and the shape of the configuration. It opens nothing, so
 // a process that only calls Trigger or Rerun opens no queue it does not send to. Run and Once open
 // the queues and check the job kinds against their limits.
-func New[M Message](d Deps[M]) (*Loop[M], error) {
+func New[M job.Message](d Deps[M]) (*Loop[M], error) {
 	if d.Service == "" || d.OpenQueue == nil || d.Store == nil || d.Codec == nil {
 		return nil, errors.New("gobworker: missing dependencies")
 	}
 	now, logger := orNow(d.Now), orLogger(d.Logger)
-	opts := d.Options.withDefaults()
-	if err := opts.validate(); err != nil {
+	opts, err := job.ResolveOptions(d.Options)
+	if err != nil {
 		return nil, err
 	}
-	d.Queues = cloneQueues(d.Queues)
-	cfg := config[M]{Queues: d.Queues}
-	if err := cfg.validate(); err != nil {
+	d.Queues = registry.CloneQueues(d.Queues)
+	cfg := registry.Config[M]{Queues: d.Queues}
+	routes, jobKinds, err := cfg.Routes(opts)
+	if err != nil {
 		return nil, err
 	}
-	n := newNames(opts.Prefix)
-	ins, err := newInstruments(orMeterProvider(d.MeterProvider).Meter(instrumentationName), n, opts.Semconv)
+	n := telemetry.NewNames(opts.Prefix)
+	ins, err := telemetry.NewInstruments(orMeterProvider(d.MeterProvider).Meter(telemetry.Scope), n, opts.Semconv)
 	if err != nil {
 		return nil, err
 	}
@@ -110,41 +104,41 @@ func New[M Message](d Deps[M]) (*Loop[M], error) {
 	if d.Protector != nil {
 		minProtect, maxProtect = d.Protector.Limits()
 	}
-	routes, jobKinds, err := cfg.routes(opts)
-	if err != nil {
-		return nil, err
-	}
 	if d.Dispatch == nil {
-		if err := checkUnitKinds(d.Queues, jobKinds); err != nil {
+		if err := cfg.CheckUnitKinds(jobKinds); err != nil {
 			return nil, err
 		}
 	}
-	l := &Loop[M]{
-		deps:        d,
-		minProtect:  minProtect,
-		maxProtect:  maxProtect,
-		service:     d.Service,
-		store:       d.Store,
-		codec:       d.Codec,
-		protector:   d.Protector,
-		protection:  protection[M]{holds: map[*jobRun[M]]time.Time{}},
-		now:         now,
-		logger:      logger,
-		rand:        orRand(d.Rand),
-		opts:        opts,
-		names:       n,
-		tracer:      orTracerProvider(d.TracerProvider).Tracer(instrumentationName),
-		instruments: ins,
-	}
-	l.routes = routes
-	l.queues = newQueueDispatcher(d.Service, d.Codec, func(ctx context.Context, name string) (Queue, error) {
+	queues := newQueueDispatcher(d.Service, d.Codec, func(ctx context.Context, name string) (job.Queue, error) {
 		return openQueue(ctx, d, name, opts.CallTimeout)
 	}, routes)
-	l.dispatch = d.Dispatch
-	if l.dispatch == nil {
-		l.dispatch = l.queues.Dispatch
+	dispatch := d.Dispatch
+	if dispatch == nil {
+		dispatch = queues.Dispatch
 	}
-	return l, nil
+	return &Loop[M]{
+		env: env[M]{
+			service:    d.Service,
+			config:     cfg,
+			store:      d.Store,
+			codec:      d.Codec,
+			runCodec:   d.RunCodec,
+			dispatch:   dispatch,
+			now:        now,
+			logger:     logger,
+			rand:       orRand(d.Rand),
+			opts:       opts,
+			names:      n,
+			tracer:     orTracerProvider(d.TracerProvider).Tracer(telemetry.Scope),
+			metrics:    ins,
+			protection: newProtection(d.Protector, now, opts.CallTimeout, logger),
+		},
+		deps:       d,
+		minProtect: minProtect,
+		maxProtect: maxProtect,
+		queues:     queues,
+		routes:     routes,
+	}, nil
 }
 
 // start opens every configured queue and checks the job kinds of each, including the trigger kinds
@@ -186,7 +180,7 @@ func (l *Loop[M]) start(ctx context.Context) error {
 // checkUnchanged repeats the checks of New on the registries, which a caller may have added to
 // since: the routes New gave the dispatcher must still hold.
 func (l *Loop[M]) checkUnchanged() error {
-	routes, jobKinds, err := config[M]{Queues: l.deps.Queues}.routes(l.opts)
+	routes, jobKinds, err := l.config.Routes(l.opts)
 	if err != nil {
 		return err
 	}
@@ -194,7 +188,7 @@ func (l *Loop[M]) checkUnchanged() error {
 		return errors.New("gobworker: job kinds or schedules were registered after New")
 	}
 	if l.deps.Dispatch == nil {
-		return checkUnitKinds(l.deps.Queues, jobKinds)
+		return l.config.CheckUnitKinds(jobKinds)
 	}
 	return nil
 }
@@ -202,8 +196,8 @@ func (l *Loop[M]) checkUnchanged() error {
 // openQueues tries every queue so that one deploy reports all the missing ones, not just the first.
 // open keeps what it opened, so a queue that Trigger or Rerun opened, or that opened before another
 // failed, is not opened again.
-func openQueues[M Message](ctx context.Context, d Deps[M], open func(ctx context.Context, name string) (Queue, error)) ([]Queue, error) {
-	queues := make([]Queue, len(d.Queues))
+func openQueues[M job.Message](ctx context.Context, d Deps[M], open func(ctx context.Context, name string) (job.Queue, error)) ([]job.Queue, error) {
+	queues := make([]job.Queue, len(d.Queues))
 	var parts []string
 	var errs []any
 	for i, qc := range d.Queues {
@@ -224,7 +218,7 @@ func openQueues[M Message](ctx context.Context, d Deps[M], open func(ctx context
 	return queues, nil
 }
 
-func openQueue[M Message](ctx context.Context, d Deps[M], name string, timeout time.Duration) (Queue, error) {
+func openQueue[M job.Message](ctx context.Context, d Deps[M], name string, timeout time.Duration) (job.Queue, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	q, err := d.OpenQueue(ctx, name)
@@ -232,87 +226,6 @@ func openQueue[M Message](ctx context.Context, d Deps[M], name string, timeout t
 		err = errors.New("OpenQueue returned no queue")
 	}
 	return q, err
-}
-
-// checkUnitKinds is for the default dispatcher only: a caller's dispatcher may route a kind elsewhere.
-func checkUnitKinds[M Message](queues []QueueConfig[M], jobKinds map[string]string) error {
-	for _, qc := range queues {
-		for _, s := range qc.selections() {
-			for _, name := range slices.Sorted(maps.Keys(s.periods)) {
-				sj, ok := s.registry.scheduledJobs[name]
-				if !ok {
-					continue
-				}
-				if kind := sj.Kind; jobKinds[kind] == "" {
-					return fmt.Errorf("gobworker: schedule %s sends units of job kind %s, which no queue handles", name, kind)
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func newLane[M Message](d Deps[M], qc QueueConfig[M], q Queue, dispatch func(ctx context.Context, m M) error, opts Options, minProtect, maxProtect time.Duration, logger *slog.Logger) (*lane[M], error) {
-	jobs, err := laneJobs(qc, dispatch, opts, d.Service, d.RunCodec, logger)
-	if err != nil {
-		return nil, err
-	}
-	limits := q.Limits()
-	if err := checkLoopLimits(opts, limits); err != nil {
-		return nil, fmt.Errorf("gobworker: queue %s: %w", qc.Name, err)
-	}
-	for kind, s := range jobs {
-		if err := checkLimits(s, limits); err != nil {
-			return nil, fmt.Errorf("gobworker: queue %s: job kind %s: %w", qc.Name, kind, err)
-		}
-		if err := checkProtect(s, d.Protector != nil, minProtect, maxProtect); err != nil {
-			return nil, fmt.Errorf("gobworker: queue %s: job kind %s: %w", qc.Name, kind, err)
-		}
-	}
-	return &lane[M]{name: qc.Name, queue: q, limits: limits, selections: qc.selections(), jobs: jobs, concurrency: max(qc.Concurrency, 1)}, nil
-}
-
-func checkLimits[M Message](s Spec[M], l QueueLimits) error {
-	if l.MaxVisibility > 0 && s.Lease > l.MaxVisibility {
-		return fmt.Errorf("lease %v is longer than the queue's maximum visibility %v", s.Lease, l.MaxVisibility)
-	}
-	if l.MaxDelay > 0 {
-		for _, b := range s.Backoff {
-			if b > l.MaxDelay {
-				return fmt.Errorf("backoff %v is longer than the queue's maximum delay %v", b, l.MaxDelay)
-			}
-		}
-	}
-	return nil
-}
-
-func checkLoopLimits(o Options, l QueueLimits) error {
-	if l.MaxReceiveWait > 0 && o.ReceiveWait > l.MaxReceiveWait {
-		return fmt.Errorf("receive wait %v is longer than the queue's maximum %v", o.ReceiveWait, l.MaxReceiveWait)
-	}
-	if l.MaxVisibility > 0 && o.RedeliveryMax > l.MaxVisibility {
-		return fmt.Errorf("redelivery max %v is longer than the queue's maximum visibility %v", o.RedeliveryMax, l.MaxVisibility)
-	}
-	if l.MaxReceives < 0 {
-		return fmt.Errorf("the queue's maximum receives %d is negative", l.MaxReceives)
-	}
-	if l.MaxReceives > 0 && l.MaxReceivesUnknown != "" {
-		return fmt.Errorf("the queue reports maximum receives %d and that it is unknown", l.MaxReceives)
-	}
-	if o.Semconv && l.System == "" {
-		return errors.New("the queue reports no messaging system, which Options.Semconv needs")
-	}
-	return nil
-}
-
-func checkProtect[M Message](s Spec[M], hasProtector bool, minimum, maximum time.Duration) error {
-	if !hasProtector || s.Protect == 0 {
-		return nil
-	}
-	if (minimum > 0 && s.Protect < minimum) || (maximum > 0 && s.Protect > maximum) {
-		return fmt.Errorf("protection %v is outside the protector's %v to %v", s.Protect, minimum, maximum)
-	}
-	return nil
 }
 
 func orNow(now func() time.Time) func() time.Time {
@@ -350,20 +263,6 @@ func orRand(r func() float64) func() float64 {
 	return r
 }
 
-// cloneQueues keeps a caller's later change to the slices from reaching Run.
-func cloneQueues[M Message](queues []QueueConfig[M]) []QueueConfig[M] {
-	queues = slices.Clone(queues)
-	for i := range queues {
-		queues[i].Registries = slices.Clone(queues[i].Registries)
-		queues[i].Parts = slices.Clone(queues[i].Parts)
-		for j := range queues[i].Parts {
-			p := &queues[i].Parts[j]
-			p.Jobs, p.Schedules = slices.Clone(p.Jobs), slices.Clone(p.Schedules)
-		}
-	}
-	return queues
-}
-
 // Run receives until ctx is canceled. Each queue has as many workers as its concurrency, and each
 // worker receives one message and handles it to the end before it receives again, so a queue full
 // of long jobs does not hold up the others. A job running when ctx is canceled gets the stop signal,
@@ -387,7 +286,7 @@ func (l *Loop[M]) Run(ctx context.Context) error {
 
 func (l *Loop[M]) work(ctx context.Context, ln *lane[M]) {
 	for ctx.Err() == nil {
-		l.unprotect(ctx)
+		l.protection.unprotect(ctx)
 		err := l.safeOnce(ctx, ln)
 		if err == nil || ctx.Err() != nil {
 			continue
@@ -430,7 +329,7 @@ func (l *Loop[M]) Once(ctx context.Context) error {
 	if len(l.lanes) > 1 {
 		return errors.New("gobworker: Once reads one queue, and the loop has several")
 	}
-	l.unprotect(ctx)
+	l.protection.unprotect(ctx)
 	return l.once(ctx, l.lanes[0])
 }
 
