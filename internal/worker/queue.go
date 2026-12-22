@@ -73,10 +73,11 @@ type Store[M Message] interface {
 	Retake(ctx context.Context, seen Item[M], countFailure bool, maxErrors int, lease time.Duration, now time.Time) (Item[M], error)
 	// CancelExpired ends a canceling item whose lease ran out.
 	CancelExpired(ctx context.Context, c Claim, now time.Time) error
-	// Release ends the lease of an attempt stopped on the stop signal, without counting a failure.
+	// Release ends the lease of an attempt stopped on the stop signal, also a finalizing one, without
+	// counting a failure.
 	Release(ctx context.Context, c Claim, now time.Time) error
 	// Fail counts a failure and fails the job at maxErrors, or at once when permanent. A canceling
-	// job only counts it.
+	// job only counts it. One attempt fails once: a second Fail returns the item as the first left it.
 	Fail(ctx context.Context, c Claim, reason string, permanent bool, maxErrors int, now time.Time) (Item[M], error)
 }
 

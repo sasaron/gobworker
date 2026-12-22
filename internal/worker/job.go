@@ -120,7 +120,7 @@ type Item[M Message] struct {
 	ReleasedAttempt int
 	// FailureAttempt is the attempt of the last failure.
 	FailureAttempt int
-	// FailureReason is the error text of the last failure.
+	// FailureReason is the error text of the last failure, or LeaseExpiredReason when a takeover failed the job.
 	FailureReason string
 	// Result is what Finish wrote.
 	Result string
@@ -190,6 +190,9 @@ var (
 	// ErrFinished is returned by Trigger for a scheduled run that already reached a terminal status.
 	ErrFinished = errors.New("gobworker: scheduled run already finished")
 )
+
+// LeaseExpiredReason is the failure reason the stores write when a takeover fails the job.
+const LeaseExpiredReason = "gobworker: lease ran out before the attempt ended"
 
 // ClaimOf is the claim of the item's current attempt, for the stores.
 func ClaimOf[M Message](it Item[M]) Claim { return it.claim() }

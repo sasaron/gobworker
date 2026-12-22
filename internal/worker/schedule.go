@@ -50,7 +50,8 @@ func (s scheduledJobs[M]) validate() error {
 
 // spec sends every unit. Sent units are not recorded: a rerun of the run sends them again with the
 // same job IDs, and the loop drops those on their terminal items. When one unit can't be sent the
-// rest are still sent, and the error makes the run retry.
+// rest are still sent, and the error fails
+// the attempt; triggerSpec says which periods try again.
 func (s scheduledJobs[M]) spec(service, name string, dispatch func(ctx context.Context, m M) error, rc RunCodec[M], timeout time.Duration) scheduledFunc {
 	return scheduledFunc{
 		Handler: func(ctx context.Context, at time.Time) error {

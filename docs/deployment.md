@@ -58,6 +58,7 @@ Give the process manager a stop timeout that is longer than this estimate, which
 - The longest of these three: one step of a job, a subscriber, and a short scheduled task
 - Two `Options.CallTimeout` (10 seconds each by default), for releasing the job and for requeueing its message
 - At most one more `CallTimeout` for removing protection, or the protector's own call timeout when that is shorter (10 seconds in `ecsprotect`)
+- Up to three more `CallTimeout` when the signal arrives while the loop takes a job
 - Up to two more `CallTimeout` when a heartbeat is running at the moment the handler returns
 
 On ECS on Fargate, `stopTimeout` defaults to 30 seconds and is at most 120 seconds. The fixed parts of the estimate use up the default 30 seconds, so set `stopTimeout` higher.

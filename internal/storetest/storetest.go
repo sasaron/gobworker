@@ -108,6 +108,11 @@ func Run(t *testing.T, newStore func(t *testing.T) Store) {
 		"writes after takeover":                    writesAfterTakeover,
 		"fail":                                     fail,
 		"fail permanent":                           failPermanent,
+		"fail twice for one attempt":               failTwice,
+		"fail permanent twice for one attempt":     failPermanentTwice,
+		"fail at the limit twice":                  failAtLimitTwice,
+		"release while finalizing":                 releaseFinalizing,
+		"retake at the limit writes a reason":      retakeWritesReason,
 		"finalizing fail and retake":               finalizingFailAndRetake,
 		"retake expired finalizing":                retakeExpiredFinalizing,
 		"release":                                  release,
@@ -340,6 +345,64 @@ func failPermanent(f *fixture) {
 	}
 	if got.Status != worker.StatusCanceling || got.Failures != 1 {
 		t.Errorf("canceling item = %+v", got)
+	}
+}
+
+// failAgain fails one attempt twice, as a client does that lost the first answer.
+func failAgain(f *fixture, permanent bool, maxErrors int) worker.Item[Msg] {
+	f.t.Helper()
+	it := f.take(NewMsg(), t0)
+	var got worker.Item[Msg]
+	for range 2 {
+		var err error
+		if got, err = f.store.Fail(f.t.Context(), worker.ClaimOf(it), "boom", permanent, maxErrors, t0); err != nil {
+			f.t.Fatalf("Fail() error = %v", err)
+		}
+	}
+	return got
+}
+
+func failTwice(f *fixture) {
+	if got := failAgain(f, false, 5); got.Status != worker.StatusRunning || got.Failures != 1 {
+		f.t.Errorf("item = %s with %d failures, want running with 1", got.Status, got.Failures)
+	}
+}
+
+func failPermanentTwice(f *fixture) {
+	if got := failAgain(f, true, 5); got.Status != worker.StatusFailed || got.Failures != 1 {
+		f.t.Errorf("item = %s with %d failures, want failed with 1", got.Status, got.Failures)
+	}
+}
+
+func failAtLimitTwice(f *fixture) {
+	if got := failAgain(f, false, 1); got.Status != worker.StatusFailed || got.Failures != 1 {
+		f.t.Errorf("item = %s with %d failures, want failed with 1", got.Status, got.Failures)
+	}
+}
+
+func releaseFinalizing(f *fixture) {
+	it := f.take(NewMsg(), t0)
+	c := worker.ClaimOf(it)
+	if err := f.store.Finalize(f.t.Context(), c, lease, t0); err != nil {
+		f.t.Fatalf("Finalize() error = %v", err)
+	}
+	at := t0.Add(time.Minute)
+	if err := f.store.Release(f.t.Context(), c, at); err != nil {
+		f.t.Fatalf("Release() error = %v", err)
+	}
+	if got := f.get(it.Message); got.ReleasedAttempt != 1 || !got.LeaseUntil.Equal(at) {
+		f.t.Errorf("item = %+v, want attempt 1 released at %v", got, at)
+	}
+}
+
+func retakeWritesReason(f *fixture) {
+	it := f.take(NewMsg(), t0)
+	got, err := f.store.Retake(f.t.Context(), it, true, 1, lease, t0.Add(lease+time.Second))
+	if err != nil {
+		f.t.Fatalf("Retake() error = %v", err)
+	}
+	if want := "gobworker: lease ran out before the attempt ended"; got.FailureReason != want {
+		f.t.Errorf("reason = %q, want %q", got.FailureReason, want)
 	}
 }
 

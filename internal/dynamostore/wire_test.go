@@ -2,6 +2,7 @@ package dynamostore_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -209,7 +210,7 @@ func TestTable_FailingWrites_CopyTheServiceToFailedIn(t *testing.T) {
 				_, err := tb.Retake(t.Context(), seen, true, 1, 5*time.Minute, wireNow)
 				return err
 			},
-			want: "SET #failures = :failures, #status = :failed, #finished = :now, #expires = :expires, #failedIn = #service",
+			want: "SET #failures = :failures, #status = :failed, #finished = :now, #expires = :expires, #failedIn = #service, #reason = :reason",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -302,5 +303,31 @@ func TestTable_TakeWithMetaKeyFailedIn_Rejected(t *testing.T) {
 	want := `gobworker: invalid message: dynamostore: meta key "failed_in" is an item attribute`
 	if err == nil || err.Error() != want {
 		t.Errorf("Take() error = %v, want %s", err, want)
+	}
+}
+
+// appliedAPI refuses each update as DynamoDB does when item already holds it.
+type appliedAPI struct{ recordingAPI }
+
+func (a *appliedAPI) UpdateItem(context.Context, *dynamodb.UpdateItemInput, ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	return nil, &types.ConditionalCheckFailedException{Item: a.item}
+}
+
+func TestTable_FailAlreadyWritten_ReturnsTheItem(t *testing.T) {
+	item := failedItem("TENANT#t-1#JOB#job-1")
+	item["failure_attempt"] = n("1")
+	api := &appliedAPI{recordingAPI{item: item}}
+	got, err := table(t, api, codec{}, opts).Fail(t.Context(), worker.Claim{Partition: "TENANT#t-1", JobID: "job-1", Attempt: 1}, "boom", true, 5, wireNow)
+	if err != nil || got.Status != worker.StatusFailed || got.Failures != 1 {
+		t.Errorf("Fail() = %+v, %v, want the failed item", got, err)
+	}
+}
+
+func TestTable_FailOfAnEarlierAttempt_Conflicts(t *testing.T) {
+	item := running("1")
+	item["attempt"], item["failure_attempt"] = n("2"), n("1")
+	api := &appliedAPI{recordingAPI{item: item}}
+	if _, err := table(t, api, codec{}, opts).Fail(t.Context(), worker.Claim{Partition: "TENANT#t-1", JobID: "job-1", Attempt: 1}, "boom", false, 5, wireNow); !errors.Is(err, worker.ErrConflict) {
+		t.Errorf("Fail() error = %v, want ErrConflict", err)
 	}
 }

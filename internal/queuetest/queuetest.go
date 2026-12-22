@@ -23,13 +23,14 @@ type fixture struct {
 func Run(t *testing.T, newQueue func(t *testing.T, maxReceives int) worker.Queue) {
 	t.Helper()
 	for name, fn := range map[string]func(*fixture){
-		"receive counts from one":          receiveCountsFromOne,
-		"shown again with the next count":  shownAgain,
-		"delete removes the message":       deleteRemoves,
-		"requeue starts the count over":    requeueStartsOver,
-		"limits report the receive limit":  limitsReport,
-		"given up after the receive limit": givenUp,
-		"deleted on the last receive":      deletedOnLastReceive,
+		"receive counts from one":             receiveCountsFromOne,
+		"shown again with the next count":     shownAgain,
+		"delete removes the message":          deleteRemoves,
+		"requeue starts the count over":       requeueStartsOver,
+		"send rejects a delay over the limit": sendOverMaxDelay,
+		"limits report the receive limit":     limitsReport,
+		"given up after the receive limit":    givenUp,
+		"deleted on the last receive":         deletedOnLastReceive,
 	} {
 		t.Run(name, func(t *testing.T) { fn(&fixture{t: t, queue: newQueue(t, limit)}) })
 	}
@@ -110,6 +111,16 @@ func requeueStartsOver(f *fixture) {
 		f.t.Fatalf("Delete() error = %v", err)
 	}
 	f.empty()
+}
+
+func sendOverMaxDelay(f *fixture) {
+	longest := f.queue.Limits().MaxDelay
+	if longest == 0 {
+		f.t.Skip("the queue bounds no delay")
+	}
+	if err := f.queue.Send(f.t.Context(), []byte(body), longest+time.Second); err == nil {
+		f.t.Error("Send() over the maximum delay succeeded")
+	}
 }
 
 func limitsReport(f *fixture) {

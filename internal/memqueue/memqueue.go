@@ -86,8 +86,11 @@ func (q *Queue) Messages() []Message {
 	return out
 }
 
-// Send adds a message that becomes visible after delay, capped at the maximum delay.
+// Send adds a message that becomes visible after delay. It rejects a delay over Limits.MaxDelay, as SQS does.
 func (q *Queue) Send(_ context.Context, body []byte, delay time.Duration) error {
+	if limit := q.opts.Limits.MaxDelay; limit > 0 && delay > limit {
+		return fmt.Errorf("memqueue: delay %v is longer than %v", delay, limit)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	now := q.opts.Now()

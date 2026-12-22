@@ -42,6 +42,7 @@ Out of scope:
 - The queue delivers at least once and may reorder messages. Handlers must be idempotent
 - `cloudevent` follows CloudEvents 1.0.2: the core specification and its JSON event format
 - The store has conditional writes on one item and strongly consistent reads
+- The clocks of the workers are synchronized. A worker compares a lease that another worker wrote with its own clock, so a clock that is ahead takes a job over early, and a clock that is behind takes it over late
 - The store compares lease times as strings. `Options.Location` must therefore have a fixed offset (no change between 1970 and 2100), and every writer must use the same location
 - Other programs read the DynamoDB attributes, the metric names, and the attribute names and their values. Tests fix these with literal values, and they change only as a breaking change
 
@@ -128,7 +129,7 @@ The loop keeps no record of which subscriber succeeded. A failure therefore rede
 
 The stop signal reaches every running job, and `Run` returns after the last handler returns. `Once` handles one message. It refuses a loop with several queues, because it would otherwise have to pick one of them.
 
-Task protection is shared by the workers, because the protector protects the whole process. Each running job with a `Spec.Protect` holds a deadline, which is the job's start plus `Spec.Protect`. The process is protected up to the latest deadline among the running jobs. When a job starts, and on a heartbeat, the loop calls the protector only if that deadline is later than the current protection. A job that starts later therefore extends the protection, and a job that ends sooner does not shorten it. The protection is removed once, when the last job that holds a deadline ends. Each call to the protector gets a deadline of `CallTimeout`, for two reasons: the handler's context has no deadline, and the calls are made under the lock that the workers share.
+Task protection is shared by the workers, because the protector protects the whole process. Each running job with a `Spec.Protect` holds a deadline, which is the job's start plus `Spec.Protect`. The process is protected up to the latest deadline among the running jobs. When a job starts, and on a heartbeat, the loop calls the protector only if that deadline is later than the current protection. A job that starts later therefore extends the protection, and a job that ends sooner does not shorten it. The protection is removed once, when the last job that holds a deadline ends. A call that failed may still have taken effect. After a failed `Protect`, the loop therefore removes the protection as after a successful one, and after a failed `Unprotect`, the next job sets the protection again. Each call to the protector gets a deadline of `CallTimeout`, for two reasons: the handler's context has no deadline, and the calls are made under the lock that the workers share.
 
 ### Dispatching
 
@@ -170,7 +171,7 @@ A decoded job must have an ID without `#`, and a kind. The loop treats a job wit
 - A live lease: another worker is running the job, and the loop sends the message again after the rest of the lease
 - An expired lease: the loop takes the job over with `Retake`
 
-`Retake` is conditional on the attempt and the failure count that the loop read, so two workers that see the same expired lease cannot both take the job. A takeover counts as a failure when the earlier attempt was neither released nor failed, because in that case the worker was killed or the handler stopped between steps. At `MaxErrors` the job fails.
+`Retake` is conditional on the attempt and the failure count that the loop read, so two workers that see the same expired lease cannot both take the job. A takeover counts as a failure when the earlier attempt was neither released nor failed, because in that case the worker was killed or the handler stopped between steps. At `MaxErrors` the job fails, and the failure reason says that the lease ran out.
 
 While the handler runs, the loop reads the item every `Heartbeat`, keeps the message invisible for the rest of the lease, and reports the job as overdue past `Timeout`. `New` rejects a `Heartbeat` that is not shorter than `Options.Lease`. With such a heartbeat, the visibility that is set from the lease would run out before the first heartbeat, and the message would come back while its job still holds the lease.
 
@@ -178,7 +179,9 @@ The handler extends the lease through `Task.Checkpoint` or `Task.Step`. Both als
 
 A handler ends the job with `Finalize` and then `Finish`. `Finalize` moves the item to `finalizing`. After that, a cancel request no longer applies. `Finish` accepts only a finalizing item. A finalizing item whose lease runs out goes back to `running` when it is taken over.
 
-A handler that returns nil without a terminal item leaves the message to redelivery. When a handler returns an error, the loop counts a failure and requeues the message after the kind's backoff. A `Permanent` error fails the job at once. On the stop signal, `Step` and `Parallel` return `ErrReleased`. The loop then writes `Release`, and the next worker takes the job without counting a failure.
+A client that loses the answer to a write sends the write again, and the second write then finds the item already changed. When `Finalize`, `Finish` or `MarkCanceled` of `Task` gets `ErrConflict`, the task reads the item. If the item is in the state that this attempt was writing, the write counts as done. The stores do the same for `Fail`: one attempt counts one failure, and a second `Fail` returns the item as the first one left it.
+
+A handler that returns nil without a terminal item leaves the message to redelivery. When a handler returns an error, the loop counts a failure and requeues the message after the kind's backoff. A `Permanent` error fails the job at once. On the stop signal, `Step` and `Parallel` return `ErrReleased`. The loop then writes `Release`, and the next worker takes the job without counting a failure. The stop signal does not cancel the calls that take a job, because a canceled take may have been written. A job that was taken after the signal is released without starting its handler.
 
 `Spec.Protect` asks the `Protector` to keep the process from scale-in for that long while the job runs. `Spec.Protect` must be at least the kind's timeout, so that the protection does not end while the job is expected to run. `Run` checks every kind, including the trigger kinds, against `Protector.Limits`. The bounds belong to the driver (ECS allows 1 minute to 48 hours). Without a protector nothing is checked.
 
@@ -257,6 +260,8 @@ A short task is registered with `AddScheduledFunc` and runs inside the trigger j
 
 A long task is registered with `AddScheduledJobs`. It lists the units for the period and sends one job per unit. `RunCodec.Scheduled` builds each job, with an ID that is derived from the schedule, the scheduled time and the unit key. Each unit is therefore retried and reported on its own.
 
+A failed run is tried again with the backoff only when its period is a day. A run of a shorter period fails at once and leaves the work to the next run, and `Trigger` refuses `--attempt` for it. This also holds for a long task that could not send one of its units: the units that were sent run, and the library does not send the missing one for that period.
+
 ### Stored item
 
 `dynamostore` keeps one item per job, at `pk = <partition>#JOB#<job ID>` and `sk = JOB`. The library's attributes have fixed names. The meta that `ItemCodec.Fields` returns adds string attributes, and it is rejected if one of its keys collides with a library attribute. Times use `2006-01-02T15:04:05.000000Z07:00` in `Options.Location`. This layout sorts as a string when the offset is fixed. Terminal writes set `expires_at` to the end time plus `Retention`, for DynamoDB TTL.
@@ -273,7 +278,7 @@ Each received message is one `worker.handle` span and one record of `<prefix>.wo
 
 Failures have no counter. They are counted from the histograms by attribute, so a rate and its total come from one metric. A job that never returns records no histogram. Two cases therefore have counters: a takeover that counts a failure has `<prefix>.worker.lease_expired`, and a take that runs past its timeout has `<prefix>.worker.overdue`.
 
-`<prefix>.job.status` and `<prefix>.job.duration` come from the receive that ended the job, and only when the attempt is that receive's own. A handler whose job was taken over finds that the newer attempt ended the item, and reports neither.
+`<prefix>.job.status` and `<prefix>.job.duration` come from the receive that ended the job, and only when the attempt is that receive's own. A handler whose job was taken over finds that the newer attempt ended the item, and reports neither. A takeover at the failure limit keeps the attempt, so a handler that finds its item `failed` reports neither as well.
 
 `Options.Semconv` adds the OpenTelemetry messaging conventions to the handle span, and adds two of their metrics. The queue driver supplies `messaging.system.name` through `QueueLimits.System`, so `internal/worker` names no messaging system. `Run` rejects `Semconv` on a queue that reports no system. [operability.md](operability.md) explains how an operator reads these signals and what to alarm on.
 
@@ -325,6 +330,7 @@ Failures have no counter. They are counted from the histograms by attribute, so 
 - `EventKey` has no fourth part, such as a tenant in addition to the source. A caller that needs one joins it into the source or the ID, and has to keep that join unambiguous itself. The length prefixes do this only for the three parts. A list of further parts is not decided until a caller needs one. Adding such a list must leave the key of a call without further parts unchanged.
 - `cloudevent.Encode` does not check that `source` is a URI-reference, or that the body fits the queue's message size.
 - `cloudevent.Event` has no `subject`, `time`, `dataschema` or extension attributes. Fields can be added to it without breaking callers. This is not decided until a caller needs one.
+- A `Take` or a `Retake` that was written, but whose answer was lost, leaves the item `running` with no worker on it. The job then waits for the lease, and the next takeover counts a failure. The item does not say which worker wrote it, so a worker cannot tell its own take from another worker's. A stored token for each take would settle this. It would be a new attribute, and it is not decided (2026-12-22).
 - A failed `Protect` is logged and tried again at the next heartbeat, and the job runs unprotected in between. A failed `Unprotect` is tried again before the next receive.
 - `sqsqueue.Resolve` takes the error codes `AccessDenied` and `AccessDeniedException` as a denial. The SQS documentation names both. No test ran against SQS with a role that lacks `sqs:GetQueueAttributes`.
 

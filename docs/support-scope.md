@@ -7,6 +7,8 @@ The library promises and requires the following, whatever the drivers are:
 - Handlers, subscribers, the codecs, `Now` and `Rand` must be safe for concurrent use when a queue has a concurrency above 1 or when there are several queues
 - A job handler must write each checkpoint before its lease runs out. After the lease runs out, another worker takes the job over, and both workers run the job at the same time. A short scheduled task writes no checkpoint, so it must end within the lease given to `AddScheduledFunc` (`Options.Lease` when that lease is zero)
 - The queue needs a redrive policy and a visibility timeout that is longer than the longest subscriber, as described under [sqsqueue](deployment.md#sqsqueue)
+- The clocks of the workers must be synchronized, because each worker compares leases with its own clock
+- A scheduled task whose period is shorter than a day is not retried when a run fails. The next run does the work
 - A handler that runs past `Timeout` is not stopped. The job is marked as overdue in the telemetry
 - A store that keeps failing uses up the message's receives, and the message can move to the dead-letter queue
 - The API may change before v1

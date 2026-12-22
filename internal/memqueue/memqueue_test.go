@@ -10,7 +10,7 @@ import (
 
 func TestQueue_Conformance(t *testing.T) {
 	queuetest.Run(t, func(_ *testing.T, maxReceives int) worker.Queue {
-		return memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxReceives: maxReceives}})
+		return memqueue.New(memqueue.Options{Limits: worker.QueueLimits{MaxDelay: memqueue.DefaultMaxDelay, MaxReceives: maxReceives}})
 	})
 }
 

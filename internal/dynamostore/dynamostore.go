@@ -198,6 +198,11 @@ func (t *Table[M]) Retake(ctx context.Context, seen worker.Item[M], countFailure
 		in.ExpressionAttributeNames["#service"] = attrService
 		in.ExpressionAttributeValues[":failed"] = str(string(worker.StatusFailed))
 		in.ExpressionAttributeValues[":expires"] = t.expiresAt(now)
+		if countFailure {
+			in.UpdateExpression = new(*in.UpdateExpression + ", #reason = :reason")
+			in.ExpressionAttributeNames["#reason"] = attrFailureReason
+			in.ExpressionAttributeValues[":reason"] = str(worker.LeaseExpiredReason)
+		}
 	} else {
 		in.UpdateExpression = new("SET #failures = :failures, #attempt = :next, #lease = :leaseUntil, #status = :running")
 		in.ExpressionAttributeValues[":next"] = num(int64(seen.Attempt + 1))
@@ -238,7 +243,7 @@ func (t *Table[M]) CancelExpired(ctx context.Context, c worker.Claim, now time.T
 func (t *Table[M]) Release(ctx context.Context, c worker.Claim, now time.Time) error {
 	_, err := t.update(ctx, c.Partition, c.JobID, &dynamodb.UpdateItemInput{
 		UpdateExpression:    new("SET #released = :attempt, #lease = :now"),
-		ConditionExpression: new("#status IN (:running, :canceling) AND #attempt = :attempt"),
+		ConditionExpression: new("#status IN (:running, :canceling, :finalizing) AND #attempt = :attempt"),
 		ExpressionAttributeNames: map[string]string{
 			"#status":   attrStatus,
 			"#attempt":  attrAttempt,
@@ -246,10 +251,11 @@ func (t *Table[M]) Release(ctx context.Context, c worker.Claim, now time.Time) e
 			"#lease":    attrLeaseUntil,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":running":   str(string(worker.StatusRunning)),
-			":canceling": str(string(worker.StatusCanceling)),
-			":attempt":   num(int64(c.Attempt)),
-			":now":       str(t.formatTime(now)),
+			":running":    str(string(worker.StatusRunning)),
+			":canceling":  str(string(worker.StatusCanceling)),
+			":finalizing": str(string(worker.StatusFinalizing)),
+			":attempt":    num(int64(c.Attempt)),
+			":now":        str(t.formatTime(now)),
 		},
 	})
 	return err
@@ -257,7 +263,8 @@ func (t *Table[M]) Release(ctx context.Context, c worker.Claim, now time.Time) e
 
 // Fail counts in one update and fails in a second; a crash between them leaves the limit to the
 // next Retake. A permanent failure fails in one update, except while canceling, where the loop
-// ends the job as canceled.
+// ends the job as canceled. The SDK sends a write again when its answer was lost, so a conflict with
+// this attempt's own failure is that failure.
 func (t *Table[M]) Fail(ctx context.Context, c worker.Claim, reason string, permanent bool, maxErrors int, now time.Time) (worker.Item[M], error) {
 	if permanent {
 		it, err := t.failNow(ctx, c, reason, now)
@@ -265,9 +272,9 @@ func (t *Table[M]) Fail(ctx context.Context, c worker.Claim, reason string, perm
 			return it, err
 		}
 	}
-	out, err := t.update(ctx, c.Partition, c.JobID, &dynamodb.UpdateItemInput{
+	out, err := t.updateFailure(ctx, c, &dynamodb.UpdateItemInput{
 		UpdateExpression:    new("SET #failures = #failures + :one, #failureAttempt = :attempt, #reason = :reason, #lease = :now"),
-		ConditionExpression: new("#status IN (:running, :canceling, :finalizing) AND #attempt = :attempt"),
+		ConditionExpression: new("#status IN (:running, :canceling, :finalizing) AND #attempt = :attempt AND " + notFailedYet),
 		ExpressionAttributeNames: map[string]string{
 			"#status":         attrStatus,
 			"#attempt":        attrAttempt,
@@ -294,10 +301,10 @@ func (t *Table[M]) Fail(ctx context.Context, c worker.Claim, reason string, perm
 	if err != nil {
 		return worker.Item[M]{}, err
 	}
-	if it.Status == worker.StatusCanceling || it.Failures < maxErrors {
+	if it.Status == worker.StatusCanceling || it.Status.Terminal() || it.Failures < maxErrors {
 		return it, nil
 	}
-	out, err = t.update(ctx, c.Partition, c.JobID, &dynamodb.UpdateItemInput{
+	out, err = t.updateFailure(ctx, c, &dynamodb.UpdateItemInput{
 		UpdateExpression:    new("SET #status = :failed, #finished = :now, #expires = :expires, #failedIn = #service"),
 		ConditionExpression: new("#status IN (:running, :finalizing) AND #attempt = :attempt"),
 		ExpressionAttributeNames: map[string]string{
@@ -324,11 +331,29 @@ func (t *Table[M]) Fail(ctx context.Context, c worker.Claim, reason string, perm
 	return t.decode(c.Partition, c.JobID, out)
 }
 
+// notFailedYet keeps a write sent twice from counting twice.
+const notFailedYet = "(attribute_not_exists(#failureAttempt) OR #failureAttempt <> :attempt)"
+
+// updateFailure returns the item as it is when it already holds the failure of c's attempt.
+func (t *Table[M]) updateFailure(ctx context.Context, c worker.Claim, in *dynamodb.UpdateItemInput) (map[string]types.AttributeValue, error) {
+	out, err := t.update(ctx, c.Partition, c.JobID, in)
+	cerr, ok := errors.AsType[*conflictError](err)
+	if !ok {
+		return out, err
+	}
+	attempt, aerr := intOf(cerr.item[attrAttempt])
+	failed, ferr := intOf(cerr.item[attrFailureAttempt])
+	if aerr != nil || ferr != nil || attempt != c.Attempt || failed != c.Attempt {
+		return nil, err
+	}
+	return cerr.item, nil
+}
+
 func (t *Table[M]) failNow(ctx context.Context, c worker.Claim, reason string, now time.Time) (worker.Item[M], error) {
-	out, err := t.update(ctx, c.Partition, c.JobID, &dynamodb.UpdateItemInput{
+	out, err := t.updateFailure(ctx, c, &dynamodb.UpdateItemInput{
 		UpdateExpression: new("SET #failures = #failures + :one, #failureAttempt = :attempt, #reason = :reason, #lease = :now, " +
 			"#status = :failed, #finished = :now, #expires = :expires, #failedIn = #service"),
-		ConditionExpression: new("#status IN (:running, :finalizing) AND #attempt = :attempt"),
+		ConditionExpression: new("#status IN (:running, :finalizing) AND #attempt = :attempt AND " + notFailedYet),
 		ExpressionAttributeNames: map[string]string{
 			"#status":         attrStatus,
 			"#attempt":        attrAttempt,
@@ -537,7 +562,10 @@ func (t *Table[M]) Failed(ctx context.Context, service string, since time.Time) 
 	}
 }
 
-type conflictError struct{ status worker.Status }
+type conflictError struct {
+	status worker.Status
+	item   map[string]types.AttributeValue
+}
 
 func (c *conflictError) Error() string {
 	return fmt.Sprintf("%v: %s", worker.ErrConflict, c.status)
@@ -554,7 +582,7 @@ func (t *Table[M]) update(ctx context.Context, partition, jobID string, in *dyna
 		if len(ccf.Item) == 0 {
 			return nil, worker.ErrNotFound
 		}
-		return nil, &conflictError{status: worker.Status(stringOf(ccf.Item[attrStatus]))}
+		return nil, &conflictError{status: worker.Status(stringOf(ccf.Item[attrStatus])), item: ccf.Item}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("dynamostore: can't update the job item: %w", err)

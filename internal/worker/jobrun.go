@@ -31,6 +31,8 @@ func (l *Loop[M]) handleJob(ctx context.Context, d *delivery[M], m M) {
 
 // claim takes the item. When it can't, it settles the message and returns false.
 func (l *Loop[M]) claim(ctx context.Context, d *delivery[M], m M, spec Spec[M]) (Item[M], bool) {
+	// A take cut off by the stop signal may have been written, and nobody would hold it.
+	ctx = context.WithoutCancel(ctx)
 	lease := spec.Lease
 	now := l.now()
 	tctx, cancel := context.WithTimeout(ctx, l.opts.CallTimeout)
@@ -67,7 +69,7 @@ func (l *Loop[M]) claim(ctx context.Context, d *delivery[M], m M, spec Spec[M]) 
 	err = l.store.CancelExpired(cctx, it.claim(), now)
 	cancel()
 	if err != nil {
-		d.retry(ctx, failStore, "can't finish the cancellation", "error", err)
+		d.retry(ctx, writeFailure(err), "can't finish the cancellation", "error", err)
 		return it, false
 	}
 	it.Status, it.FinishedAt = StatusCanceled, now
@@ -83,7 +85,7 @@ func (l *Loop[M]) retake(ctx context.Context, d *delivery[M], seen Item[M], maxE
 	it, err := l.store.Retake(rctx, seen, countFailure, maxErrors, lease, now)
 	cancel()
 	if err != nil {
-		d.retry(ctx, failStore, "can't take the job item over", "error", err)
+		d.retry(ctx, writeFailure(err), "can't take the job item over", "error", err)
 		return it, false
 	}
 	if countFailure {
@@ -108,6 +110,10 @@ type jobRun[M Message] struct {
 	claim Claim
 	// extending false leaves the message to redelivery.
 	extending bool
+	// expired means the last tick saw the lease run out.
+	expired bool
+	// protectUntil is the start of the job plus Spec.Protect.
+	protectUntil time.Time
 	// deleted means a tick saw a terminal item and deleted the message.
 	deleted  bool
 	stopping bool
@@ -121,6 +127,10 @@ func (l *Loop[M]) run(ctx context.Context, d *delivery[M], spec Spec[M], it Item
 	d.logger = d.logger.With("attempt", it.Attempt)
 	jr := &jobRun[M]{l: l, d: d, spec: spec, claim: it.claim(), extending: true, overdueAt: it.CreatedAt.Add(spec.Timeout)}
 	hctx := l.codec.Context(context.WithoutCancel(ctx), it.Message)
+	if ctx.Err() != nil {
+		jr.released(hctx)
+		return
+	}
 	d.extend(hctx, it.LeaseUntil)
 	l.protect(hctx, jr)
 
@@ -163,25 +173,35 @@ func (jr *jobRun[M]) tick(ctx context.Context) {
 	}
 	switch {
 	case cur.Status.Terminal():
-		if cur.Attempt == jr.claim.Attempt {
-			jr.d.terminated(ctx, cur)
-		}
+		jr.ended(ctx, cur)
 		jr.d.ack(ctx)
 		jr.deleted, jr.extending = true, false
 	case cur.Attempt != jr.claim.Attempt:
 		jr.d.logger.WarnContext(ctx, "another worker took the job over", "current_attempt", cur.Attempt)
 		jr.extending = false
 	case cur.LeaseUntil.Before(jr.l.now()):
-		jr.d.logger.ErrorContext(ctx, "lease expired and is not extended; stopping visibility extension")
-		jr.extending = false
+		if !jr.expired {
+			jr.d.logger.ErrorContext(ctx, "lease expired and is not extended; stopping visibility extension")
+		}
+		jr.expired = true
 		jr.l.release(ctx, jr)
 	default:
+		// A late checkpoint renews the lease when no other worker took the job over.
+		jr.expired = false
 		jr.d.extend(ctx, cur.LeaseUntil)
 		jr.overdue(ctx, cur)
 		// Not after the stop signal.
 		if !jr.stopping {
 			jr.l.protect(ctx, jr)
 		}
+	}
+}
+
+// ended records the end of the job when this attempt wrote it. The handler never writes failed, so a
+// failed item is another worker's takeover at the limit, which keeps the attempt.
+func (jr *jobRun[M]) ended(ctx context.Context, cur Item[M]) {
+	if cur.Attempt == jr.claim.Attempt && cur.Status != StatusFailed {
+		jr.d.terminated(ctx, cur)
 	}
 }
 
@@ -230,10 +250,7 @@ func (jr *jobRun[M]) finished(ctx context.Context) {
 		jr.d.keep(ctx, kind, "handler returned without a terminal item", "status", cur.Status)
 		return
 	}
-	// A handler whose job was taken over finds the item ended by the newer attempt.
-	if cur.Attempt == jr.claim.Attempt {
-		jr.d.terminated(ctx, cur)
-	}
+	jr.ended(ctx, cur)
 	jr.d.ack(ctx)
 }
 
@@ -282,7 +299,11 @@ func (e *panicError) Error() string { return "gobworker: panicked (" + e.cause +
 func (l *Loop[M]) invoke(ctx context.Context, logger *slog.Logger, fn func() error) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			logger.ErrorContext(ctx, "handler panicked", "cause_type", fmt.Sprintf("%T", p), "stack", string(debug.Stack()))
+			stack := debug.Stack()
+			if u, ok := p.(*unitPanic); ok {
+				p, stack = u.value, u.stack
+			}
+			logger.ErrorContext(ctx, "handler panicked", "cause_type", fmt.Sprintf("%T", p), "stack", string(stack))
 			err = &panicError{cause: fmt.Sprintf("%T", p)}
 		}
 	}()
