@@ -22,8 +22,7 @@ func (missing) GetQueueUrl(context.Context, *sqs.GetQueueUrlInput, ...func(*sqs.
 // Resolve fails on a missing queue, so worker.New refuses to start.
 func TestResolve_MissingQueue_Fails(t *testing.T) {
 	q, err := sqsqueue.Resolve(t.Context(), missing{}, "imports")
-	var notExist *types.QueueDoesNotExist
-	if q != nil || !errors.As(err, &notExist) {
+	if _, ok := errors.AsType[*types.QueueDoesNotExist](err); q != nil || !ok {
 		t.Errorf("Resolve() = %v, %v, want no queue and a QueueDoesNotExist", q, err)
 	}
 	want := "sqsqueue: can't resolve queue imports: QueueDoesNotExist: The specified queue does not exist."

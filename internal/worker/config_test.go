@@ -90,9 +90,12 @@ func TestLoop_EventOfSecondRegistry_Handled(t *testing.T) {
 	}
 }
 
+//declscope:shared
 func handled(context.Context, any) (time.Duration, error) { return 0, nil }
 
 // clashing returns two registries given the same registration.
+//
+//declscope:shared
 func clashing(t *testing.T, register func(*registry.Registry[msg]) error, periods ...job.Period) []*registry.Registry[msg] {
 	t.Helper()
 	a, b := registry.New[msg](periods...), registry.New[msg](periods...)

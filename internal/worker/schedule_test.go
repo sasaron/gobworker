@@ -17,11 +17,14 @@ import (
 
 // The schedule tests run in a fixed offset other than UTC, with a layout that has no "Z".
 var (
-	zone      = time.FixedZone("UTC+9", 9*60*60)
-	layout    = "2006-01-02T15:04:05-07:00"
+	zone   = time.FixedZone("UTC+9", 9*60*60)
+	layout = "2006-01-02T15:04:05-07:00"
+	//declscope:shared
 	schedOpts = job.Options{Location: zone, TimeLayout: layout}
-	hourly    = job.Period{Name: "hourly", Every: time.Hour}
-	daily     = job.Period{Name: "daily", Every: 24 * time.Hour}
+	//declscope:shared
+	hourly = job.Period{Name: "hourly", Every: time.Hour}
+	//declscope:shared
+	daily = job.Period{Name: "daily", Every: 24 * time.Hour}
 )
 
 func format(t time.Time) string { return t.In(zone).Format(layout) }

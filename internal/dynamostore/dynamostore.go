@@ -30,7 +30,7 @@ type API interface {
 	Query(context.Context, *dynamodb.QueryInput, ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error)
 }
 
-// Table is a worker.Store on one DynamoDB table. It is safe for concurrent use.
+// Table is a job.Store on one DynamoDB table. It is safe for concurrent use.
 type Table[M job.Message] struct {
 	api       API
 	name      string
@@ -566,29 +566,14 @@ func (t *Table[M]) Failed(ctx context.Context, service string, since time.Time) 
 	return func(yield func(job.Item[M], error) bool) {
 		var start map[string]types.AttributeValue
 		for {
-			out, err := t.api.Query(ctx, &dynamodb.QueryInput{
-				TableName:                 &t.name,
-				IndexName:                 new(failedIndex),
-				KeyConditionExpression:    new("#failedIn = :service AND #finished >= :since"),
-				ExpressionAttributeNames:  map[string]string{"#failedIn": attrFailedIn, "#finished": attrFinishedAt},
-				ExpressionAttributeValues: map[string]types.AttributeValue{":service": str(service), ":since": str(t.formatTime(since))},
-				ScanIndexForward:          new(false),
-				ExclusiveStartKey:         start,
-			})
+			out, err := t.failedKeys(ctx, service, since, start)
 			if err != nil {
 				yield(job.Item[M]{}, fmt.Errorf("dynamostore: can't list the failed jobs: %w", err))
 				return
 			}
 			for _, row := range out.Items {
-				// A partition may contain the infix; a job ID has no '#'.
-				key := stringOf(row[attrPK])
-				i := strings.LastIndex(key, jobInfix)
-				if i < 0 {
-					continue
-				}
-				// The index trails the table and holds keys only.
-				it, err := t.Get(ctx, key[:i], key[i+len(jobInfix):])
-				if errors.Is(err, job.ErrNotFound) || err == nil && it.Status != job.StatusFailed {
+				it, ok, err := t.failedItem(ctx, row)
+				if !ok {
 					continue
 				}
 				if !yield(it, err) || err != nil {
@@ -600,6 +585,35 @@ func (t *Table[M]) Failed(ctx context.Context, service string, since time.Time) 
 			}
 		}
 	}
+}
+
+// failedKeys reads one page of the index, which holds keys only.
+func (t *Table[M]) failedKeys(ctx context.Context, service string, since time.Time, start map[string]types.AttributeValue) (*dynamodb.QueryOutput, error) {
+	return t.api.Query(ctx, &dynamodb.QueryInput{
+		TableName:                 &t.name,
+		IndexName:                 new(failedIndex),
+		KeyConditionExpression:    new("#failedIn = :service AND #finished >= :since"),
+		ExpressionAttributeNames:  map[string]string{"#failedIn": attrFailedIn, "#finished": attrFinishedAt},
+		ExpressionAttributeValues: map[string]types.AttributeValue{":service": str(service), ":since": str(t.formatTime(since))},
+		ScanIndexForward:          new(false),
+		ExclusiveStartKey:         start,
+	})
+}
+
+// failedItem reads the item of an index row. ok is false for a row to skip: the index trails the
+// table, so the item may be gone or no longer failed.
+func (t *Table[M]) failedItem(ctx context.Context, row map[string]types.AttributeValue) (it job.Item[M], ok bool, err error) {
+	// A partition may contain the infix; a job ID has no '#'.
+	key := stringOf(row[attrPK])
+	i := strings.LastIndex(key, jobInfix)
+	if i < 0 {
+		return job.Item[M]{}, false, nil
+	}
+	it, err = t.Get(ctx, key[:i], key[i+len(jobInfix):])
+	if errors.Is(err, job.ErrNotFound) || err == nil && it.Status != job.StatusFailed {
+		return job.Item[M]{}, false, nil
+	}
+	return it, true, err
 }
 
 type conflictError struct {

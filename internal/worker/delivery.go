@@ -6,24 +6,30 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/sasaron/gobworker/internal/job"
-	"github.com/sasaron/gobworker/internal/telemetry"
-
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/sasaron/gobworker/internal/job"
+	"github.com/sasaron/gobworker/internal/telemetry"
 )
 
 // delivery is one received message and how it ends: ack (delete), requeue (send again and delete),
 // retry (extend visibility and keep), or keep (leave as is).
+//
+//declscope:shared
 type delivery[M job.Message] struct {
-	l      *Loop[M]
-	ln     *lane[M]
+	//declscope:private
+	l  *Loop[M]
+	ln *lane[M]
+	//declscope:private
 	r      job.Received
 	logger *slog.Logger
 	span   trace.Span
 	// typ is the decoded type, empty when unread.
+	//
+	//declscope:private
 	typ string
 	// What the handle span and the duration record say; empty ones are left out.
 	outcome, failure, requeueReason, jobKind, jobStatus string
@@ -34,12 +40,15 @@ func (d *delivery[M]) settled(outcome string) {
 	d.span.SetAttributes(attribute.String(d.l.names.Outcome, outcome))
 }
 
+//declscope:shared
 func (d *delivery[M]) fail(kind string) {
 	d.failure = kind
 	d.span.SetAttributes(attribute.String(d.l.names.Failure, kind))
 }
 
 // ack deletes even after the stop signal; an undeleted message comes back and uses up a receive.
+//
+//declscope:shared
 func (d *delivery[M]) ack(ctx context.Context) {
 	d.settled("ack")
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.l.opts.CallTimeout)
@@ -53,6 +62,7 @@ func (d *delivery[M]) ack(ctx context.Context) {
 	}
 }
 
+//declscope:shared
 func (d *delivery[M]) requeue(ctx context.Context, reason string, delay time.Duration) {
 	d.settled("requeue")
 	d.requeueReason = reason
@@ -66,6 +76,8 @@ func (d *delivery[M]) requeue(ctx context.Context, reason string, delay time.Dur
 
 // keep leaves the visibility as is. Only a code fix lets it through, so it comes back after the
 // visibility timeout and moves to the dead-letter queue at the maximum receive count.
+//
+//declscope:shared
 func (d *delivery[M]) keep(ctx context.Context, kind, why string, args ...any) {
 	d.settled("keep")
 	d.fail(kind)
@@ -75,6 +87,8 @@ func (d *delivery[M]) keep(ctx context.Context, kind, why string, args ...any) {
 
 // retry is for a failure that waiting can fix: it extends the visibility by the receive count. If
 // that fails, the current visibility stands.
+//
+//declscope:shared
 func (d *delivery[M]) retry(ctx context.Context, kind, why string, args ...any) {
 	d.settled("retry")
 	d.fail(kind)
@@ -97,6 +111,7 @@ func redeliveryVisibility(base, maxVisibility time.Duration, receiveCount int) t
 	return min(d, maxVisibility)
 }
 
+//declscope:shared
 func (d *delivery[M]) extend(ctx context.Context, leaseUntil time.Time) {
 	remaining := leaseUntil.Sub(d.l.now())
 	if remaining <= 0 {
@@ -110,6 +125,8 @@ func (d *delivery[M]) extend(ctx context.Context, leaseUntil time.Time) {
 }
 
 // The decode error is not logged: it quotes the unread values.
+//
+//declscope:shared
 func (l *Loop[M]) handle(ctx context.Context, ln *lane[M], r job.Received) {
 	name := "worker.handle"
 	attrs := []attribute.KeyValue{attribute.String(l.names.Service, l.service), attribute.String(l.names.Queue, ln.name), attribute.Int(l.names.ReceiveCount, r.ReceiveCount)}
@@ -258,6 +275,8 @@ func (d *delivery[M]) record(ctx context.Context, start time.Time) {
 }
 
 // terminated is for the receive that ended the job, not for a later copy that finds it ended.
+//
+//declscope:shared
 func (d *delivery[M]) terminated(ctx context.Context, it job.Item[M]) {
 	n := d.l.names
 	d.jobStatus = string(it.Status)

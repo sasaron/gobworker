@@ -125,6 +125,7 @@ func TestTask_Step(t *testing.T) {
 	})
 }
 
+//declscope:shared
 func parallelTask(stop <-chan struct{}) *job.Task[msg] {
 	return job.NewTask[msg](job.Item[msg]{}, nil, stop, job.DefaultLease, nil)
 }

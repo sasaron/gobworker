@@ -11,31 +11,57 @@ import (
 
 // protection is shared by the workers. Each running job that asks for protection holds a deadline,
 // its start plus Spec.Protect, and the process stays protected until the latest of them.
+//
+//declscope:shared
 type protection struct {
 	// protector may be nil: then nothing is protected.
+	//
+	//declscope:private
 	protector job.Protector
-	now       func() time.Time
-	timeout   time.Duration
-	logger    *slog.Logger
+	//declscope:private
+	now func() time.Time
+	//declscope:private
+	timeout time.Duration
+	//declscope:private
+	logger *slog.Logger
 
-	mu    sync.Mutex
+	//declscope:private
+	mu sync.Mutex
+	//declscope:private
 	holds map[*hold]bool
 	// until is the end of the protection last set, zero when unprotected. It stays set when
 	// unprotecting failed, so a worker unprotects again before its next receive.
+	//
+	//declscope:private
 	until time.Time
 	// unsure means the last call failed. It may have taken effect, so until can't be trusted.
+	//
+	//declscope:private
 	unsure bool
 }
 
 // hold is one running job's claim on the protection.
+//
+//declscope:shared
 type hold struct {
 	// length is Spec.Protect.
+	//
+	//declscope:private
 	length time.Duration
 	// until is the start of the job plus length.
-	until  time.Time
+	//
+	//declscope:private
+	until time.Time
+	//declscope:private
 	logger *slog.Logger
 }
 
+//declscope:shared
+func newHold(length time.Duration, logger *slog.Logger) *hold {
+	return &hold{length: length, logger: logger}
+}
+
+//declscope:shared
 func newProtection(p job.Protector, now func() time.Time, timeout time.Duration, logger *slog.Logger) *protection {
 	return &protection{protector: p, now: now, timeout: timeout, logger: logger, holds: map[*hold]bool{}}
 }
@@ -43,6 +69,8 @@ func newProtection(p job.Protector, now func() time.Time, timeout time.Duration,
 // protect adds h's deadline on its first call and protects up to the latest deadline of the running
 // jobs, calling the protector only when that goes past the current protection. When refused, the
 // jobs run unprotected and the next heartbeat retries.
+//
+//declscope:shared
 func (p *protection) protect(ctx context.Context, h *hold) {
 	if h.length == 0 || p.protector == nil {
 		return
@@ -76,6 +104,8 @@ func (p *protection) protect(ctx context.Context, h *hold) {
 }
 
 // release drops h's deadline and unprotects when no running job holds one.
+//
+//declscope:shared
 func (p *protection) release(ctx context.Context, h *hold) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -87,6 +117,8 @@ func (p *protection) release(ctx context.Context, h *hold) {
 }
 
 // unprotect retries a failed unprotect once no job holds protection.
+//
+//declscope:shared
 func (p *protection) unprotect(ctx context.Context) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

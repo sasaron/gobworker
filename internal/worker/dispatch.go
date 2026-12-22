@@ -48,6 +48,7 @@ func NewDispatcher[M job.Message](service string, queues []registry.QueueConfig[
 	return newQueueDispatcher(service, codec, open, routes), nil
 }
 
+//declscope:shared
 func newQueueDispatcher[M job.Message](service string, codec job.Codec[M], open func(context.Context, string) (job.Queue, error), routes map[string]string) *QueueDispatcher[M] {
 	return &QueueDispatcher[M]{service: service, codec: codec, open: open, routes: routes, opened: map[string]*opening{}}
 }
@@ -75,6 +76,8 @@ func (d *QueueDispatcher[M]) Dispatch(ctx context.Context, m M) error {
 
 // sender opens outside the lock, so a slow open holds up only the jobs for that queue, and each of
 // those waits no longer than its own context.
+//
+//declscope:shared
 func (d *QueueDispatcher[M]) sender(ctx context.Context, queue string) (job.Queue, error) {
 	d.mu.Lock()
 	o, ok := d.opened[queue]

@@ -22,6 +22,7 @@ import (
 // The loop makes its instruments from the global providers when built, so these tests aren't
 // parallel and swap the providers before building the loop.
 
+//declscope:shared
 func recordSpans(t *testing.T) *tracetest.SpanRecorder {
 	t.Helper()
 	sr := tracetest.NewSpanRecorder()
@@ -31,6 +32,7 @@ func recordSpans(t *testing.T) *tracetest.SpanRecorder {
 	return sr
 }
 
+//declscope:shared
 func readMetrics(t *testing.T) *sdkmetric.ManualReader {
 	t.Helper()
 	reader := sdkmetric.NewManualReader()
@@ -41,6 +43,8 @@ func readMetrics(t *testing.T) *sdkmetric.ManualReader {
 }
 
 // observed is a fixture under the prefix "acme", so the names below are checked as literals.
+//
+//declscope:shared
 func observed(t *testing.T, opts job.Options, bodies ...string) *fixture {
 	t.Helper()
 	opts.Prefix = "acme"
@@ -48,6 +52,8 @@ func observed(t *testing.T, opts job.Options, bodies ...string) *fixture {
 }
 
 // sum adds the counter's points by the value of attribute by.
+//
+//declscope:shared
 func sum(t *testing.T, reader *sdkmetric.ManualReader, name string, by attribute.Key) map[string]int64 {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
@@ -74,6 +80,8 @@ func sum(t *testing.T, reader *sdkmetric.ManualReader, name string, by attribute
 }
 
 // spanAttr returns, in order, the values of key on spans named name.
+//
+//declscope:shared
 func spanAttr(sr *tracetest.SpanRecorder, name string, key attribute.Key) []attribute.Value {
 	var vs []attribute.Value
 	for _, s := range sr.Ended() {
@@ -89,6 +97,7 @@ func spanAttr(sr *tracetest.SpanRecorder, name string, key attribute.Key) []attr
 	return vs
 }
 
+//declscope:shared
 func asStrings(vs []attribute.Value) []string {
 	var out []string
 	for _, v := range vs {

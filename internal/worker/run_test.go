@@ -172,6 +172,8 @@ func TestRun_Stop_ReleasesRunningJobs(t *testing.T) {
 }
 
 // runUntilIdle runs l until every worker waits, then stops it and checks that Run returns nil.
+//
+//declscope:shared
 func runUntilIdle(t *testing.T, l *worker.Loop[msg]) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -234,6 +236,8 @@ func TestRun_OwnRegistries_HandleOnTheirQueue(t *testing.T) {
 }
 
 // panicky panics in Decode on one body, as a broken codec would.
+//
+//declscope:shared
 type panicky struct{ job.Codec[msg] }
 
 func (p panicky) Decode(body []byte) (job.Envelope[msg], error) {

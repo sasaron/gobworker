@@ -18,7 +18,7 @@ import (
 
 const callTimeout = 10 * time.Second
 
-// Protection is a worker.Protector for the ECS task the process runs in.
+// Protection is a job.Protector for the ECS task the process runs in.
 type Protection struct {
 	client *http.Client
 	url    string

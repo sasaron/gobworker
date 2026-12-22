@@ -5,14 +5,14 @@ import (
 	"errors"
 	"time"
 
-	"github.com/sasaron/gobworker/internal/job"
-	"github.com/sasaron/gobworker/internal/telemetry"
-
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
-	"go.opentelemetry.io/otel/trace"
+
+	"github.com/sasaron/gobworker/internal/job"
+	"github.com/sasaron/gobworker/internal/telemetry"
 )
 
+//declscope:shared
 func (l *Loop[M]) handleJob(ctx context.Context, d *delivery[M], m M) {
 	ref := m.JobRef()
 	d.logger = d.logger.With("job_id", ref.ID, "kind", ref.Kind)
@@ -125,7 +125,7 @@ type jobRun[M job.Message] struct {
 
 func (l *Loop[M]) run(ctx context.Context, d *delivery[M], spec job.Spec[M], it job.Item[M]) {
 	d.logger = d.logger.With("attempt", it.Attempt)
-	jr := &jobRun[M]{l: l, d: d, spec: spec, claim: job.ClaimOf(it), extending: true, overdueAt: it.CreatedAt.Add(spec.Timeout), hold: &hold{length: spec.Protect, logger: d.logger}}
+	jr := &jobRun[M]{l: l, d: d, spec: spec, claim: job.ClaimOf(it), extending: true, overdueAt: it.CreatedAt.Add(spec.Timeout), hold: newHold(spec.Protect, d.logger)}
 	hctx := l.codec.Context(context.WithoutCancel(ctx), it.Message)
 	if ctx.Err() != nil {
 		jr.released(hctx)
@@ -296,17 +296,6 @@ func (jr *jobRun[M]) failed(ctx context.Context, cause error) {
 // caps it at the queue's maximum delay.
 func (l *Loop[M]) backoff(spec job.Spec[M], failures int) time.Duration {
 	return l.jitter(job.BackoffAfter(spec, failures))
-}
-
-// markJob sends a short span at once.
-func (l *Loop[M]) markJob(ctx context.Context, name, flag string, m M) {
-	attrs := append([]attribute.KeyValue{attribute.String(l.names.Service, l.service), attribute.Bool(flag, true)}, l.jobAttrs(m.JobRef())...)
-	_, span := l.tracer.Start(ctx, name, trace.WithAttributes(append(attrs, l.codec.Attributes(m)...)...))
-	span.End()
-}
-
-func (l *Loop[M]) jobAttrs(ref job.Ref) []attribute.KeyValue {
-	return []attribute.KeyValue{attribute.String(l.names.JobKind, ref.Kind), attribute.String(l.names.JobID, ref.ID)}
 }
 
 // writeFailure tells a write refused because the job is no longer this attempt's from a failing store.

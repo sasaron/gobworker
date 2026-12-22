@@ -1,3 +1,5 @@
+//declscope:namespace loop
+
 package worker
 
 import (

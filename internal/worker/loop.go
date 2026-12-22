@@ -15,13 +15,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sasaron/gobworker/internal/job"
-	"github.com/sasaron/gobworker/internal/registry"
-	"github.com/sasaron/gobworker/internal/telemetry"
-
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/sasaron/gobworker/internal/job"
+	"github.com/sasaron/gobworker/internal/registry"
+	"github.com/sasaron/gobworker/internal/telemetry"
 )
 
 // Deps are what a Loop runs on.

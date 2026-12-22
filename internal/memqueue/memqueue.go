@@ -49,7 +49,7 @@ type Message struct {
 	Dead bool
 }
 
-// Queue is a worker.Queue in memory. It is safe for concurrent use.
+// Queue is a job.Queue in memory. It is safe for concurrent use.
 type Queue struct {
 	mu       sync.Mutex
 	opts     Options

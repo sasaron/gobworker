@@ -21,15 +21,18 @@ type Subscriber = func(ctx context.Context, value any) (requeueAfter time.Durati
 // and Run copies them and the scheduled tasks, while the loop reads the subscriptions as it runs. Registration is not safe
 // for concurrent use.
 type Registry[M job.Message] struct {
-	jobs           map[string]job.Spec[M]
-	exact          map[string]Subscriber
-	prefixes       map[string]Subscriber
+	//declscope:shared
+	jobs     map[string]job.Spec[M]
+	exact    map[string]Subscriber
+	prefixes map[string]Subscriber
+	//declscope:shared
 	periods        map[string]job.Period
 	scheduledFuncs map[string]scheduledFunc
-	scheduledJobs  map[string]scheduledJobs[M]
+	//declscope:shared
+	scheduledJobs map[string]scheduledJobs[M]
 }
 
-// NewRegistry takes the periods of the service's scheduled tasks; the scheduler process computes
+// New takes the periods of the service's scheduled tasks; the scheduler process computes
 // scheduled times from the same list.
 func New[M job.Message](periods ...job.Period) *Registry[M] {
 	r := &Registry[M]{
@@ -115,6 +118,7 @@ func (r *Registry[M]) Subscribed(key string) bool {
 	return ok
 }
 
+//declscope:shared
 func (r *Registry[M]) subscriber(key string) (Subscriber, bool) {
 	if fn, ok := r.exact[key]; ok {
 		return fn, true
@@ -216,6 +220,8 @@ func (r *Registry[M]) HandleEvent(ctx context.Context, c job.Codec[M], body []by
 
 // loopJobs returns the given job kinds of r filled from opts, plus one trigger kind per given
 // scheduled task.
+//
+//declscope:shared
 func (r *Registry[M]) loopJobs(kinds map[string]job.Spec[M], periods map[string]job.Period, opts job.Options, service string, dispatch func(ctx context.Context, m M) error, rc job.RunCodec[M], logger *slog.Logger) (map[string]job.Spec[M], error) {
 	if err := r.Validate(); err != nil {
 		return nil, err

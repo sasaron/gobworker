@@ -16,6 +16,8 @@ import (
 )
 
 // msg is the test message. Tenant is the partition.
+//
+//declscope:shared
 type msg struct {
 	ID      string `json:"id"`
 	Kind    string `json:"kind"`
@@ -40,12 +42,15 @@ type record struct {
 }
 
 // event is what subscribers get.
+//
+//declscope:shared
 type event struct {
 	ID     string
 	Tenant string
 	Body   map[string]string
 }
 
+//declscope:shared
 type codec struct{ service string }
 
 type ctxKey string
@@ -113,6 +118,8 @@ func (c codec) Encode(service string, m msg) ([]byte, error) {
 }
 
 // encode writes a record whose ID may differ from the job ID, as an outbox's does.
+//
+//declscope:shared
 func encode(service, recordID string, m msg) ([]byte, error) {
 	if err := validate(m); err != nil {
 		return nil, err
@@ -135,6 +142,8 @@ func (codec) Attributes(m msg) []attribute.KeyValue {
 // runCodec builds trigger, unit and rerun jobs, with IDs that join the arguments, which keeps them
 // pure and readable in tests. It is apart from codec so that codec shows a Codec needs none of these
 // methods.
+//
+//declscope:shared
 type runCodec struct{}
 
 func (runCodec) Scheduled(u msg, service, kind, schedule string, at time.Time, key string) msg {
@@ -158,10 +167,12 @@ func (runCodec) Rerun(m msg, service string) msg {
 	return m
 }
 
+//declscope:shared
 func scheduledID(service, kind, schedule string, at time.Time, key string) string {
 	return strings.Join([]string{"scheduled", service, kind, schedule, at.UTC().Format(time.RFC3339), key}, "|")
 }
 
+//declscope:shared
 func triggerID(service, schedule string, at time.Time, attempt int) string {
 	parts := []string{"trigger", service, schedule, at.UTC().Format(time.RFC3339)}
 	if attempt > 0 {
@@ -170,9 +181,12 @@ func triggerID(service, schedule string, at time.Time, attempt int) string {
 	return strings.Join(parts, "|")
 }
 
+//declscope:shared
 func rerunID(service, jobID string) string { return "rerun|" + service + "|" + jobID }
 
 // itemCodec keeps the actor as meta and the payload as bytes.
+//
+//declscope:shared
 type itemCodec struct{}
 
 func (itemCodec) Fields(m msg) (map[string]string, []byte, error) {
@@ -183,6 +197,7 @@ func (itemCodec) Restore(ref job.Ref, meta map[string]string, payload []byte) (m
 	return msg{ID: ref.ID, Kind: ref.Kind, Tenant: ref.Partition, Actor: meta["actor"], Payload: string(payload)}, nil
 }
 
+//declscope:shared
 func fromContext(ctx context.Context, k string) string {
 	v, _ := ctx.Value(ctxKey(k)).(string)
 	return v

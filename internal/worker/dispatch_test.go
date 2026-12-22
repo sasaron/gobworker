@@ -322,9 +322,9 @@ func TestQueueDispatcher_OpenFailedOnce_RetriedOnNextJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	job := msg{ID: "job-1", Kind: "report", Tenant: "TENANT#t-1", Actor: "user-1"}
-	_ = d.Dispatch(t.Context(), job)
-	if err := d.Dispatch(t.Context(), job); err != nil {
+	m := msg{ID: "job-1", Kind: "report", Tenant: "TENANT#t-1", Actor: "user-1"}
+	_ = d.Dispatch(t.Context(), m)
+	if err := d.Dispatch(t.Context(), m); err != nil {
 		t.Errorf("second Dispatch() error = %v, want nil", err)
 	}
 }
@@ -371,13 +371,13 @@ func TestQueueDispatcher_WaitingForOpen_StopsAtItsDeadline(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		job := msg{ID: "job-1", Kind: "report", Tenant: "TENANT#t-1", Actor: "user-1"}
-		go func() { _ = d.Dispatch(t.Context(), job) }()
+		m := msg{ID: "job-1", Kind: "report", Tenant: "TENANT#t-1", Actor: "user-1"}
+		go func() { _ = d.Dispatch(t.Context(), m) }()
 		synctest.Wait()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		job.ID = "job-2"
-		err = d.Dispatch(ctx, job)
+		m.ID = "job-2"
+		err = d.Dispatch(ctx, m)
 		if want := "gobworker: can't open queue reports: context deadline exceeded"; err == nil || err.Error() != want {
 			t.Errorf("Dispatch() error = %v, want %s", err, want)
 		}

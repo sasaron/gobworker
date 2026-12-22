@@ -1,3 +1,5 @@
+//declscope:namespace registry
+
 package registry
 
 import (

@@ -66,6 +66,7 @@ func (a *recordingAPI) Query(_ context.Context, in *dynamodb.QueryInput, _ ...fu
 	return &dynamodb.QueryOutput{Items: a.rows}, nil
 }
 
+//declscope:shared
 func s(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
 func n(v string) types.AttributeValue { return &types.AttributeValueMemberN{Value: v} }
 

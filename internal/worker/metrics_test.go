@@ -16,6 +16,7 @@ import (
 	"github.com/sasaron/gobworker/internal/job"
 )
 
+//declscope:shared
 type point struct {
 	attrs  map[string]string
 	count  uint64
@@ -24,6 +25,7 @@ type point struct {
 	unit   string
 }
 
+//declscope:shared
 func histogram(t *testing.T, reader *sdkmetric.ManualReader, name string) []point {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
@@ -52,6 +54,7 @@ func histogram(t *testing.T, reader *sdkmetric.ManualReader, name string) []poin
 	return ps
 }
 
+//declscope:shared
 func slow(f *fixture, d time.Duration) func(context.Context, *job.Task[msg]) error {
 	return func(ctx context.Context, task *job.Task[msg]) error {
 		f.clock.set(t0.Add(d))
@@ -135,6 +138,7 @@ func TestLoop_OverdueOnTwoHeartbeats_CountsOverdueOnce(t *testing.T) {
 	})
 }
 
+//declscope:shared
 func mismatched(t *testing.T) string {
 	t.Helper()
 	var body map[string]any

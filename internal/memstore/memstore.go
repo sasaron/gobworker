@@ -17,7 +17,7 @@ import (
 
 type key struct{ partition, jobID string }
 
-// Store is an in-memory worker.Store. It is safe for concurrent use.
+// Store is an in-memory job.Store. It is safe for concurrent use.
 type Store[M job.Message] struct {
 	mu    sync.Mutex
 	codec job.ItemCodec[M]

@@ -11,6 +11,8 @@ import (
 )
 
 // lane is one configured queue as the loop reads it.
+//
+//declscope:shared
 type lane[M job.Message] struct {
 	name        string
 	queue       job.Queue
@@ -19,6 +21,7 @@ type lane[M job.Message] struct {
 	concurrency int
 }
 
+//declscope:shared
 func newLane[M job.Message](d Deps[M], qc registry.QueueConfig[M], q job.Queue, dispatch func(ctx context.Context, m M) error, opts job.Options, minProtect, maxProtect time.Duration, logger *slog.Logger) (*lane[M], error) {
 	handlers, err := registry.NewHandlers(qc, dispatch, opts, d.Service, d.RunCodec, logger)
 	if err != nil {
@@ -40,6 +43,8 @@ func newLane[M job.Message](d Deps[M], qc registry.QueueConfig[M], q job.Queue, 
 }
 
 // clampDelay keeps d within what the queue accepts.
+//
+//declscope:shared
 func (ln *lane[M]) clampDelay(d time.Duration) time.Duration {
 	if ln.limits.MaxDelay > 0 {
 		return min(d, ln.limits.MaxDelay)

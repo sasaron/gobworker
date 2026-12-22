@@ -46,7 +46,7 @@ type Client interface {
 	GetQueueAttributes(context.Context, *sqs.GetQueueAttributesInput, ...func(*sqs.Options)) (*sqs.GetQueueAttributesOutput, error)
 }
 
-// Queue is a worker.Queue on one SQS standard queue. It is safe for concurrent use.
+// Queue is a job.Queue on one SQS standard queue. It is safe for concurrent use.
 type Queue struct {
 	api         API
 	url         string
